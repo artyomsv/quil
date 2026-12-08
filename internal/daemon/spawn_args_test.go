@@ -475,7 +475,7 @@ func TestClaudeHookSpawnPrep(t *testing.T) {
 			// Writable: claudeHookSpawnPrep now writes the hook settings to a
 			// per-pane file under <quilDir>/sessions/.
 			quilDir := t.TempDir()
-			prefix, env := claudeHookSpawnPrep(hostHookPaths(quilDir), tt.paneID, "default", tt.userArgs)
+			prefix, env := claudeHookSpawnPrep(hostHookPaths(quilDir), tt.paneID, "default", tt.userArgs, false)
 			if tt.wantPrefix {
 				if len(prefix) != 2 || prefix[0] != "--settings" {
 					t.Errorf("prefix = %v, want [--settings ...]", prefix)
@@ -748,7 +748,7 @@ func TestClaudeHookSpawnPrep_WriteFailureDegradesInsteadOfFailing(t *testing.T) 
 
 	badDir := filepath.Join(t.TempDir(), "R&D")
 
-	prefix, env := claudeHookSpawnPrep(hostHookPaths(badDir), "pane-abc123", "default", nil)
+	prefix, env := claudeHookSpawnPrep(hostHookPaths(badDir), "pane-abc123", "default", nil, false)
 	if prefix != nil {
 		t.Errorf("prefix = %v, want nil so the spawn proceeds with no --settings", prefix)
 	}

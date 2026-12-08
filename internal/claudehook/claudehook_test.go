@@ -31,7 +31,7 @@ func TestHookCommand_InvokesNativeSubcommand(t *testing.T) {
 
 func TestBuildSettingsJSON_ContainsExpectedKeys(t *testing.T) {
 	t.Parallel()
-	js, err := BuildSettingsJSON("sh /tmp/hook.sh")
+	js, err := BuildSettingsJSON(Hook{Command: "sh /tmp/hook.sh"})
 	if err != nil {
 		t.Fatalf("BuildSettingsJSON: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestBuildSettingsJSON_ContainsExpectedKeys(t *testing.T) {
 // see this test fail with the missing name.
 func TestBuildSettingsJSON_RegistersAllForwardedEvents(t *testing.T) {
 	t.Parallel()
-	js, err := BuildSettingsJSON("sh /tmp/hook.sh")
+	js, err := BuildSettingsJSON(Hook{Command: "sh /tmp/hook.sh"})
 	if err != nil {
 		t.Fatalf("BuildSettingsJSON: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestBuildSettingsJSON_RegistersAllForwardedEvents(t *testing.T) {
 // matcher narrows it to the interactive-prompt tools that re-arm the spinner.
 func TestBuildSettingsJSON_PostToolUseHasMatcher(t *testing.T) {
 	t.Parallel()
-	js, err := BuildSettingsJSON("sh /tmp/hook.sh")
+	js, err := BuildSettingsJSON(Hook{Command: "sh /tmp/hook.sh"})
 	if err != nil {
 		t.Fatalf("BuildSettingsJSON: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestBuildSettingsJSON_PostToolUseHasMatcher(t *testing.T) {
 // cannot cost the signal.
 func TestBuildSettingsJSON_PreToolUseHasNoMatcher(t *testing.T) {
 	t.Parallel()
-	js, err := BuildSettingsJSON("sh /tmp/hook.sh")
+	js, err := BuildSettingsJSON(Hook{Command: "sh /tmp/hook.sh"})
 	if err != nil {
 		t.Fatalf("BuildSettingsJSON: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestForwardedHookEvents_NoDuplicates(t *testing.T) {
 
 func TestBuildSettingsJSON_EscapesQuotesInCommand(t *testing.T) {
 	t.Parallel()
-	js, err := BuildSettingsJSON(`sh "/tmp/with quotes/hook.sh"`)
+	js, err := BuildSettingsJSON(Hook{Command: `sh "/tmp/with quotes/hook.sh"`})
 	if err != nil {
 		t.Fatalf("BuildSettingsJSON: %v", err)
 	}
@@ -387,5 +387,95 @@ func TestWriteSettingsFile_IsOwnerOnly(t *testing.T) {
 	}
 	if got := di.Mode().Perm(); got != 0o700 {
 		t.Errorf("sessions dir mode = %04o, want 0700", got)
+	}
+}
+
+// TestSupportsExecForm_Boundary pins the version gate for the exec form. A
+// Claude below 2.1.139 ignores `args` and would run quild with no subcommand,
+// so only a parsed version at or past it may say yes.
+func TestSupportsExecForm_Boundary(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		out  string
+		want bool
+	}{
+		{"2.1.339 (Claude Code)", true},
+		{"2.1.139 (Claude Code)", true},
+		{"2.1.138 (Claude Code)", false},
+		{"2.1.120 (Claude Code)", false},
+		{"2.2.0 (Claude Code)", true},
+		{"3.0.0", true},
+		{"1.9.999 (Claude Code)", false},
+		{"  2.1.140 (Claude Code)\r\n", true},
+		{"", false},
+		{"Claude Code 2.1.339", false},
+		{"2.1 (Claude Code)", false},
+		{"2.1.x (Claude Code)", false},
+		{"2.1.-1 (Claude Code)", false},
+	}
+	for _, tt := range tests {
+		if got := SupportsExecForm(tt.out); got != tt.want {
+			t.Errorf("SupportsExecForm(%q) = %v, want %v", tt.out, got, tt.want)
+		}
+	}
+}
+
+// settingsEntries decodes every registered hook entry of a settings JSON.
+func settingsEntries(t *testing.T, js string) map[string]hookEntry {
+	t.Helper()
+	var s settingsSchema
+	if err := json.Unmarshal([]byte(js), &s); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	out := make(map[string]hookEntry)
+	for name, ms := range s.Hooks {
+		if len(ms) != 1 || len(ms[0].Hooks) != 1 {
+			t.Fatalf("%s: want one matcher with one hook, got %+v", name, ms)
+		}
+		out[name] = ms[0].Hooks[0]
+	}
+	return out
+}
+
+// TestBuildSettingsJSON_ExecFormOnEveryEvent: issue #296. Under PowerShell the
+// shell form never starts quild, so the exec form must reach EVERY entry,
+// matched ones included — one event left on the shell form is one more
+// PreToolUse-style block.
+func TestBuildSettingsJSON_ExecFormOnEveryEvent(t *testing.T) {
+	t.Parallel()
+	exe := `C:\Users\a b\.local\bin\quild.exe`
+	js, err := BuildSettingsJSON(ExecHook(exe))
+	if err != nil {
+		t.Fatalf("BuildSettingsJSON: %v", err)
+	}
+	entries := settingsEntries(t, js)
+	if want := len(forwardedHookEvents) + len(matchedHookEvents); len(entries) != want {
+		t.Fatalf("got %d events, want %d", len(entries), want)
+	}
+	for name, e := range entries {
+		if e.Command != exe {
+			t.Errorf("%s: command = %q, want the bare exe path %q", name, e.Command, exe)
+		}
+		if len(e.Args) != 1 || e.Args[0] != "claude-hook" {
+			t.Errorf("%s: args = %q, want [claude-hook]", name, e.Args)
+		}
+	}
+}
+
+// TestBuildSettingsJSON_ShellFormWritesNoArgs: an older Claude gets exactly the
+// settings it got before the exec form existed, with no `args` key at all.
+func TestBuildSettingsJSON_ShellFormWritesNoArgs(t *testing.T) {
+	t.Parallel()
+	js, err := BuildSettingsJSON(ShellHook("/opt/quil/quild"))
+	if err != nil {
+		t.Fatalf("BuildSettingsJSON: %v", err)
+	}
+	if strings.Contains(js, `"args"`) {
+		t.Errorf("shell form wrote an args key: %s", js)
+	}
+	for name, e := range settingsEntries(t, js) {
+		if e.Command != `"/opt/quil/quild" claude-hook` {
+			t.Errorf("%s: command = %q", name, e.Command)
+		}
 	}
 }

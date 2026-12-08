@@ -242,7 +242,9 @@ func (d *Daemon) startSbxPane(pane *Pane, ptySession apty.Session, p *plugin.Pan
 	// argv, as on the host.
 	if h, ok := d.sbxHooksFor(pane.ID); ok && p.UsesClaudeSessions() {
 		hp := hookPaths{HostDir: h.tree, RefDir: h.tree, ExePath: h.quild}
-		settingsArgs, hookEnv := claudeHookSpawnPrep(hp, pane.ID, d.cfg.Notification.Hooks.Claude, args)
+		// Shell form: the claude in the VM is not the host binary a version
+		// probe would ask, and the VM runs hooks through sh, where it works.
+		settingsArgs, hookEnv := claudeHookSpawnPrep(hp, pane.ID, d.cfg.Notification.Hooks.Claude, args, false)
 		args = append(settingsArgs, args...)
 		env = append(env, hookEnv...)
 		// The input-history gate the ordinary spawn adds (spawnPane): the hook

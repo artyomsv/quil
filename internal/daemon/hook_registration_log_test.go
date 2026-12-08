@@ -41,7 +41,7 @@ func captureHookPrepLog(t *testing.T, userArgs []string) (string, []string) {
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(prevOut) })
 
-	prefix, _ := claudeHookSpawnPrep(hostHookPaths(quilDir), "pane-abcdef01", "", userArgs)
+	prefix, _ := claudeHookSpawnPrep(hostHookPaths(quilDir), "pane-abcdef01", "", userArgs, false)
 	return out.String(), prefix
 }
 

@@ -18,7 +18,7 @@ func TestClaudeHookSpawnPrep_PaneEnvUsesHookHome(t *testing.T) {
 	// quilDir must be writable: claudeHookSpawnPrep now writes the hook
 	// settings to a per-pane file under <quilDir>/sessions/.
 	quilDir := t.TempDir()
-	_, env := claudeHookSpawnPrep(hostHookPaths(quilDir), "pane-abc123", "default", nil)
+	_, env := claudeHookSpawnPrep(hostHookPaths(quilDir), "pane-abc123", "default", nil, false)
 	assertHookHomeOnly(t, env, quilDir)
 }
 

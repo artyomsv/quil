@@ -97,7 +97,7 @@ func TestRunHook_ProbeDirOverCapIsDropped(t *testing.T) {
 // The registration and the handler agree: a matcher missing Bash would mean
 // the probe never fires for a shell-made worktree.
 func TestBuildSettingsJSON_PostToolUseMatcherCoversWorktreeTools(t *testing.T) {
-	js, err := BuildSettingsJSON("quild claude-hook")
+	js, err := BuildSettingsJSON(Hook{Command: "quild claude-hook"})
 	if err != nil {
 		t.Fatal(err)
 	}

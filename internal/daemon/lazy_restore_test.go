@@ -77,6 +77,9 @@ func newTestDaemonInDir(t *testing.T, dir string) *Daemon {
 	prev := newSessionFn
 	newSessionFn = func(cols, rows int) apty.Session { return &fakeSession{} }
 	t.Cleanup(func() { newSessionFn = prev })
+	// No test may start a real `claude --version`: a claude pane spawned here
+	// finds no binary and gets the shell-form hook, as on a CI runner.
+	stubClaudeBinary(t, "", "")
 	d := New(config.Default())
 	waitCreateWorkersAtCleanup(t, d)
 	registerClaudePlugin(t, d)

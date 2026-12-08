@@ -84,6 +84,9 @@ type Daemon struct {
 	// agentWT records worktrees and branches that appear while agents run
 	// (agentwt.go). Nil until Start; every method is nil-safe.
 	agentWT *agentWTStore
+	// claudeForms remembers, per claude binary, whether it reads the exec form
+	// of a hook (claude_hookform.go). The zero value is ready to use.
+	claudeForms claudeHookForms
 	// Single-flight slots for the cleanup view's facts and act requests
 	// (agentwt_ipc.go), each on its own worker.
 	agentWTFacting atomic.Bool
@@ -6064,13 +6067,22 @@ func opencodeSpawnPrep(hp hookPaths, paneID, hookMode string) []string {
 // UNVERIFIED — Quil prepends its own, so depending on Claude's precedence
 // either the user loses their settings or Quil loses rotation tracking. See §7
 // of docs/superpowers/specs/2026-08-19-claude-session-seam-design.md.
-func claudeHookSpawnPrep(hp hookPaths, paneID, hookMode string, userArgs []string) (prefix, env []string) {
+//
+// execForm registers the hook in exec form (no shell parses it) instead of
+// the shell form. The caller decides it from the claude binary's version
+// (claudeHookForms): without Git for Windows Claude runs a shell-form hook
+// through PowerShell, which cannot run `"<quild>" claude-hook` (issue #296).
+func claudeHookSpawnPrep(hp hookPaths, paneID, hookMode string, userArgs []string, execForm bool) (prefix, env []string) {
 	exePath, err := hp.exe()
 	if err != nil {
 		log.Printf("warning: pane %s: cannot resolve quild executable: %v — claude hooks disabled (notifications, work state, input history, session-id rotation)", paneID, err)
 		return nil, nil
 	}
-	js, err := claudehook.BuildSettingsJSON(claudehook.HookCommand(exePath))
+	hook, form := claudehook.ShellHook(exePath), "shell"
+	if execForm {
+		hook, form = claudehook.ExecHook(exePath), "exec"
+	}
+	js, err := claudehook.BuildSettingsJSON(hook)
 	if err != nil {
 		log.Printf("warning: pane %s: build claude settings JSON: %v — claude hooks disabled (notifications, work state, input history, session-id rotation)", paneID, err)
 		return nil, nil
@@ -6127,9 +6139,9 @@ func claudeHookSpawnPrep(hp hookPaths, paneID, hookMode string, userArgs []strin
 	// that is not running. So that case reports what is actually established,
 	// which is that the settings file was written and the flag was passed.
 	if contested {
-		log.Printf("warning: pane %s: claude hook settings written to %s (mode=%s), but claude-code args already carry their own --settings; which one claude honours is unverified, so the hook may not be active", paneID, settingsPath, mode)
+		log.Printf("warning: pane %s: claude hook settings written to %s (mode=%s, form=%s), but claude-code args already carry their own --settings; which one claude honours is unverified, so the hook may not be active", paneID, settingsPath, mode, form)
 	} else {
-		log.Printf("pane %s: claude hooks registered (settings=%s, mode=%s)", paneID, settingsPath, mode)
+		log.Printf("pane %s: claude hooks registered (settings=%s, mode=%s, form=%s)", paneID, settingsPath, mode, form)
 	}
 	return []string{"--settings", settingsPath}, env
 }
@@ -7209,7 +7221,11 @@ func (d *Daemon) spawnPane(pane *Pane, ptySession apty.Session, restoring bool) 
 			}
 			envVars = append(envVars, hookEnv...)
 		case p.UsesClaudeSessions():
-			settingsArgs, hookEnv := claudeHookSpawnPrep(hp, pane.ID, d.cfg.Notification.Hooks.Claude, args)
+			// The exec form only for a host pane: a container's claude is not
+			// the host binary the version probe would ask, and the container
+			// runs hooks through sh, where the shell form works.
+			execForm := sbox == nil && d.claudeForms.execForm(cmd)
+			settingsArgs, hookEnv := claudeHookSpawnPrep(hp, pane.ID, d.cfg.Notification.Hooks.Claude, args, execForm)
 			if len(settingsArgs) > 0 {
 				args = append(settingsArgs, args...)
 			}

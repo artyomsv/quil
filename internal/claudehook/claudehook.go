@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -99,6 +100,66 @@ func HookCommand(exePath string) string {
 	return fmt.Sprintf(`"%s" claude-hook`, exePath)
 }
 
+// Hook is the command one registered hook entry runs. Args empty is the SHELL
+// form: Claude hands Command to a shell to parse. Args set is the EXEC form:
+// Claude starts Command directly with Args, and no shell reads either.
+type Hook struct {
+	Command string
+	Args    []string
+}
+
+// ShellHook is the shell form, for a Claude too old to know the exec form.
+//
+// It breaks on Windows without Git for Windows (issue #296): Claude then runs
+// hooks through PowerShell, which reads `"<quild>" claude-hook` as a string
+// followed by a stray token, so quild never starts and every PreToolUse hook
+// blocks its tool call.
+func ShellHook(exePath string) Hook {
+	return Hook{Command: HookCommand(exePath)}
+}
+
+// ExecHook is the exec form: no shell parses the path or the subcommand, so a
+// path with a space works and the shell Claude would have picked does not
+// matter. Needs Claude Code 2.1.139 or newer (SupportsExecForm).
+func ExecHook(exePath string) Hook {
+	return Hook{Command: exePath, Args: []string{"claude-hook"}}
+}
+
+// execFormMinVersion is the first Claude Code release that reads a hook's
+// `args` field ("Added hook `args: string[]` field (exec form)", 2.1.139).
+// An older release ignores `args` and runs `command` alone, which would start
+// quild with no subcommand.
+var execFormMinVersion = [3]int{2, 1, 139}
+
+// SupportsExecForm reports whether `claude --version` output names a release
+// that reads a hook's `args` field. The output is "2.1.339 (Claude Code)".
+// Anything it cannot parse answers false: the shell form is what Quil wrote
+// before, so an unknown version keeps the old behaviour.
+func SupportsExecForm(versionOutput string) bool {
+	fields := strings.Fields(versionOutput)
+	if len(fields) == 0 {
+		return false
+	}
+	parts := strings.Split(fields[0], ".")
+	if len(parts) != 3 {
+		return false
+	}
+	var v [3]int
+	for i, s := range parts {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return false
+		}
+		v[i] = n
+	}
+	for i := range v {
+		if v[i] != execFormMinVersion[i] {
+			return v[i] > execFormMinVersion[i]
+		}
+	}
+	return true
+}
+
 // settingsSchema mirrors the subset of Claude Code's settings.json format
 // we need to register hooks. Only the forwarded events are populated.
 type settingsSchema struct {
@@ -113,8 +174,9 @@ type hookMatcher struct {
 }
 
 type hookEntry struct {
-	Type    string `json:"type"`
-	Command string `json:"command"`
+	Type    string   `json:"type"`
+	Command string   `json:"command"`
+	Args    []string `json:"args,omitempty"`
 }
 
 // forwardedHookEvents lists the Claude Code hook events Quil registers in
@@ -184,19 +246,20 @@ const worktreeToolMatcher = "Bash|EnterWorktree|ExitWorktree"
 // as a file, never as an argv token). Registers Quil's hook command under every
 // entry in forwardedHookEvents — the native subcommand then branches on the
 // hook_event_name field of the stdin JSON.
-func BuildSettingsJSON(cmd string) (string, error) {
+func BuildSettingsJSON(h Hook) (string, error) {
 	s := settingsSchema{
 		Hooks: make(map[string][]hookMatcher, len(forwardedHookEvents)+len(matchedHookEvents)),
 	}
+	entry := func() []hookEntry {
+		return []hookEntry{{Type: "command", Command: h.Command, Args: h.Args}}
+	}
 	for _, name := range forwardedHookEvents {
-		s.Hooks[name] = []hookMatcher{{
-			Hooks: []hookEntry{{Type: "command", Command: cmd}},
-		}}
+		s.Hooks[name] = []hookMatcher{{Hooks: entry()}}
 	}
 	for _, me := range matchedHookEvents {
 		s.Hooks[me.Name] = []hookMatcher{{
 			Matcher: me.Matcher,
-			Hooks:   []hookEntry{{Type: "command", Command: cmd}},
+			Hooks:   entry(),
 		}}
 	}
 	b, err := json.Marshal(s)

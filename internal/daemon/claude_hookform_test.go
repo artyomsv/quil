@@ -122,6 +122,41 @@ func TestClaudeHookForms_FailuresKeepTheShellForm(t *testing.T) {
 	})
 }
 
+// TestClaudeHookForms_HungLookupFallsBackInTime: the lookup and stat run
+// before the cache can answer, so a claude on a dead network mount must not
+// park the spawn. The answer is the shell form, nothing is probed, and nothing
+// is cached, so a later spawn asks again.
+func TestClaudeHookForms_HungLookupFallsBackInTime(t *testing.T) {
+	probes := stubClaudeBinary(t, t.TempDir(), "2.1.339 (Claude Code)")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	claudeLookPathFn = func(string) (string, error) {
+		<-release
+		return "", exec.ErrNotFound
+	}
+	origTimeout := claudeLocateTimeout
+	claudeLocateTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { claudeLocateTimeout = origTimeout })
+
+	var f claudeHookForms
+	done := make(chan bool, 1)
+	go func() { done <- f.execForm("claude") }()
+	select {
+	case got := <-done:
+		if got {
+			t.Error("execForm = true although the lookup never answered")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("execForm waited on a lookup that never answers")
+	}
+	if *probes != 0 {
+		t.Errorf("probes = %d, want 0", *probes)
+	}
+	if len(f.known) != 0 {
+		t.Errorf("cached %v for a lookup that never answered", f.known)
+	}
+}
+
 // spawnedHook spawns a fresh claude pane through spawnPane and returns the
 // hook entry its --settings file registers for SessionStart.
 func spawnedHook(t *testing.T, version string) hookEntryJSON {

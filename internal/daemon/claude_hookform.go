@@ -37,6 +37,50 @@ func runClaudeVersion(ctx context.Context, bin string) (string, error) {
 	return string(out), err
 }
 
+// claudeLocateTimeout bounds the PATH lookup and stat of the claude binary.
+// A var so a test can shorten it.
+var claudeLocateTimeout = transcriptProbeTimeout
+
+// locateClaude resolves cmd and stats the file, within claudeLocateTimeout and
+// through the daemon-wide blocking-FS budget. Both calls run before the cache
+// can answer, and a binary on a dead network mount would otherwise park this
+// pane's spawn — or the pre-listen restore loop — in a syscall that never
+// returns. A call that does not answer in time is "not found": the shell form,
+// and nothing cached, so a later spawn asks again.
+func locateClaude(cmd string) (claudeBinKey, bool) {
+	if !claimBlockingFSCall() {
+		return claudeBinKey{}, false
+	}
+	type located struct {
+		key claudeBinKey
+		ok  bool
+	}
+	ch := make(chan located, 1)
+	go func() {
+		defer releaseBlockingFSCall()
+		path, err := claudeLookPathFn(cmd)
+		if err != nil {
+			ch <- located{}
+			return
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			ch <- located{}
+			return
+		}
+		ch <- located{key: claudeBinKey{path: path, size: st.Size(), mod: st.ModTime()}, ok: true}
+	}()
+	timer := time.NewTimer(claudeLocateTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.key, r.ok
+	case <-timer.C:
+		log.Printf("claude hooks: locating %q took longer than %s — using the shell form", cmd, claudeLocateTimeout)
+		return claudeBinKey{}, false
+	}
+}
+
 // claudeBinKey names one claude binary on disk. Size and modification time are
 // in the key so an in-place upgrade (the native installer rewrites the file)
 // is probed again instead of answering with the old version's result.
@@ -64,15 +108,10 @@ type claudeHookForms struct {
 // exec form. Every failure answers false, which keeps the shell form: the
 // form every claude-code pane got before the exec form existed.
 func (f *claudeHookForms) execForm(cmd string) bool {
-	path, err := claudeLookPathFn(cmd)
-	if err != nil {
+	key, ok := locateClaude(cmd)
+	if !ok {
 		return false
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	key := claudeBinKey{path: path, size: st.Size(), mod: st.ModTime()}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -11,6 +11,16 @@ version section here and deletes them.
 
 ## [Unreleased]
 
+## [1.101.3] - 2026-12-08
+
+### Fixed
+- **Claude Code panes work on Windows without Git for Windows.** Without Git Bash,
+  Claude Code runs hook commands through PowerShell, which could not run the hook
+  Quil registered (`"<quild>" claude-hook`). The session-start hook failed and every
+  tool call was blocked. Quil now registers the hook in exec form, which Claude
+  Code starts directly with no shell, when the installed Claude Code is 2.1.139 or
+  newer. Older versions keep the previous form. Sandbox panes are unchanged.
+
 ## [1.101.2] - 2026-11-25
 
 ### Fixed

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,14 @@ var claudeVersionFn = runClaudeVersion
 var claudeLookPathFn = exec.LookPath
 
 func runClaudeVersion(ctx context.Context, bin string) (string, error) {
-	cmd := exec.CommandContext(ctx, bin, "--version")
+	// An npm install on Windows resolves to claude.cmd, a batch script, which
+	// the plugin-fix launches already route through cmd.exe; the same helper
+	// does it here. `--version` holds nothing cmd.exe would re-parse.
+	argv, err := fixLaunchArgv([]string{bin, "--version"}, runtime.GOOS, os.Getenv)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// A child that keeps the output pipe open past the deadline must not hold
 	// the wait open as well.
 	cmd.WaitDelay = time.Second
@@ -108,8 +116,8 @@ type claudeHookForms struct {
 // exec form. Every failure answers false, which keeps the shell form: the
 // form every claude-code pane got before the exec form existed.
 func (f *claudeHookForms) execForm(cmd string) bool {
-	key, ok := locateClaude(cmd)
-	if !ok {
+	key, found := locateClaude(cmd)
+	if !found {
 		return false
 	}
 
@@ -120,16 +128,16 @@ func (f *claudeHookForms) execForm(cmd string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), claudeVersionTimeout)
 	defer cancel()
-	out, err := claudeVersionFn(ctx, path)
+	out, err := claudeVersionFn(ctx, key.path)
 	ok := err == nil && claudehook.SupportsExecForm(out)
 	version := strings.TrimSpace(out)
 	if len(version) > 64 {
 		version = version[:64]
 	}
 	if err != nil {
-		log.Printf("claude hooks: %s --version failed: %v — using the shell form", path, err)
+		log.Printf("claude hooks: %s --version failed: %v — using the shell form", key.path, err)
 	} else {
-		log.Printf("claude hooks: %s is %q — exec form %v", path, version, ok)
+		log.Printf("claude hooks: %s is %q — exec form %v", key.path, version, ok)
 	}
 	// The result is remembered even when the probe failed: a binary that
 	// cannot answer now would cost every later spawn the whole timeout.

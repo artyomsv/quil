@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -154,6 +155,28 @@ func TestClaudeHookForms_HungLookupFallsBackInTime(t *testing.T) {
 	}
 	if len(f.known) != 0 {
 		t.Errorf("cached %v for a lookup that never answered", f.known)
+	}
+}
+
+// TestRunClaudeVersion_ReadsTheBinarysAnswer runs the real probe (every other
+// test replaces it) against a script standing in for claude.
+func TestRunClaudeVersion_ReadsTheBinarysAnswer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script as the fake claude")
+	}
+	bin := filepath.Join(t.TempDir(), "claude")
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && echo '2.1.339 (Claude Code)'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), claudeVersionTimeout)
+	defer cancel()
+	out, err := runClaudeVersion(ctx, bin)
+	if err != nil {
+		t.Fatalf("runClaudeVersion: %v", err)
+	}
+	if !claudehook.SupportsExecForm(out) {
+		t.Errorf("output %q did not read as 2.1.339", out)
 	}
 }
 

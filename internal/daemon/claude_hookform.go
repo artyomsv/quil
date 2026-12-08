@@ -64,9 +64,12 @@ func locateClaude(cmd string) (claudeBinKey, bool) {
 		ok  bool
 	}
 	ch := make(chan located, 1)
+	// Read the seam here, not in the worker: an abandoned worker can outlive
+	// its caller, and a test restoring the var would then race its read.
+	lookPath := claudeLookPathFn
 	go func() {
 		defer releaseBlockingFSCall()
-		path, err := claudeLookPathFn(cmd)
+		path, err := lookPath(cmd)
 		if err != nil {
 			ch <- located{}
 			return

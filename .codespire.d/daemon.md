@@ -10,7 +10,7 @@ blocking: true
 - `pane.PTY.Close()` (and anything that reaps a child) never runs while holding `sm.mu` or on a dispatch goroutine; detach under the lock, close via `releasePanes` or a goroutine.
 - Work a handler does that can block (filesystem walks, git, gh, docker/sbx, network) never runs on the dispatch goroutine. It runs on a worker whose number is bounded (a daemon-wide single-flight slot, or the per-conn cap for a request that parks a goroutine on a TCP conn). Every worker has a deadline; in new code, a worker parked for a TCP conn also stops waiting when that conn closes (as `handleSandboxCapReq` does with `connContext`). Only a short step with its own bound (such as `lookPathWithin`) may run inline in dispatch.
 - Anything that writes into a VT emulator must drain the emulator's reply pipe (see `renderScreenshot`) and stops the drain by closing the pipe's writer, not with `em.Close` (racy against the drain's read).
-- No new code acquires `spawnMu` (or any per-pane lock) while holding `stateMu`, and `buildWorkspaceState`/list handlers read per-pane flags that a spawn may hold a lock over through atomics, not that lock.
+- While holding `stateMu`, new code never acquires `spawnMu` or another lock held by a caller that builds or broadcasts state. Spawn flags such as `Pending` are read atomically. Fields that `PluginMu` guards are copied under `PluginMu`, released before `buildWorkspaceState` or `broadcastState` is called.
 
 ## Queue pressure (64-slot must-deliver queue per conn)
 - One `broadcastState` per pass, never one per item in a loop.

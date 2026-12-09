@@ -183,10 +183,16 @@ jobs:
           MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
           # --no-renames: a rename lists only its destination, so a build
           # input moved into an exempt directory would vanish from the scan.
-          # core.quotePath=false: a non-ASCII path is logged as written.
+          # core.quotePath=false: a non-ASCII path is logged as written. The
+          # names are contributor-controlled, so the runner's workflow-command
+          # parser is off while they print: a name such as `::warning::x.md`
+          # stays data and cannot create an annotation.
           CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" "$HEAD")
+          STOP_TOKEN=$(openssl rand -hex 16)
           echo "--- changed files ---"
-          echo "$CHANGED"
+          echo "::stop-commands::${STOP_TOKEN}"
+          printf '%s\n' "$CHANGED"
+          echo "::${STOP_TOKEN}::"
           echo "---"
 
           # Directory hygiene, checked on EVERY pull request — including the

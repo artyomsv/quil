@@ -7,7 +7,7 @@ blocking: true
 
 - A tool that sends a request type newer than v1.72.0 lists the type in `ipc.GatedRequests` and gates on `requireRequest(tool, reqType, minVersion)`, with the release that first handles it as the fallback floor. `requireDaemon(tool)` is a fixed v1.72.0 floor (`mcpDaemonMinVersion`) and gates only that feature set. An older daemon drops unknown types silently; an ungated tool reads as a timeout.
 - `requireRequest` trusts the daemon's advertised request list when it is non-empty and falls back to the version only when it is empty; a new gate never infers support from the version string while that list is present.
-- `create_pane` / `create_tab` never accept raw program arguments from the agent. Options are plugin toggle NAMES resolved daemon-side by `resolveToggles`; unknown names and two names from one group are refused, never dropped.
+- AI panes created by `create_pane` / `create_tab` take plugin toggle NAMES, resolved daemon-side by `resolveToggles`, and never raw `instance_args`; unknown names and two names from one group are refused, never dropped. Raw `instance_args` stay supported for non-AI plugins (such as SSH) behind the full-rights check.
 - Worktree repo roots are resolved daemon-side from the CWD, never built by the bridge.
 - `agent_state` empty means unknown; no code or tool text may treat it as idle.
 - Enter is encoded as `\r`, never `\n` (`send_to_pane`, `delegate_task`, `send_keys enter`). A paste that is submitted is the bracketed paste first, then `\r` after a settle delay (`pasteEnterDelay` for `send_to_pane`; the daemon's own settle in `delegateTask`). `send_to_pane` honours `press_enter=false` (default true) and then sends no Enter, pasted or not.

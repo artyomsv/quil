@@ -1,0 +1,13 @@
+Quil: a terminal multiplexer for AI agents. `quil` (Bubble Tea v2 TUI, MCP bridge, web gateway) talks to `quild` (daemon owning every PTY) over length-prefixed JSON IPC. It ships for Windows, Linux and macOS from one tree; CI runs on Linux only.
+
+Rules every change must meet:
+
+- Production isolation: no code path, test or script may read, write or signal anything under the real `~/.quil/` unless it reaches it through `config.QuilDir()` (which honours `QUIL_HOME`). Tests set `QUIL_HOME` to a temp dir.
+- A file quil rewrites in place (config, bindings, templates, instances, plugin files, state JSON) is written through `internal/atomicfile` (workspace and ghost buffers through `internal/persist`). Never `os.WriteFile` onto the target, and never a fixed temp name.
+- Errors are returned and wrapped with context (`fmt.Errorf("doing X: %w", err)`); no `panic` for a recoverable condition; the daemon never calls `os.Exit` outside `main` (shutdown goes through the shutdown channel so defers run).
+- Every new goroutine has a shutdown path (context, done channel or the owner's stop) that the owner's `Stop` joins or bounds.
+- No new package-level mutable state, except a swappable function var used as a test seam (`xxxFn`), which is the established pattern.
+- Platform code uses `//go:build` (never `// +build`) and one file per variant (`foo_windows.go` / `foo_unix.go` or `foo_other.go`). Logic lives in platform-neutral files; a `_windows.go` file holds syscalls only.
+- A `.go` file must be gofmt-formatted.
+- A PR that changes non-test files under `cmd/` or `internal/` adds a new `changelog.d/<type>-<slug>.md` fragment; `CHANGELOG.md` is never edited by hand.
+- User-visible behaviour changes update the matching doc in the same PR: MCP tool or behaviour → `docs/mcp.md` (and the tool count in `.claude/CLAUDE.md`, `docs/mcp.md`, `templates.md`); config key → `docs/configuration.md`; keybinding → `docs/keybindings.md`; plugin field → `docs/plugin-reference.md`; new ADR → `docs/architecture.md`.

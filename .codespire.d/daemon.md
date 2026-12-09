@@ -1,0 +1,34 @@
+---
+paths: ["internal/daemon/**", "internal/ipc/**", "internal/persist/**", "internal/ringbuf/**", "cmd/quild/**"]
+blocking: true
+---
+
+# Daemon, IPC queues and locks
+
+## The dispatch goroutine never blocks
+- PTY stdin is written only through `Pane.EnqueueInput` (the per-pane writer goroutine). A direct `pane.PTY.Write` from a handler or dispatch goroutine is a defect.
+- `pane.PTY.Close()` (and anything that reaps a child) never runs while holding `sm.mu` or on a dispatch goroutine; detach under the lock, close via `releasePanes` or a goroutine.
+- A handler that does filesystem, git, gh, docker/sbx or network work runs it on a worker goroutine behind its own single-flight slot and a deadline; it never runs inline in dispatch.
+- Anything that writes into a VT emulator must drain the emulator's reply pipe (see `renderScreenshot`); never `em.Close` to stop it.
+- No new code acquires `spawnMu` (or any per-pane lock) while holding `stateMu`, and `buildWorkspaceState`/list handlers read per-pane flags that a spawn may hold a lock over through atomics, not that lock.
+
+## Queue pressure (64-slot must-deliver queue per conn)
+- One `broadcastState` per pass, never one per item in a loop.
+- No broadcast for a change the wire payload does not carry or nobody reads.
+- A response is sent only to an ID-bearing request (`msg.ID != ""`); id-less requests (the TUI's per-keystroke sends) get no reply, including no `error`.
+- Bulk unicast replay uses `SendBlocking`, not `Send` in a loop.
+- `ipc.EncodeFrame` returns a fresh, never-pooled slice; no `sync.Pool` or buffer reuse there.
+
+## Protocol and state
+- `workspace_state` JSON keys and `omitempty` presence are frozen; a new field is `omitempty`. `state_oracle_test.go` is never edited to make a test pass.
+- `buildWorkspaceState` holds `stateMu` for its whole body and bumps `stateRev` last.
+- `handleHello` stays synchronous.
+- A new `Msg*` type gets a class in the `clientauth` class table in the same PR; no second rights check inside a handler.
+- A read-only conn's handler never spawns, writes, resizes, records a CWD or clears `GhostSnap`; a new view handler needs a read-only branch.
+- Resize handlers refuse degenerate geometry and follower sends (`applyResizes`).
+- Text typed into a pane ends with `\r`, never `\n`.
+
+## Lifecycle
+- The warm shell pool is built in `Start()` after plugin overrides load, never in `New()`; it is never used for restored, sandboxed or instance-arg panes.
+- A restart (`restoring=false`) resumes a recorded session only when the pane owns the record (`ownsRecord`).
+- Snapshot/ghost writes keep temp + rename; the daemon lock file is never deleted.

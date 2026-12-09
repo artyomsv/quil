@@ -1,0 +1,35 @@
+---
+paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "internal/debugserver/**", "docker/sandbox/**"]
+blocking: true
+---
+
+# Security boundaries: sandbox panes, client auth, web gateway, pprof
+
+## Sandbox panes
+- A sandbox pane never falls back to a host spawn. An unavailable engine or an unsafe mapping fails the spawn with `SpawnError` on the pane.
+- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. `.git` internals (`objects`, `hooks`, `config`, `config.worktree`, `modules`, `worktrees`) stay read-only.
+- Containment checks run on symlink-resolved paths; a string-prefix check on unresolved paths is a defect. `$QUIL_HOME` inside a mounted path is refused.
+- Every daemon-side read under `$QUIL_HOME/sandbox/panes/<id>` (agent-written content) opens through `os.Root`.
+- Persisted sandbox pane types keep the `sandbox/` prefix.
+- A sandbox claude-code pane refuses to spawn without a hook binary.
+- Quil never stores its own copy of a Claude credential (the OS user environment holds the token); only Codex's `auth.json` is copied, into the pane's own `CODEX_HOME`.
+- Quil builds the sandbox image locally; no code pulls or publishes an image.
+- Every `sbx` call goes through `Runner`. The trust pin covers the profile, env file, local kits and scripts; a change to what the sandbox runs must change the pinned digest.
+
+## Client auth (TCP listener, tokens)
+- `admitRequest` is the one rights check point. A new `Msg*` constant needs a class in the class table; an unclassified type is admin. `TestClassTable_MatchesSpec` is updated, never loosened, to pass.
+- Never log a token, key, nonce, proof or login code; log a token by id only. `QUIL_TOKEN` is never read from argv.
+- Known-answer vectors in `clientauth/scram_test.go` are never changed to make a test pass.
+- Store callbacks under the store lock never call back into the Store.
+- The TCP listener binds only a loopback IP literal (`localhost` and names refused), checked before bind and after.
+
+## Web gateway
+- An addition to the `forwardable` allow-list ships with the UI that uses it; token, shutdown, kill, create or destroy types need an explicit decision in the PR.
+- The daemon reader in `bridge.run` is never paused.
+- The login code and key never appear in a URL, argv or a log. The key is checked in `web_open` before any daemon dial.
+- Host is loopback only, Origin is an exact match, the CSP is exactly the one in `checks.go`.
+- WebSocket close codes are a contract with `web/src/lib/protocol.ts`; change both together.
+- `frame_vectors.json` and `layout_vectors.json` are changed together with both the Go and TypeScript tests.
+
+## pprof (`internal/debugserver`)
+- Listens only when `QUIL_PPROF` is set, only on a loopback literal (a name is never resolved), on a private mux, with `?seconds=` clamped.

@@ -7,9 +7,9 @@ blocking: true
 
 ## Sandbox panes
 - A sandbox pane never falls back to a host spawn. An unavailable engine or an unsafe mapping fails the spawn with `SpawnError` on the pane.
-- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. `.git` internals (`objects`, `hooks`, `config`, `config.worktree`, `modules`, `worktrees`) stay read-only.
+- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. The agent can never write `.git` internals (`objects`, `hooks`, `config`, `config.worktree`, `modules`, `worktrees`), neither directly nor by replacing a parent directory of a read-only mount.
 - Containment checks run on symlink-resolved paths; a string-prefix check on unresolved paths is a defect. `$QUIL_HOME` inside a mounted path is refused.
-- Every daemon-side read of agent-writable content, under `$QUIL_HOME/sandbox/panes/<id>` or the sbx hook tree `$QUIL_HOME/sandbox/sbx/<sandbox>`, opens through `os.Root` rooted at that pane's or sandbox's tree, so a planted symlink cannot reach a host file outside it.
+- A new or changed daemon-side read of agent-writable content (any host directory a sandbox pane mounts read-write, such as `$QUIL_HOME/sandbox/panes/<id>`, the shared Claude config `$QUIL_HOME/sandbox/claude` or the sbx hook tree `$QUIL_HOME/sandbox/sbx/<sandbox>`) opens through `os.Root` rooted at that tree, so a planted symlink cannot reach a host file outside it.
 - Persisted sandbox pane types keep the `sandbox/` prefix.
 - A sandbox claude-code pane refuses to spawn without a hook binary.
 - Quil never stores its own copy of a Claude credential (the OS user environment holds the token); only Codex's `auth.json` is copied, into the pane's own `CODEX_HOME`.

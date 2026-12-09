@@ -1,7 +1,7 @@
 ---
 kind: agent
 name: cross-platform
-paths: ["cmd/**", "internal/**", "scripts/*.sh", "scripts/*.ps1", ".gitattributes", "winres/**"]
+paths: ["cmd/**", "internal/**", "scripts/*.sh", "scripts/*.ps1", ".gitattributes", ".goreleaser.yml", "winres/**"]
 blocking: true
 ---
 

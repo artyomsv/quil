@@ -21,7 +21,7 @@ Check these, citing the line:
 
 6. Process lifetime. On Windows `Session.Close()`/`WaitExit` has no deadline; closing a child must be asynchronous and bounded. Stdin EOF is not a reliable parent-death signal on Windows. Unix daemons detach with `Setsid`; Windows with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`. A running executable cannot be overwritten on either OS (rename-aside via `internal/binswap`).
 
-7. Windows tokens and jobs. A daemon spawned from an ssh session never runs with an above-Medium token; there is no fallback to the unlowered token on any failure.
+7. Windows tokens and jobs. Inside a job (as under ssh) the daemon is never spawned with an above-Medium token; a failed job query counts as kill-on-close; no failure falls back to the unlowered spawn.
 
 8. ConPTY and console. `conpty.New(width, height, flags)` takes 3 args. Never gate on `IsWindowVisible` for the console window (the ConPTY ghost window is visible); discriminate by window class. A failed `GetConsoleMode` must not be followed by `SetConsoleMode(h, 0)`. `TERM` is supplied only when absent and only on Unix.
 

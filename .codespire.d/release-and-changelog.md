@@ -5,7 +5,7 @@ paths: ["changelog.d/**", ".github/workflows/**", "scripts/promote-changelog.sh"
 # Changelog fragments, release and CI
 
 ## Fragments
-- A fragment is written for a user: what changed for them, and for a fix what was wrong before. It does not describe internals (that is `internal-*`).
+- A user-facing fragment (`added`, `changed`, `deprecated`, `removed`, `fixed`, `security`) is written for a user: what changed for them, and for a fix what was wrong before. Internals go in an `internal-*` fragment.
 - A user-facing change is never filed as `none-*`.
 - The `headline:` states the outcome, not the mechanism ("Option+Shift shortcuts work again on macOS", not "fix chord parsing").
 - No `## [` heading inside a fragment.

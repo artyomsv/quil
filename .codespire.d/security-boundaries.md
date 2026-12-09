@@ -1,5 +1,5 @@
 ---
-paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/ipc/server.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "cmd/quil/web*.go", "cmd/quil/dialtcp*.go", "web/src/lib/app.svelte.ts", "web/src/lib/connection.ts", "web/src/lib/login.ts", "web/src/lib/storage.ts", "web/src/lib/protocol.ts", "internal/debugserver/**", "docker/sandbox/**"]
+paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/daemon/daemon.go", "cmd/quil/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/ipc/server.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "cmd/quil/web*.go", "cmd/quil/dialtcp*.go", "web/src/lib/app.svelte.ts", "web/src/lib/connection.ts", "web/src/lib/login.ts", "web/src/lib/storage.ts", "web/src/lib/protocol.ts", "internal/debugserver/**", "docker/sandbox/**"]
 blocking: true
 ---
 
@@ -9,12 +9,12 @@ blocking: true
 - A sandbox pane never falls back to a host spawn. An unavailable engine or an unsafe mapping fails the spawn with `SpawnError` on the pane.
 - The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. `.git` internals (`objects`, `hooks`, `config`, `config.worktree`, `modules`, `worktrees`) stay read-only.
 - Containment checks run on symlink-resolved paths; a string-prefix check on unresolved paths is a defect. `$QUIL_HOME` inside a mounted path is refused.
-- Every daemon-side read under `$QUIL_HOME/sandbox/panes/<id>` (agent-written content) opens through `os.Root`.
+- Every daemon-side read of agent-writable content, under `$QUIL_HOME/sandbox/panes/<id>` or the sbx hook tree `$QUIL_HOME/sandbox/sbx/<sandbox>`, opens through `os.Root` rooted at that pane's or sandbox's tree, so a planted symlink cannot reach a host file outside it.
 - Persisted sandbox pane types keep the `sandbox/` prefix.
 - A sandbox claude-code pane refuses to spawn without a hook binary.
 - Quil never stores its own copy of a Claude credential (the OS user environment holds the token); only Codex's `auth.json` is copied, into the pane's own `CODEX_HOME`.
 - Quil publishes no sandbox image; the user builds one from `docker/sandbox/Dockerfile`. No code or default adds a `docker pull` or an image name on a registry.
-- Every non-interactive `sbx` call (create, mount, probes, copy, stop) goes through the client's `Runner`; only the pane's own interactive `sbx exec -it` (`ExecArgs`) starts on the pane's PTY. A new profile file that decides what runs on the host or what the cage allows is covered by `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
+- Every non-interactive `sbx` call (create, mount, probes, copy, stop) goes through the client's `Runner`. Only the interactive ones start on the pane's PTY: the pane's own `sbx exec -it` (`ExecArgs`) and the user-triggered `sbx login` (`startSbxLogin`), which needs the pane's terminal for its device flow. A new profile file that decides what runs on the host or what the cage allows is covered by `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
 
 ## Client auth (TCP listener, tokens)
 - `admitRequest` is the one rights check point. A new `Msg*` constant needs a class in the class table; an unclassified type is admin. `TestClassTable_MatchesSpec` is updated, never loosened, to pass.

@@ -8,8 +8,8 @@ blocking: true
 ## The dispatch goroutine never blocks
 - PTY stdin is written only through `Pane.EnqueueInput` (the per-pane writer goroutine). A direct `pane.PTY.Write` from a handler or dispatch goroutine is a defect.
 - `pane.PTY.Close()` (and anything that reaps a child) never runs while holding `sm.mu` or on a dispatch goroutine; detach under the lock, close via `releasePanes` or a goroutine.
-- A handler that does filesystem, git, gh, docker/sbx or network work runs it on a worker goroutine behind its own single-flight slot and a deadline; it never runs inline in dispatch.
-- Anything that writes into a VT emulator must drain the emulator's reply pipe (see `renderScreenshot`); never `em.Close` to stop it.
+- Work a handler does that can block (filesystem walks, git, gh, docker/sbx, network) runs on a worker goroutine behind its own single-flight slot and a deadline. Only a short step with its own bound (such as `lookPathWithin`) may run inline in dispatch.
+- Anything that writes into a VT emulator must drain the emulator's reply pipe (see `renderScreenshot`) and stops the drain by closing the pipe's writer, not with `em.Close` (racy against the drain's read).
 - No new code acquires `spawnMu` (or any per-pane lock) while holding `stateMu`, and `buildWorkspaceState`/list handlers read per-pane flags that a spawn may hold a lock over through atomics, not that lock.
 
 ## Queue pressure (64-slot must-deliver queue per conn)

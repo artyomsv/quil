@@ -1,5 +1,5 @@
 ---
-paths: ["cmd/quil/mcp*.go", "internal/ipc/protocol.go", "internal/daemon/create_req.go", "internal/daemon/daemon.go", "internal/daemon/task*.go", "internal/daemon/workstate*.go", "internal/daemon/screenshot*.go", "internal/daemon/mcp_spawn*.go", "docs/mcp.md"]
+paths: ["cmd/quil/mcp*.go", "internal/ipc/protocol.go", "internal/clientauth/rights.go", "internal/daemon/create_req.go", "internal/daemon/daemon.go", "internal/daemon/task*.go", "internal/daemon/workstate*.go", "internal/daemon/screenshot*.go", "internal/daemon/mcp_spawn*.go", "docs/mcp.md"]
 blocking: true
 ---
 

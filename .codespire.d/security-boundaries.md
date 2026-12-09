@@ -7,7 +7,7 @@ blocking: true
 
 ## Sandbox panes
 - A sandbox pane never falls back to a host spawn. An unavailable engine or an unsafe mapping fails the spawn with `SpawnError` on the pane.
-- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. The read-only Git pins hold, including against replacing a parent directory of a pin. Only the active linked worktree's own admin directory is writable (for its index and HEAD), with its `config.worktree` and `gitdir` pinned read-only; every other `.git` internal stays read-only.
+- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. The read-only Git pins hold, including against replacing a parent directory of a pin. Only the active linked worktree's own admin directory is writable (for its index and HEAD), with its `config.worktree` and `gitdir` pinned read-only. `objects`, `hooks`, `config`, `modules` and the other worktrees' admin directories stay read-only.
 - Containment checks run on symlink-resolved paths; a string-prefix check on unresolved paths is a defect. `$QUIL_HOME` inside a mounted path is refused.
 - A new or changed daemon-side read of agent-writable content (any host directory a sandbox pane mounts read-write, such as `$QUIL_HOME/sandbox/panes/<id>`, the shared Claude config `$QUIL_HOME/sandbox/claude` or the sbx hook tree `$QUIL_HOME/sandbox/sbx/<sandbox>`) opens through `os.Root` rooted at that tree, so a planted symlink cannot reach a host file outside it.
 - Persisted sandbox pane types keep the `sandbox/` prefix.

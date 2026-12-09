@@ -1,5 +1,5 @@
 ---
-paths: ["internal/claudehook/**", "internal/opencodehook/**", "internal/codexhook/**", "internal/hookevents/**", "internal/claudesessions/**", "internal/tui/workstate.go", "internal/tui/modelinfo.go", "internal/daemon/workstate*.go", "internal/daemon/claude*.go", "internal/daemon/daemon.go", "cmd/quild/hook.go", "cmd/quild/main.go"]
+paths: ["internal/claudehook/**", "internal/opencodehook/**", "internal/codexhook/**", "internal/hookevents/**", "internal/claudesessions/**", "internal/shellinit/**", "internal/daemon/handstart*.go", "internal/tui/workstate.go", "internal/tui/modelinfo.go", "internal/daemon/workstate*.go", "internal/daemon/claude*.go", "internal/daemon/daemon.go", "cmd/quild/hook.go", "cmd/quild/main.go"]
 blocking: true
 ---
 

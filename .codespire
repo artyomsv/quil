@@ -3,11 +3,11 @@ Quil: a terminal multiplexer for AI agents. `quil` (Bubble Tea v2 TUI, MCP bridg
 Rules every change must meet:
 
 - Production isolation: the shipped binaries resolve their data dir through `config.QuilDir()` (which honours `QUIL_HOME`) and never hard-code `~/.quil/`. Tests set `QUIL_HOME` to a temp dir. A development script sets an explicit non-production `QUIL_HOME` (as `scripts/dev.sh` does with `$PROJECT_DIR/.quil`) before it inspects, stops or cleans a daemon; relying on `QuilDir()`'s default there reaches the user's live daemon.
-- A file quil rewrites in place (config, bindings, templates, instances, plugin files, state JSON) is written through `internal/atomicfile` (workspace and ghost buffers through `internal/persist`). Never `os.WriteFile` onto the target, and never a fixed temp name.
+- A file quil rewrites in place (config, bindings, templates, instances, plugin files, state JSON) is written to a temp file and renamed over the target (`internal/atomicfile`; workspace and ghost buffers through `internal/persist`). Never `os.WriteFile` onto the target.
 - Errors are returned and wrapped with context (`fmt.Errorf("doing X: %w", err)`); no `panic` for a recoverable condition; the daemon never calls `os.Exit` outside `main` (shutdown goes through the shutdown channel so defers run).
 - Every new goroutine has a shutdown path (context, done channel or the owner's stop) that the owner's `Stop` joins or bounds.
 - No new package-level mutable state, except a swappable function var used as a test seam (`xxxFn`), which is the established pattern.
 - Platform code uses `//go:build` (never `// +build`) and one file per variant (`foo_windows.go` / `foo_unix.go` or `foo_other.go`). Logic lives in platform-neutral files; a `_windows.go` file holds syscalls only.
 - A `.go` file must be gofmt-formatted.
 - A PR that changes non-test files under `cmd/` or `internal/` adds a new `changelog.d/<type>-<slug>.md` fragment; a change with nothing to tell users adds `changelog.d/none-<slug>.md` instead. `CHANGELOG.md` is never edited by hand.
-- User-visible behaviour changes update the matching doc in the same PR: MCP tool or behaviour → `docs/mcp.md` (and the tool count in `.claude/CLAUDE.md`, `docs/mcp.md`, `templates.md`); config key → `docs/configuration.md`; keybinding → `docs/keybindings.md`; plugin field → `docs/plugin-reference.md`; new ADR → `docs/architecture.md`.
+- User-visible behaviour changes update the matching doc in the same PR: MCP tool or behaviour → `docs/mcp.md` (and the tool count wherever it is stated); config key → `docs/configuration.md`; keybinding → `docs/keybindings.md`; plugin field → `docs/plugin-reference.md`; new ADR → `docs/architecture.md`.

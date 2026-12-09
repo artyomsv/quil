@@ -181,7 +181,11 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
-          CHANGED=$(git diff --name-only "$MERGE_BASE" "$HEAD")
+          # --no-renames: a rename lists only its destination, so a build
+          # input moved into an exempt directory would vanish from the scan.
+          # core.quotePath=false: a non-ASCII path would otherwise arrive
+          # quoted and miss every anchored exemption below.
+          CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" "$HEAD")
           echo "--- changed files ---"
           echo "$CHANGED"
           echo "---"

@@ -197,7 +197,8 @@ jobs:
           #
           # Keep this list in sync with ci.yml's `changelog` job.
           if git rev-parse "$LAST_TAG" >/dev/null 2>&1; then
-            PAYLOAD=$(git diff --name-only "${LAST_TAG}..HEAD" \
+            # --no-renames and core.quotePath=false: see ci.yml's changelog job.
+            PAYLOAD=$(git -c core.quotePath=false diff --no-renames --name-only "${LAST_TAG}..HEAD" \
               | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|\.codespire\.d|changelog\.d)/' \
               | grep -vE '^[^/]+\.md$' \
               | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore|\.codespire)$' \

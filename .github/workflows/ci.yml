@@ -183,8 +183,7 @@ jobs:
           MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
           # --no-renames: a rename lists only its destination, so a build
           # input moved into an exempt directory would vanish from the scan.
-          # core.quotePath=false: a non-ASCII path would otherwise arrive
-          # quoted and miss every anchored exemption below.
+          # core.quotePath=false: a non-ASCII path is logged as written.
           CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" "$HEAD")
           echo "--- changed files ---"
           echo "$CHANGED"
@@ -238,16 +237,29 @@ jobs:
           # a pending fragment would otherwise read as payload and cut a
           # release whose five platform binaries are identical to the last tag.
           #
-          # NOTICE is listed here rather than caught by the `^[^/]+\.md$`
-          # filter above, which only covers root-level markdown — it has no
-          # extension. TRADEMARK.md is NOT listed, because that filter already
-          # has it. Both ship in the release archives and neither changes a
-          # binary.
-          CODE=$(echo "$CHANGED" \
-            | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|\.codespire\.d|changelog\.d)/' \
-            | grep -vE '^[^/]+\.md$' \
-            | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore|\.codespire)$' \
-            | grep -v '_test\.go$' || true)
+          # NOTICE is listed by name rather than caught by the root-level
+          # `*.md` exclusion — it has no extension. TRADEMARK.md is NOT listed,
+          # because that exclusion already has it. Both ship in the release
+          # archives and neither changes a binary.
+          #
+          # Git exclude pathspecs, not grep over the printed names: Git matches
+          # them against the raw path, so a name Git prints quoted (a `"`, a
+          # `\` or a control character, which core.quotePath=false still
+          # quotes) can neither slip past an exemption nor hide a payload path.
+          # `glob` magic keeps `*` from crossing a `/`, so `*.md` is root-level
+          # only.
+          EXEMPT=(
+            ':(exclude)site' ':(exclude)docs' ':(exclude)tools' ':(exclude)techdebt'
+            ':(exclude)marketing' ':(exclude).github' ':(exclude).claude'
+            ':(exclude).codespire.d' ':(exclude)changelog.d'
+            ':(exclude,glob)*.md'
+            ':(exclude)VERSION' ':(exclude)LICENSE' ':(exclude)NOTICE' ':(exclude)Makefile'
+            ':(exclude)package-lock.json' ':(exclude).gitignore' ':(exclude).gitattributes'
+            ':(exclude).editorconfig' ':(exclude).dockerignore' ':(exclude).codespire'
+            ':(exclude,glob)**/*_test.go'
+          )
+          CODE=$(git -c core.quotePath=false diff --no-renames --name-only \
+            "$MERGE_BASE" "$HEAD" -- . "${EXEMPT[@]}")
           if [ -z "$CODE" ]; then
             echo "::notice::No changes reach the binary — changelog fragment not required"
             exit 0

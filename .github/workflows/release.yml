@@ -197,12 +197,19 @@ jobs:
           #
           # Keep this list in sync with ci.yml's `changelog` job.
           if git rev-parse "$LAST_TAG" >/dev/null 2>&1; then
-            # --no-renames and core.quotePath=false: see ci.yml's changelog job.
-            PAYLOAD=$(git -c core.quotePath=false diff --no-renames --name-only "${LAST_TAG}..HEAD" \
-              | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|\.codespire\.d|changelog\.d)/' \
-              | grep -vE '^[^/]+\.md$' \
-              | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore|\.codespire)$' \
-              | grep -v '_test\.go$' || true)
+            # --no-renames and the exclude pathspecs: see ci.yml's changelog job.
+            EXEMPT=(
+              ':(exclude)site' ':(exclude)docs' ':(exclude)tools' ':(exclude)techdebt'
+              ':(exclude)marketing' ':(exclude).github' ':(exclude).claude'
+              ':(exclude).codespire.d' ':(exclude)changelog.d'
+              ':(exclude,glob)*.md'
+              ':(exclude)VERSION' ':(exclude)LICENSE' ':(exclude)NOTICE' ':(exclude)Makefile'
+              ':(exclude)package-lock.json' ':(exclude).gitignore' ':(exclude).gitattributes'
+              ':(exclude).editorconfig' ':(exclude).dockerignore' ':(exclude).codespire'
+              ':(exclude,glob)**/*_test.go'
+            )
+            PAYLOAD=$(git -c core.quotePath=false diff --no-renames --name-only \
+              "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}")
             if [ -z "$PAYLOAD" ]; then
               echo "::notice::No changes reach the binary since ${LAST_TAG} (docs/site/workflow only) — skipping release"
               echo "skip=true" >> $GITHUB_OUTPUT

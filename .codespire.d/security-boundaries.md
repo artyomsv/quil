@@ -1,5 +1,5 @@
 ---
-paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/ipc/server.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "cmd/quil/web*.go", "internal/debugserver/**", "docker/sandbox/**"]
+paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/ipc/server.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "cmd/quil/web*.go", "cmd/quil/dialtcp*.go", "web/src/lib/app.svelte.ts", "web/src/lib/connection.ts", "web/src/lib/login.ts", "web/src/lib/storage.ts", "web/src/lib/protocol.ts", "internal/debugserver/**", "docker/sandbox/**"]
 blocking: true
 ---
 
@@ -14,7 +14,7 @@ blocking: true
 - A sandbox claude-code pane refuses to spawn without a hook binary.
 - Quil never stores its own copy of a Claude credential (the OS user environment holds the token); only Codex's `auth.json` is copied, into the pane's own `CODEX_HOME`.
 - Quil publishes no sandbox image; the user builds one from `docker/sandbox/Dockerfile`. No code or default adds a `docker pull` or an image name on a registry.
-- Every `sbx` call goes through `Runner`. A new file that decides what runs on the host or what the cage allows is added to `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
+- Every non-interactive `sbx` call (create, mount, probes, copy, stop) goes through the client's `Runner`; only the pane's own interactive `sbx exec -it` (`ExecArgs`) starts on the pane's PTY. A new profile file that decides what runs on the host or what the cage allows is covered by `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
 
 ## Client auth (TCP listener, tokens)
 - `admitRequest` is the one rights check point. A new `Msg*` constant needs a class in the class table; an unclassified type is admin. `TestClassTable_MatchesSpec` is updated, never loosened, to pass.

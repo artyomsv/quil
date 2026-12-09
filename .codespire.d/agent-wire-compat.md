@@ -1,7 +1,7 @@
 ---
 kind: agent
 name: wire-compat
-paths: ["internal/ipc/**", "internal/daemon/**", "cmd/quil/**", "internal/tui/**", "internal/persist/**", "internal/layouttree/**", "internal/webgw/**", "web/src/lib/**"]
+paths: ["internal/ipc/**", "internal/clientauth/**", "internal/daemon/**", "cmd/quil/**", "internal/tui/**", "internal/persist/**", "internal/layouttree/**", "internal/webgw/**", "web/src/lib/**"]
 blocking: true
 ---
 

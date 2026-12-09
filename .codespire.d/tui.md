@@ -1,5 +1,5 @@
 ---
-paths: ["internal/tui/**", "internal/keymap/**", "internal/clipboard/**"]
+paths: ["internal/tui/**", "internal/keymap/**", "internal/clipboard/**", "internal/textsafe/**"]
 blocking: true
 ---
 

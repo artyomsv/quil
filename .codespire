@@ -9,5 +9,5 @@ Rules every change must meet:
 - No new package-level mutable state, except a swappable function var used as a test seam (`xxxFn`), which is the established pattern.
 - Platform code uses `//go:build` (never `// +build`) and one file per variant (`foo_windows.go` / `foo_unix.go` or `foo_other.go`). Logic lives in platform-neutral files; a `_windows.go` file holds syscalls only.
 - A `.go` file must be gofmt-formatted.
-- A PR that changes non-test files under `cmd/` or `internal/` adds a new `changelog.d/<type>-<slug>.md` fragment; `CHANGELOG.md` is never edited by hand.
+- A PR that changes non-test files under `cmd/` or `internal/` adds a new `changelog.d/<type>-<slug>.md` fragment; a change with nothing to tell users adds `changelog.d/none-<slug>.md` instead. `CHANGELOG.md` is never edited by hand.
 - User-visible behaviour changes update the matching doc in the same PR: MCP tool or behaviour → `docs/mcp.md` (and the tool count in `.claude/CLAUDE.md`, `docs/mcp.md`, `templates.md`); config key → `docs/configuration.md`; keybinding → `docs/keybindings.md`; plugin field → `docs/plugin-reference.md`; new ADR → `docs/architecture.md`.

@@ -7,11 +7,11 @@ blocking: true
 
 ## Sandbox panes
 - A sandbox pane never falls back to a host spawn. An unavailable engine or an unsafe mapping fails the spawn with `SpawnError` on the pane.
-- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. The agent can never write `.git` internals (`objects`, `hooks`, `config`, `config.worktree`, `modules`, `worktrees`), neither directly nor by replacing a parent directory of a read-only mount.
+- The docker mount set is the boundary: no `--privileged`, `--cap-add`, `--network` or extra mounts. The read-only Git pins hold, including against replacing a parent directory of a pin. Only the active linked worktree's own admin directory is writable (for its index and HEAD), with its `config.worktree` and `gitdir` pinned read-only; every other `.git` internal stays read-only.
 - Containment checks run on symlink-resolved paths; a string-prefix check on unresolved paths is a defect. `$QUIL_HOME` inside a mounted path is refused.
 - A new or changed daemon-side read of agent-writable content (any host directory a sandbox pane mounts read-write, such as `$QUIL_HOME/sandbox/panes/<id>`, the shared Claude config `$QUIL_HOME/sandbox/claude` or the sbx hook tree `$QUIL_HOME/sandbox/sbx/<sandbox>`) opens through `os.Root` rooted at that tree, so a planted symlink cannot reach a host file outside it.
 - Persisted sandbox pane types keep the `sandbox/` prefix.
-- A sandbox claude-code pane refuses to spawn without a hook binary.
+- A Docker claude-code pane refuses to spawn without a hook binary. Hook setup for an sbx pane is best effort.
 - Quil never stores its own copy of a Claude credential (the OS user environment holds the token); only Codex's `auth.json` is copied, into the pane's own `CODEX_HOME`.
 - Quil publishes no sandbox image; the user builds one from `docker/sandbox/Dockerfile`. No code or default adds a `docker pull` or an image name on a registry.
 - Every non-interactive `sbx` call (create, mount, probes, copy, stop) goes through the client's `Runner`. Only the interactive ones start on the pane's PTY: the pane's own `sbx exec -it` (`ExecArgs`) and the user-triggered `sbx login` (`startSbxLogin`), which needs the pane's terminal for its device flow. A new profile file that decides what runs on the host or what the cage allows is covered by `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
@@ -27,7 +27,7 @@ blocking: true
 - An addition to the `forwardable` allow-list ships with the UI that uses it; token, shutdown, kill, create or destroy types need an explicit decision in the PR.
 - The daemon reader in `bridge.run` is never paused.
 - The login code and key never appear in a URL, argv or a log. The key is checked in `web_open` before any daemon dial.
-- Host is loopback only, Origin is an exact match, the CSP is exactly the one in `checks.go`.
+- Host is loopback only and the CSP is exactly the one in `checks.go`. WebSocket upgrades, login and API writes require the page's exact Origin; API GETs may omit Origin but must match it when present. The API's fetch-metadata, session and key checks stay.
 - WebSocket close codes are a contract with `web/src/lib/protocol.ts`; change both together.
 - `frame_vectors.json` and `layout_vectors.json` are changed together with both the Go and TypeScript tests.
 

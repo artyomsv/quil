@@ -5,15 +5,15 @@ blocking: true
 
 # MCP bridge (`quil mcp`)
 
-- A tool that sends a request type newer than the oldest supported daemon calls `requireDaemon` / `requireDaemonAtLeast` with the release that added it, or `requireRequest` when the type was added on a branch. An older daemon drops unknown types silently; an ungated tool reads as a timeout.
-- Version gates compare against `VersionRespPayload.Requests` when present; never infer support from the version string alone.
+- A tool that sends a request type newer than v1.72.0 lists the type in `ipc.GatedRequests` and gates on `requireRequest(tool, reqType, minVersion)`, with the release that first handles it as the fallback floor. `requireDaemon(tool)` is a fixed v1.72.0 floor (`mcpDaemonMinVersion`) and gates only that feature set. An older daemon drops unknown types silently; an ungated tool reads as a timeout.
+- `requireRequest` trusts the daemon's advertised request list when it is non-empty and falls back to the version only when it is empty; a new gate never infers support from the version string while that list is present.
 - `create_pane` / `create_tab` never accept raw program arguments from the agent. Options are plugin toggle NAMES resolved daemon-side by `resolveToggles`; unknown names and two names from one group are refused, never dropped.
 - Worktree repo roots are resolved daemon-side from the CWD, never built by the bridge.
 - `agent_state` empty means unknown; no code or tool text may treat it as idle.
-- Typed input (`send_to_pane`, `delegate_task`, `send_keys enter`) ends with `\r`. Multi-line text to an AI pane is a bracketed paste followed by `\r` after the settle delay.
+- Enter is encoded as `\r`, never `\n` (`send_to_pane`, `delegate_task`, `send_keys enter`). A paste that is submitted is the bracketed paste first, then `\r` after a settle delay (`pasteEnterDelay` for `send_to_pane`; the daemon's own settle in `delegateTask`). `send_to_pane` honours `press_enter=false` (default true) and then sends no Enter, pasted or not.
 - `delegate_task` to a deferred AI pane boots it and refuses; it never pastes into an agent that has not loaded.
 - Unscoped list tools skip a failing REMOTE host and record the error on the host; a failure of a named host or the local daemon fails the call.
-- Values wrapped in `<<REDACT>>…<</REDACT>>` are stripped before reaching the pane and appear only as `[REDACTED]` in `mcp_log` output. A new tool that logs arguments goes through the same redaction.
+- `<<REDACT>>`/`<</REDACT>>` markers are removed before the text reaches the pane and the enclosed value is delivered unchanged (`stripRedactMarkers`). The MCP interaction log never carries the value: `send_to_pane` and `delegate_task` log a byte count and a redaction count, and every log line passes `redactSecrets`. A new tool that logs argument text logs counts, not the text.
 - A new or renamed tool, or a changed parameter, updates `docs/mcp.md`, the server instructions in `cmd/quil/mcp.go`, and the tool count wherever it is stated.
 - A tool waiting on the daemon checks `mcpBridge.dead` so a dropped link fails at once instead of timing out.
 - `QuilMCP` on the pane is the only opt-in for injecting the quil MCP server into an agent's config.

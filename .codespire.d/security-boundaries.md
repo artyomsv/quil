@@ -1,5 +1,5 @@
 ---
-paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "internal/debugserver/**", "docker/sandbox/**"]
+paths: ["internal/sandbox/**", "internal/sbx/**", "internal/daemon/sandbox*.go", "internal/claudetoken/**", "internal/userenv/**", "internal/clientauth/**", "internal/ipc/auth.go", "internal/ipc/acl*.go", "internal/ipc/token.go", "internal/ipc/server.go", "internal/daemon/auth*.go", "internal/daemon/audit*.go", "internal/daemon/rights*.go", "internal/daemon/tokens*.go", "internal/webgw/**", "internal/debugserver/**", "docker/sandbox/**"]
 blocking: true
 ---
 

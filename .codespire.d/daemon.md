@@ -15,7 +15,7 @@ blocking: true
 ## Queue pressure (64-slot must-deliver queue per conn)
 - One `broadcastState` per pass, never one per item in a loop.
 - No broadcast for a change the wire payload does not carry or nobody reads.
-- A response is sent only to an ID-bearing request (`msg.ID != ""`); id-less requests (the TUI's per-keystroke sends) get no reply, including no `error`.
+- Fire-and-forget requests (the TUI's per-keystroke `pane_input`, and other id-less sends of that kind) get no reply when `msg.ID` is empty, including no `error`. The `workspace_state` that answers `attach` and the state that answers `state_req` are sent to id-less callers too (the TUI attaches without an ID; the browser's recovery `state_req` has none) and must stay.
 - Bulk unicast replay uses `SendBlocking`, not `Send` in a loop.
 - `ipc.EncodeFrame` returns a fresh, never-pooled slice; no `sync.Pool` or buffer reuse there.
 

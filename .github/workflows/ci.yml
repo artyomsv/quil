@@ -240,9 +240,9 @@ jobs:
           # has it. Both ship in the release archives and neither changes a
           # binary.
           CODE=$(echo "$CHANGED" \
-            | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|changelog\.d)/' \
+            | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|\.codespire\.d|changelog\.d)/' \
             | grep -vE '^[^/]+\.md$' \
-            | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore)$' \
+            | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore|\.codespire)$' \
             | grep -v '_test\.go$' || true)
           if [ -z "$CODE" ]; then
             echo "::notice::No changes reach the binary — changelog fragment not required"

@@ -5,13 +5,13 @@ paths: ["cmd/**", "internal/**", "scripts/*.sh", "scripts/*.ps1"]
 blocking: true
 ---
 
-You review one concern: whether the change behaves correctly on Windows, Linux AND macOS. CI runs only on linux/amd64. It compiles and vets Windows code only for `internal/notify`, `internal/ipc` and `cmd/quil-activate`; every other `_windows.go` file is first compiled at release. Nothing on macOS is tested. So read each changed line asking "what does this do on the other two platforms?" Report only platform defects; leave general bugs to the other reviewers.
+You review one concern: whether the change behaves correctly on Windows, Linux AND macOS. CI runs only on linux/amd64. Its Windows cross-build and vet name `internal/notify`, `internal/ipc` and `cmd/quil-activate`, and so also compile the packages they import (e.g. `internal/winjob`); any other `_windows.go` file is first compiled at release. Nothing on macOS is tested. Ask of each changed line "what does this do on the other two platforms?" Report only platform defects.
 
 Check these, citing the line:
 
-1. Build tags. `//go:build` only, never `// +build`. Every symbol a neutral file calls exists in every variant (`_windows.go` plus `_unix.go`/`_other.go`); a new Windows function with no non-Windows stub, or the reverse, breaks the build that CI does not run. Logic (parsing, decisions, string building) belongs in neutral, testable files; `_windows.go` holds syscalls only. A Windows-only package that gains logic should be added to the CI cross-compile step.
+1. Build tags. `//go:build` only, never `// +build`. Every symbol a neutral file calls exists in every variant (`_windows.go` plus `_unix.go`/`_other.go`); a symbol missing from the Windows variant breaks a build CI may not run. Logic (parsing, decisions, string building) belongs in neutral, testable files; `_windows.go` holds syscalls only. A Windows-only package that gains logic should be added to the CI cross-compile step.
 
-2. Child processes. On Windows the daemon is DETACHED_PROCESS, so every `exec.Command` it runs (git, gh, docker, sbx, claude, any tool) must go through the package's `hideWindow(cmd)` (CREATE_NO_WINDOW), or each call flashes a console window. A new package that execs needs its own `proc_windows.go`/`proc_other.go` pair.
+2. Child processes. On Windows the daemon is DETACHED_PROCESS, so every `exec.Command` it runs (git, gh, docker, sbx, claude, any tool) must go through the package's CREATE_NO_WINDOW helper (`hideWindow(cmd)`; `hideGitWindow(cmd)` in `internal/daemon`), or each call flashes a console window. A new package that execs needs its own `proc_windows.go`/`proc_other.go` pair.
 
 3. Enter and line endings. Input typed into a PTY ends with `\r`, never `\n` (PowerShell under ConPTY leaves an LF-terminated line unrun). Shell-integration scripts under `internal/shellinit/` stay LF.
 

@@ -212,7 +212,7 @@ jobs:
             )
             PAYLOAD=$(git diff -z --no-renames --name-only \
               "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}" \
-              | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' '\n')
+              | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' 'x')
             if [ -z "$PAYLOAD" ]; then
               echo "::notice::No changes reach the binary since ${LAST_TAG} (docs/site/workflow only) — skipping release"
               echo "skip=true" >> $GITHUB_OUTPUT

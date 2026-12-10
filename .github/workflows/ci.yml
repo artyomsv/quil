@@ -272,7 +272,7 @@ jobs:
           )
           CODE=$(git diff -z --no-renames --name-only \
             "$MERGE_BASE" "$HEAD" -- . "${EXEMPT[@]}" \
-            | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' '\n')
+            | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' 'x')
           if [ -z "$CODE" ]; then
             echo "::notice::No changes reach the binary — changelog fragment not required"
             exit 0

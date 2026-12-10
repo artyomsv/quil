@@ -260,9 +260,9 @@ jobs:
           # `Makefile/` tree. They are dropped by exact match on the raw
           # NUL-separated names (`-z`), which Git never quotes.
           EXEMPT=(
-            ':(exclude)site' ':(exclude)docs' ':(exclude)tools' ':(exclude)techdebt'
-            ':(exclude)marketing' ':(exclude).github' ':(exclude).claude'
-            ':(exclude).codespire.d' ':(exclude)changelog.d'
+            ':(exclude,glob)site/**' ':(exclude,glob)docs/**' ':(exclude,glob)tools/**' ':(exclude,glob)techdebt/**'
+            ':(exclude,glob)marketing/**' ':(exclude,glob).github/**' ':(exclude,glob).claude/**'
+            ':(exclude,glob).codespire.d/**' ':(exclude,glob)changelog.d/**'
             ':(exclude,glob)*.md'
             ':(exclude,glob)**/*_test.go'
           )

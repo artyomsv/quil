@@ -17,7 +17,7 @@ blocking: true
 - Every non-interactive `sbx` call (create, mount, probes, copy, stop) goes through the client's `Runner`. Only the interactive ones start on the pane's PTY: the pane's own `sbx exec -it` (`ExecArgs`) and the user-triggered `sbx login` (`startSbxLogin`), which needs the pane's terminal for its device flow. A new profile file that decides what runs on the host or what the cage allows is covered by `PinnedFiles`; a pane whose pinned files no longer match the trusted digest is refused, never run anyway.
 
 ## Client auth (TCP listener, tokens)
-- A client attaching to an existing or reserved client ID must be owned by the same principal; a client never displaces one owned by another principal.
+- Refuse TCP attaches that name a live client ID or a known-principal grace reservation belonging to a different principal. The local socket can reclaim an ID. A TCP client naming a restart reservation with an unknown principal can attach as an ordinary client while the slot stays reserved for the local principal.
 - `admitRequest` is the one rights check point. A new `Msg*` constant needs a class in the class table; an unclassified type is admin. `TestClassTable_MatchesSpec` is updated, never loosened, to pass.
 - Never log a token, key, nonce, proof or login code; log a token by id only. `QUIL_TOKEN` is never read from argv.
 - Known-answer vectors in `clientauth/scram_test.go` are never changed to make a test pass.

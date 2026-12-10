@@ -181,9 +181,18 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           MERGE_BASE=$(git merge-base "$BASE" "$HEAD")
-          CHANGED=$(git diff --name-only "$MERGE_BASE" "$HEAD")
+          # --no-renames: a rename lists only its destination, so a build
+          # input moved into an exempt directory would vanish from the scan.
+          # core.quotePath=false: a non-ASCII path is logged as written. The
+          # names are contributor-controlled, so the runner's workflow-command
+          # parser is off while they print: a name such as `::warning::x.md`
+          # stays data and cannot create an annotation.
+          CHANGED=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" "$HEAD")
+          STOP_TOKEN=$(openssl rand -hex 16)
           echo "--- changed files ---"
-          echo "$CHANGED"
+          echo "::stop-commands::${STOP_TOKEN}"
+          printf '%s\n' "$CHANGED"
+          echo "::${STOP_TOKEN}::"
           echo "---"
 
           # Directory hygiene, checked on EVERY pull request — including the
@@ -234,16 +243,36 @@ jobs:
           # a pending fragment would otherwise read as payload and cut a
           # release whose five platform binaries are identical to the last tag.
           #
-          # NOTICE is listed here rather than caught by the `^[^/]+\.md$`
-          # filter above, which only covers root-level markdown — it has no
-          # extension. TRADEMARK.md is NOT listed, because that filter already
-          # has it. Both ship in the release archives and neither changes a
-          # binary.
-          CODE=$(echo "$CHANGED" \
-            | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|changelog\.d)/' \
-            | grep -vE '^[^/]+\.md$' \
-            | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore)$' \
-            | grep -v '_test\.go$' || true)
+          # NOTICE is listed by name rather than caught by the root-level
+          # `*.md` exclusion — it has no extension. TRADEMARK.md is NOT listed,
+          # because that exclusion already has it. Both ship in the release
+          # archives and neither changes a binary.
+          #
+          # Git exclude pathspecs, not grep over the printed names: Git matches
+          # them against the raw path, so a name Git prints quoted (a `"`, a
+          # `\` or a control character, which core.quotePath=false still
+          # quotes) can neither slip past an exemption nor hide a payload path.
+          # `glob` magic keeps `*` from crossing a `/`, so `*.md` is root-level
+          # only.
+          #
+          # Root FILES are not pathspecs: a pathspec also matches everything
+          # under a directory of that name, so `Makefile` would exempt a future
+          # `Makefile/` tree. They are dropped by exact match on the raw
+          # NUL-separated names (`-z`), which Git never quotes.
+          EXEMPT=(
+            ':(exclude,glob)site/**' ':(exclude,glob)docs/**' ':(exclude,glob)tools/**' ':(exclude,glob)techdebt/**'
+            ':(exclude,glob)marketing/**' ':(exclude,glob).github/**' ':(exclude,glob).claude/**'
+            ':(exclude,glob).codespire.d/**' ':(exclude,glob)changelog.d/**'
+            ':(exclude,glob)*.md'
+            ':(exclude,glob)**/*_test.go'
+          )
+          ROOT_FILES=(
+            -e VERSION -e LICENSE -e NOTICE -e Makefile -e package-lock.json
+            -e .gitignore -e .gitattributes -e .editorconfig -e .dockerignore -e .codespire
+          )
+          CODE=$(set -o pipefail; git diff -z --no-renames --name-only \
+            "$MERGE_BASE" "$HEAD" -- . "${EXEMPT[@]}" \
+            | { grep -azvxF "${ROOT_FILES[@]}" || test "$?" -eq 1; } | tr '\0' 'x')
           if [ -z "$CODE" ]; then
             echo "::notice::No changes reach the binary — changelog fragment not required"
             exit 0

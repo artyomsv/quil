@@ -197,11 +197,22 @@ jobs:
           #
           # Keep this list in sync with ci.yml's `changelog` job.
           if git rev-parse "$LAST_TAG" >/dev/null 2>&1; then
-            PAYLOAD=$(git diff --name-only "${LAST_TAG}..HEAD" \
-              | grep -vE '^(site|docs|tools|techdebt|marketing|\.github|\.claude|changelog\.d)/' \
-              | grep -vE '^[^/]+\.md$' \
-              | grep -vE '^(VERSION|LICENSE|NOTICE|Makefile|package-lock\.json|\.gitignore|\.gitattributes|\.editorconfig|\.dockerignore)$' \
-              | grep -v '_test\.go$' || true)
+            # --no-renames and the exclude pathspecs: see ci.yml's changelog job.
+            EXEMPT=(
+              ':(exclude,glob)site/**' ':(exclude,glob)docs/**' ':(exclude,glob)tools/**' ':(exclude,glob)techdebt/**'
+              ':(exclude,glob)marketing/**' ':(exclude,glob).github/**' ':(exclude,glob).claude/**'
+              ':(exclude,glob).codespire.d/**' ':(exclude,glob)changelog.d/**'
+              ':(exclude,glob)*.md'
+              ':(exclude,glob)**/*_test.go'
+            )
+            # Root files by exact raw name, not pathspec: see ci.yml.
+            ROOT_FILES=(
+              -e VERSION -e LICENSE -e NOTICE -e Makefile -e package-lock.json
+              -e .gitignore -e .gitattributes -e .editorconfig -e .dockerignore -e .codespire
+            )
+            PAYLOAD=$(set -o pipefail; git diff -z --no-renames --name-only \
+              "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}" \
+              | { grep -azvxF "${ROOT_FILES[@]}" || test "$?" -eq 1; } | tr '\0' 'x')
             if [ -z "$PAYLOAD" ]; then
               echo "::notice::No changes reach the binary since ${LAST_TAG} (docs/site/workflow only) — skipping release"
               echo "skip=true" >> $GITHUB_OUTPUT

@@ -210,9 +210,9 @@ jobs:
               -e VERSION -e LICENSE -e NOTICE -e Makefile -e package-lock.json
               -e .gitignore -e .gitattributes -e .editorconfig -e .dockerignore -e .codespire
             )
-            PAYLOAD=$(git diff -z --no-renames --name-only \
+            PAYLOAD=$(set -o pipefail; git diff -z --no-renames --name-only \
               "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}" \
-              | { grep -azvxF "${ROOT_FILES[@]}" || true; } | tr '\0' 'x')
+              | { grep -azvxF "${ROOT_FILES[@]}" || test "$?" -eq 1; } | tr '\0' 'x')
             if [ -z "$PAYLOAD" ]; then
               echo "::notice::No changes reach the binary since ${LAST_TAG} (docs/site/workflow only) — skipping release"
               echo "skip=true" >> $GITHUB_OUTPUT

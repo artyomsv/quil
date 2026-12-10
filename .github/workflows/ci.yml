@@ -254,18 +254,25 @@ jobs:
           # quotes) can neither slip past an exemption nor hide a payload path.
           # `glob` magic keeps `*` from crossing a `/`, so `*.md` is root-level
           # only.
+          #
+          # Root FILES are not pathspecs: a pathspec also matches everything
+          # under a directory of that name, so `Makefile` would exempt a future
+          # `Makefile/` tree. They are dropped by exact match on the raw
+          # NUL-separated names (`-z`), which Git never quotes.
           EXEMPT=(
             ':(exclude)site' ':(exclude)docs' ':(exclude)tools' ':(exclude)techdebt'
             ':(exclude)marketing' ':(exclude).github' ':(exclude).claude'
             ':(exclude).codespire.d' ':(exclude)changelog.d'
             ':(exclude,glob)*.md'
-            ':(exclude)VERSION' ':(exclude)LICENSE' ':(exclude)NOTICE' ':(exclude)Makefile'
-            ':(exclude)package-lock.json' ':(exclude).gitignore' ':(exclude).gitattributes'
-            ':(exclude).editorconfig' ':(exclude).dockerignore' ':(exclude).codespire'
             ':(exclude,glob)**/*_test.go'
           )
-          CODE=$(git -c core.quotePath=false diff --no-renames --name-only \
-            "$MERGE_BASE" "$HEAD" -- . "${EXEMPT[@]}")
+          ROOT_FILES=(
+            -e VERSION -e LICENSE -e NOTICE -e Makefile -e package-lock.json
+            -e .gitignore -e .gitattributes -e .editorconfig -e .dockerignore -e .codespire
+          )
+          CODE=$(git diff -z --no-renames --name-only \
+            "$MERGE_BASE" "$HEAD" -- . "${EXEMPT[@]}" \
+            | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' '\n')
           if [ -z "$CODE" ]; then
             echo "::notice::No changes reach the binary — changelog fragment not required"
             exit 0

@@ -203,13 +203,16 @@ jobs:
               ':(exclude)marketing' ':(exclude).github' ':(exclude).claude'
               ':(exclude).codespire.d' ':(exclude)changelog.d'
               ':(exclude,glob)*.md'
-              ':(exclude)VERSION' ':(exclude)LICENSE' ':(exclude)NOTICE' ':(exclude)Makefile'
-              ':(exclude)package-lock.json' ':(exclude).gitignore' ':(exclude).gitattributes'
-              ':(exclude).editorconfig' ':(exclude).dockerignore' ':(exclude).codespire'
               ':(exclude,glob)**/*_test.go'
             )
-            PAYLOAD=$(git -c core.quotePath=false diff --no-renames --name-only \
-              "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}")
+            # Root files by exact raw name, not pathspec: see ci.yml.
+            ROOT_FILES=(
+              -e VERSION -e LICENSE -e NOTICE -e Makefile -e package-lock.json
+              -e .gitignore -e .gitattributes -e .editorconfig -e .dockerignore -e .codespire
+            )
+            PAYLOAD=$(git diff -z --no-renames --name-only \
+              "${LAST_TAG}..HEAD" -- . "${EXEMPT[@]}" \
+              | { grep -zvxF "${ROOT_FILES[@]}" || true; } | tr '\0' '\n')
             if [ -z "$PAYLOAD" ]; then
               echo "::notice::No changes reach the binary since ${LAST_TAG} (docs/site/workflow only) — skipping release"
               echo "skip=true" >> $GITHUB_OUTPUT

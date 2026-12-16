@@ -284,6 +284,7 @@ func (m *Model) disconnectDest(dest string) bool {
 	// leaves with its [[destinations]] entry in forgetDestination.
 	delete(m.pausedDests, dest)
 	delete(m.pausedAt, dest)
+	delete(m.coveredSince, dest)
 	// The rights the last login granted, and what a viewer of it followed: a
 	// later connect of the same name logs in again and records its own, and a
 	// leftover read-only entry would gate a destination that no longer exists.

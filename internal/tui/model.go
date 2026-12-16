@@ -588,6 +588,11 @@ type Model struct {
 	// ladder from the first rung (resetAfterLongPause, linkpause.go).
 	pausedAt    map[string]time.Time
 	allPausedAt time.Time
+	// coveredSince is, for a host whose own pause ended while the
+	// session-wide one went on, when its continuous pause really began (its
+	// own start, earlier than allPausedAt). Overlapping pauses are one pause
+	// to the host, so the session-wide resume measures from here.
+	coveredSince map[string]time.Time
 	// reconnectPlateau and reconnectMaxAttempts are [reconnect] as resolved at
 	// launch (NewModel → resolveReconnect). The zero values are the ladder as
 	// it was before the table existed — the default plateau and no attempt

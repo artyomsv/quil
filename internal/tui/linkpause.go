@@ -98,8 +98,30 @@ func (m *Model) clearDestPause(dest string) {
 	if !m.hostPaused(dest) {
 		return
 	}
+	// The session-wide pause goes on covering this host, so its pause has not
+	// ended: keep when it began, or the session-wide resume measures only its
+	// own part of one continuous pause.
+	if m.allPaused {
+		if since := m.pausedAt[dest]; !since.IsZero() && since.Before(m.allPausedAt) {
+			if m.coveredSince == nil {
+				m.coveredSince = map[string]time.Time{}
+			}
+			m.coveredSince[dest] = since
+		}
+	}
 	m.SetDestPaused(dest, false)
 	m.persistDestPaused(dest, false)
+}
+
+// earlierPause is the earlier of two pause starts; a zero one is absent.
+func earlierPause(a, b time.Time) time.Time {
+	switch {
+	case a.IsZero():
+		return b
+	case b.IsZero() || a.Before(b):
+		return a
+	}
+	return b
 }
 
 // resumeDest clears the pause and dials dest at once; a failure afterwards

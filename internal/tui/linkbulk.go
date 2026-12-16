@@ -119,12 +119,20 @@ func (m Model) toggleRemotesPaused() (tea.Model, tea.Cmd) {
 	// A long session-wide pause restarts each covered ladder from the first
 	// rung (resetAfterLongPause). An individually paused host stays paused,
 	// and its own resume measures its own pause.
+	// Overlapping pauses are ONE pause to the host: a host resumed on its own
+	// while this pause went on is measured from its own earlier start
+	// (coveredSince), and a host still paused on its own carries this pause's
+	// start into its own if this one began first, so its later resume measures
+	// the whole stretch.
 	for _, dest := range m.remoteDests() {
-		if !m.hostPaused(dest) {
-			m.resetAfterLongPause(dest, m.allPausedAt)
+		if m.hostPaused(dest) {
+			m.pausedAt[dest] = earlierPause(m.pausedAt[dest], m.allPausedAt)
+			continue
 		}
+		m.resetAfterLongPause(dest, earlierPause(m.allPausedAt, m.coveredSince[dest]))
 	}
 	m.allPausedAt = time.Time{}
+	m.coveredSince = nil
 	log.Printf("remote: reconnecting to all remote hosts resumed by the user")
 	m, cmds, _ := m.dialDownRemotes()
 	flash := "Reconnecting to all remote hosts resumed"

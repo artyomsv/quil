@@ -334,3 +334,78 @@ func TestLongPause_SessionWideResumeRestartsTheLadder(t *testing.T) {
 		t.Error("allPausedAt outlived the pause")
 	}
 }
+
+// Overlapping pauses are ONE pause to the host. Session-wide at t0, the
+// host's own at t9, session-wide resume at t10 (the host stays paused), the
+// host's resume at t11: eleven minutes without a retry, so the ladder
+// restarts — measuring only the host's own two minutes would not
+// (review finding on PR 304).
+func TestLongPause_OwnPauseCarriesAnEarlierSessionWidePause(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m, now := pauseClockModel(t, d)
+	start := *now
+	updated, _ := m.toggleRemotesPaused()
+	got := updated.(Model)
+
+	*now = start.Add(9 * time.Minute)
+	got.pauseDest(testDest)
+	*now = start.Add(10 * time.Minute)
+	updated, cmd := got.toggleRemotesPaused()
+	got = updated.(Model)
+	if n := len(retryNowDials(cmd)); n != 0 {
+		t.Fatalf("the session-wide resume dialled a host still paused on its own (%d dials)", n)
+	}
+
+	*now = start.Add(11 * time.Minute)
+	updated, cmd = got.resumeDest(testDest)
+	got = updated.(Model)
+	if n := len(retryNowDials(cmd)); n != 1 {
+		t.Fatalf("resume dialled %d time(s), want 1", n)
+	}
+	if a := got.linkOf(testDest).attempt; a != 0 {
+		t.Errorf("attempt = %d after 11 minutes of overlapping pauses, want 0", a)
+	}
+}
+
+// The other order: the host's own pause at t0, the session-wide one at t3,
+// the host resumed at t5 (still covered; five minutes, no reset), the
+// session-wide resume at t11 — eleven minutes from the host's own start.
+func TestLongPause_SessionWideResumeCarriesAnEarlierOwnPause(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m, now := pauseClockModel(t, d)
+	start := *now
+	m.pauseDest(testDest)
+
+	*now = start.Add(3 * time.Minute)
+	updated, _ := m.toggleRemotesPaused()
+	got := updated.(Model)
+
+	*now = start.Add(5 * time.Minute)
+	updated, cmd := got.resumeDest(testDest)
+	got = updated.(Model)
+	dials := retryNowDials(cmd)
+	if len(dials) != 1 {
+		t.Fatalf("the host's resume dialled %d time(s), want 1", len(dials))
+	}
+	if a := got.linkOf(testDest).attempt; a != 5 {
+		t.Fatalf("attempt = %d after a five-minute own pause, want 5 (no reset yet)", a)
+	}
+	// The dial fails; under the session-wide pause it arms nothing.
+	got, armed := failDial(t, got, dials[0].gen)
+	if armed {
+		t.Fatal("a failure under the session-wide pause armed a retry")
+	}
+
+	*now = start.Add(11 * time.Minute)
+	updated, cmd = got.toggleRemotesPaused()
+	got = updated.(Model)
+	if n := len(retryNowDials(cmd)); n != 1 {
+		t.Fatalf("the session-wide resume dialled %d time(s), want 1", n)
+	}
+	if a := got.linkOf(testDest).attempt; a != 0 {
+		t.Errorf("attempt = %d after 11 minutes of overlapping pauses, want 0", a)
+	}
+	if got.coveredSince != nil {
+		t.Error("coveredSince outlived the session-wide pause")
+	}
+}

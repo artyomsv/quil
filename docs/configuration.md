@@ -327,7 +327,7 @@ max_attempts = 30     # and stop after 30 failures in a row
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `max_delay` | `"5m"` | The longest wait between two automatic attempts. A Go duration such as `"90s"`, `"5m"` or `"1h"`, from `30s` to `1h`. The first attempts still follow the fast curve (half a second, doubling, at most 30 s); from the fifth attempt on, the wait settles at this value, with up to half of it taken off at random. Applies to every reconnect the TUI runs. |
+| `max_delay` | `"5m"` | The longest wait between two automatic attempts. A Go duration such as `"90s"`, `"5m"` or `"1h"`, from `30s` to `1h`. The wait starts at half a second and doubles with each attempt (at most 30 s for the first four attempts) until it reaches this value; from then on every wait is this value, with up to half of it taken off at random. With the default it is reached at about the eleventh attempt, with `"45s"` at the eighth. Applies to every reconnect the TUI runs. |
 | `max_attempts` | `0` | After this many failed attempts in a row, Quil stops retrying that **remote** host. `0` never stops. |
 
 When `max_attempts` is reached the host's link **parks**: the project row shows

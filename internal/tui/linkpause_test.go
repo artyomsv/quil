@@ -570,3 +570,30 @@ func TestPause_HomeDestIsNeverSaved(t *testing.T) {
 		t.Errorf("the --remote host's pause was saved (file %+v, memory %+v)", cfg.Destinations, got.cfg.Destinations)
 	}
 }
+
+// Resume on a healthy host paused in advance only lifts the pause: the link is
+// up, so there is nothing to dial and no ladder to start.
+func TestPause_ResumeOnAHealthyHostDialsNothing(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m := pausedLadderModel(t, d)
+	m.links = nil // the host is up
+
+	got, _ := chooseProjectMenuRow(t, m, ctxActTogglePause)
+	if !got.destPaused(testDest) {
+		t.Fatal("fixture: the healthy host was not paused")
+	}
+	got, cmd := chooseProjectMenuRow(t, &got, ctxActTogglePause)
+
+	if got.destPaused(testDest) {
+		t.Error("Resume reconnecting left the healthy host paused")
+	}
+	if n := len(retryNowDials(cmd)); n != 0 || d.calls != 0 {
+		t.Errorf("resuming a healthy host dialled it (dials=%d, calls=%d)", n, d.calls)
+	}
+	if got.linkOf(testDest).active {
+		t.Error("resuming a healthy host started a reconnect ladder")
+	}
+	if !strings.Contains(got.flashText, "resumed") {
+		t.Errorf("flash = %q, want it to say reconnecting resumed", got.flashText)
+	}
+}

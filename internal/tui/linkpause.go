@@ -55,8 +55,25 @@ func (m *Model) pauseDest(dest string) {
 	}
 	m.SetDestPaused(dest, true)
 	log.Printf("remote: reconnecting to %s paused by the user", m.linkHost(dest))
-	m.persistDestPaused(dest, true)
+	// Saved only for a host that is DOWN. A pause on a healthy host means "if
+	// it drops, don't retry": nothing clears it while the link stays up, so a
+	// saved flag would skip a host that never went down at the next launch.
+	// beginReconnect saves it when the link does drop.
+	if m.destDown(dest) {
+		m.persistDestPaused(dest, true)
+	}
 	m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " paused")
+}
+
+// destDown reports whether dest's link is down: a ladder (active or parked)
+// or an offline stand-in row. The same test linkGlyph uses for the ‖ marker.
+func (m Model) destDown(dest string) bool {
+	ls := m.linkOf(dest)
+	if ls.active || ls.parked {
+		return true
+	}
+	p := m.projectForDest(dest)
+	return p != nil && p.Offline != nil
 }
 
 // clearDestPause drops a pause from memory and from the config. A no-op for a
@@ -109,6 +126,13 @@ func (m Model) resumeDest(dest string) (tea.Model, tea.Cmd) {
 // A destination that is not a [[destinations]] entry (the --remote host) is
 // paused for this session only: nothing to write, and no error.
 func (m *Model) persistDestPaused(dest string, paused bool) {
+	// The host this client was started against (`--remote`/`--connect`) is
+	// session-only even when it is ALSO a [[destinations]] entry, which is
+	// common: m.cfg is the whole file, and only the launch dial skips the
+	// primary. Writing it would skip that host at the next plain launch.
+	if dest == m.homeDest {
+		return
+	}
 	found := false
 	for i := range m.cfg.Destinations {
 		if m.cfg.Destinations[i].Dest == dest {

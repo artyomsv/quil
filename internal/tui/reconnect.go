@@ -1244,6 +1244,9 @@ func (m Model) beginReconnect(dest string, cause error) (tea.Model, tea.Cmd) {
 	if m.destPaused(dest) {
 		log.Printf("remote link to %s lost; reconnecting is paused: %v", m.linkHost(dest), cause)
 		m.handleLinkLost(dest, cause)
+		// A pause set while the host was up is held in memory only; now that
+		// it is down, the pause is what the next launch must honour.
+		m.persistDestPaused(dest, true)
 		return m, nil
 	}
 	log.Printf("remote link to %s lost, reconnecting: %v", m.linkHost(dest), cause)

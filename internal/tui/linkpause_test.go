@@ -374,7 +374,7 @@ func TestPause_DisconnectForgetsThePause(t *testing.T) {
 func TestPause_PersistsToTheDestinationEntry(t *testing.T) {
 	d := &recordingDialer{err: errors.New("refused")}
 	m := pausedLadderModel(t, d)
-	m.links = nil // a healthy host, paused in advance
+	// The host is down (the fixture ladder is active): only a down host is saved.
 	m.cfg.Destinations = []config.Destination{{Dest: "other"}, {Dest: testDest}}
 	if err := config.Save(config.ConfigPath(), m.cfg); err != nil {
 		t.Fatal(err)
@@ -505,5 +505,68 @@ func TestPause_ConnectingThePausedHostClearsThePause(t *testing.T) {
 	}
 	if len(cfg.Destinations) != 1 || cfg.Destinations[0].Paused {
 		t.Errorf("config destinations = %+v, want the entry unpaused", cfg.Destinations)
+	}
+}
+
+// A pause on a HEALTHY host means "if it drops, don't retry". Nothing clears
+// it while the link stays up, so it is not saved then — a saved flag would
+// skip a host that never went down at the next launch. When the link does
+// drop, the pause is saved, because that is when the next launch must honour it.
+func TestPause_HealthyHostIsSavedOnlyWhenItDrops(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	m, _ := routerModel("", "gpu01")
+	m.SetRedialFunc("gpu01", func(Client) (Client, error) { return nil, errors.New("refused") })
+	m.cfg.Destinations = []config.Destination{{Dest: "gpu01"}}
+	if err := config.Save(config.ConfigPath(), m.cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	m.pauseDest("gpu01")
+	if !m.destPaused("gpu01") {
+		t.Fatal("fixture: the healthy host was not paused")
+	}
+	if cfg, err := config.Load(config.ConfigPath()); err != nil || cfg.Destinations[0].Paused {
+		t.Fatalf("a pause on a healthy host was saved (err=%v, %+v)", err, cfg.Destinations)
+	}
+	if m.cfg.Destinations[0].Paused {
+		t.Fatal("a pause on a healthy host reached the in-memory config; the exit save would write it")
+	}
+
+	updated, _ := m.Update(linkLostMsg{gen: m.clientGen, dest: "gpu01", err: errors.New("EOF")})
+	got := updated.(Model)
+	cfg, err := config.Load(config.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Destinations[0].Paused {
+		t.Errorf("the host dropped while paused but the pause was not saved: %+v", cfg.Destinations)
+	}
+	if !got.cfg.Destinations[0].Paused {
+		t.Error("the in-memory config was not updated on the drop")
+	}
+}
+
+// The host this client was started against (--remote) is paused for the
+// session only, even when it is ALSO a [[destinations]] entry: writing it
+// would skip that host at the next plain launch.
+func TestPause_HomeDestIsNeverSaved(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m := pausedLadderModel(t, d) // the fixture ladder is active: the host is down
+	m.SetHomeDest(testDest)
+	m.cfg.Destinations = []config.Destination{{Dest: testDest}}
+	if err := config.Save(config.ConfigPath(), m.cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := chooseProjectMenuRow(t, m, ctxActTogglePause)
+	if !got.destPaused(testDest) {
+		t.Fatal("the --remote host was not paused for the session")
+	}
+	cfg, err := config.Load(config.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Destinations[0].Paused || got.cfg.Destinations[0].Paused {
+		t.Errorf("the --remote host's pause was saved (file %+v, memory %+v)", cfg.Destinations, got.cfg.Destinations)
 	}
 }

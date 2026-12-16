@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/ipc"
 )
 
@@ -190,8 +191,43 @@ const (
 	// everything it cannot classify, which is the default — exit code 255
 	// covers both a permanent denial and a transient timeout, so an unmatched
 	// message stays transient on purpose.
-	reconnectSlowMaxDelay = 5 * time.Minute
+	//
+	// This is the DEFAULT plateau: [reconnect] max_delay replaces it per
+	// session (Model.reconnectPlateau, read at launch). The value lives in
+	// config so the config default and the ladder's cannot drift.
+	reconnectSlowMaxDelay = config.DefaultReconnectMaxDelay
 )
+
+// errReconnectGaveUp is the cause a link parked by [reconnect] max_attempts
+// carries, wrapped with the count and the last dial error, so the banner and
+// the log say the limit was reached rather than repeating an ssh error.
+var errReconnectGaveUp = errors.New("gave up")
+
+// resolveReconnect reads [reconnect] once, at launch, logging every value it
+// had to correct: a bad value is clamped or replaced, never fatal.
+func resolveReconnect(c config.ReconnectConfig) (time.Duration, int) {
+	plateau, maxAttempts, problems := c.Resolve()
+	for _, p := range problems {
+		log.Printf("config: %s", p)
+	}
+	return plateau, maxAttempts
+}
+
+// attemptLimitReached reports whether dest's ladder has used up [reconnect]
+// max_attempts: its current attempt number is at or past the limit.
+//
+// Remote destinations only (canPauseDest): the local daemon's ladder parks by
+// itself after localRedialAttempts (cmd/quil/redial_local.go), a bound short
+// enough that a user limit adds nothing there.
+//
+// The count is the ladder's own attempt number, so it resets exactly where
+// that does — a successful reconnect — and follows the flap carry: a link
+// that died again within reconnectFlapWindow continues its count, because
+// beginReconnect treats that as the same outage.
+func (m Model) attemptLimitReached(dest string) bool {
+	return m.reconnectMaxAttempts > 0 && m.canPauseDest(dest) &&
+		m.linkOf(dest).attempt >= m.reconnectMaxAttempts
+}
 
 // reconnectDelay returns how long to wait before attempt n (1-based).
 //
@@ -204,6 +240,18 @@ const (
 // zero, and a near-instant retry against a host that is still down is a hot
 // loop with extra steps. Half jitter keeps the herd spread without that.
 func reconnectDelay(attempt int, jitter float64) time.Duration {
+	return reconnectDelayWith(attempt, jitter, reconnectSlowMaxDelay)
+}
+
+// reconnectDelayWith is reconnectDelay with the plateau as a parameter — the
+// configured [reconnect] max_delay. A non-positive plateau is the default.
+// The early rungs are capped at min(reconnectMaxDelay, plateau), so the curve
+// never rises above its own plateau; config clamps max_delay to at least
+// reconnectMaxDelay, so at any configured value the early cap is unchanged.
+func reconnectDelayWith(attempt int, jitter float64, plateau time.Duration) time.Duration {
+	if plateau <= 0 {
+		plateau = reconnectSlowMaxDelay
+	}
 	if attempt < 1 {
 		attempt = 1
 	}
@@ -222,9 +270,14 @@ func reconnectDelay(attempt int, jitter float64) time.Duration {
 	// multiple of 2^(8+shift) ≥ 2^43 ns, three orders of magnitude above the
 	// cap, so it is caught by the first clause. The two together are exactly
 	// sufficient.
-	ceiling := reconnectMaxDelay
+	// Not the min builtin: log_viewer_test.go declares a package-level
+	// min(int, int), which shadows it in the test build.
+	ceiling := time.Duration(reconnectMaxDelay)
+	if plateau < ceiling {
+		ceiling = plateau
+	}
 	if attempt > reconnectDecayAfter {
-		ceiling = reconnectSlowMaxDelay
+		ceiling = plateau
 	}
 	if d > ceiling || d <= 0 {
 		d = ceiling
@@ -701,6 +754,10 @@ func (m Model) retryNow(dest string) (tea.Model, tea.Cmd) {
 	// Cleared before the dialing check, so a press during a dial still resumes.
 	// Only the host's own pause: under the session-wide pause the press dials
 	// once and a failure arms nothing, because destPaused is still true.
+	// A long own pause restarts the ladder from the first rung first.
+	if m.hostPaused(dest) {
+		m.resetAfterLongPause(dest, m.pausedAt[dest])
+	}
 	m.clearDestPause(dest)
 	ls := m.linkFor(dest)
 	if ls.dialing {
@@ -1271,7 +1328,7 @@ func (m Model) beginReconnect(dest string, cause error) (tea.Model, tea.Cmd) {
 func (m Model) scheduleRedial(dest string) (tea.Model, tea.Cmd) {
 	ls := m.linkFor(dest)
 	ls.attempt++
-	delay := reconnectDelay(ls.attempt, rand.Float64())
+	delay := reconnectDelayWith(ls.attempt, rand.Float64(), m.reconnectPlateau)
 	ls.nextAt = time.Now().Add(delay)
 	log.Printf("remote: reconnect attempt %d to %s in %v (last error: %v)",
 		ls.attempt, m.linkHost(dest), delay.Round(time.Millisecond), ls.lastErr)

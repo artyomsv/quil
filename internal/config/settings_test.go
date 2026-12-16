@@ -57,6 +57,15 @@ func TestSettings_AcceptAndRefuse(t *testing.T) {
 		{"ui.unfocused_dim", "0.95", false, ""},
 		{"overlay.idle_timeout_minutes", "0", true, "0"},
 		{"overlay.max_live", "-1", false, ""},
+		{"reconnect.max_delay", " 90s ", true, "90s"},
+		{"reconnect.max_delay", "30s", true, "30s"},
+		{"reconnect.max_delay", "1h", true, "1h"},
+		{"reconnect.max_delay", "29s", false, ""},
+		{"reconnect.max_delay", "61m", false, ""},
+		{"reconnect.max_delay", "soon", false, ""},
+		{"reconnect.max_attempts", "0", true, "0"},
+		{"reconnect.max_attempts", "12", true, "12"},
+		{"reconnect.max_attempts", "-1", false, ""},
 		{"logging.level", "warn", true, "warn"},
 		{"logging.level", "trace", false, ""},
 		{"ui.show_disclaimer", "false", true, "false"},
@@ -134,6 +143,29 @@ func TestSettings_DimSwitchActsOnState(t *testing.T) {
 	}
 	if cfg.UI.UnfocusedDimEnabled || cfg.UI.UnfocusedDim != 0.35 {
 		t.Fatalf("off must keep the level: %+v", cfg.UI)
+	}
+}
+
+// The delay row shows the value the ladder uses: a hand-edited one that
+// Resolve corrects reads as the corrected value, and a bad max_attempts does
+// not disturb it.
+func TestSettings_ReconnectMaxDelayShowsTheValueInUse(t *testing.T) {
+	s, _ := config.LookupSetting("reconnect.max_delay")
+	cfg := config.Default()
+	if got := s.Get(cfg); got != "5m" {
+		t.Fatalf("default shows %q, want 5m", got)
+	}
+	cfg.Reconnect.MaxDelay = "1s"
+	if got := s.Get(cfg); got != "30s" {
+		t.Fatalf("below range shows %q, want 30s", got)
+	}
+	cfg.Reconnect.MaxDelay = "garbage"
+	if got := s.Get(cfg); got != "5m0s" {
+		t.Fatalf("garbage shows %q, want the default 5m0s", got)
+	}
+	cfg.Reconnect.MaxDelay, cfg.Reconnect.MaxAttempts = "2m", -4
+	if got := s.Get(cfg); got != "2m" {
+		t.Fatalf("a negative max_attempts changed the delay row to %q", got)
 	}
 }
 

@@ -230,6 +230,32 @@ func Settings() []Setting {
 			func(c *Config) *int { return &c.Overlay.IdleTimeoutMinutes }),
 		intRow("overlay.max_live", g, "Max live overlays", AppliesNow, 0, "must be a whole number, 0 or more",
 			func(c *Config) *int { return &c.Overlay.MaxLive }),
+		// The reconnect ladder reads both at TUI launch (ReconnectConfig.Resolve).
+		// The delay is refused outside its range rather than clamped, so the row
+		// never stores a value the ladder would not use; Get shows the value in
+		// use when a hand-edited one was corrected.
+		{
+			Key: "reconnect.max_delay", Group: g, Label: "Reconnect max delay", Kind: SettingDuration, Applies: AppliesNextStart,
+			Get: func(c Config) string {
+				// Only the delay: a bad max_attempts must not change this row.
+				d, _, problems := ReconnectConfig{MaxDelay: c.Reconnect.MaxDelay}.Resolve()
+				if len(problems) == 0 && strings.TrimSpace(c.Reconnect.MaxDelay) != "" {
+					return c.Reconnect.MaxDelay
+				}
+				return d.String()
+			},
+			Set: func(c *Config, v string) error {
+				v = strings.TrimSpace(v)
+				d, err := time.ParseDuration(v)
+				if err != nil || d < MinReconnectMaxDelay || d > MaxReconnectMaxDelay {
+					return errors.New("must be a duration from 30s to 1h, e.g. 5m")
+				}
+				c.Reconnect.MaxDelay = v
+				return nil
+			},
+		},
+		intRow("reconnect.max_attempts", g, "Reconnect max attempts", AppliesNextStart, 0, "must be a whole number, 0 (never give up) or more",
+			func(c *Config) *int { return &c.Reconnect.MaxAttempts }),
 		enumRow("logging.level", g, "Log level", AppliesNextStart, LogLevels,
 			func(c Config) string { return c.Logging.Level }, func(c *Config, v string) { c.Logging.Level = v }),
 		boolRow("ui.show_disclaimer", g, "Show disclaimer", AppliesNextStart, func(c *Config) *bool { return &c.UI.ShowDisclaimer }),

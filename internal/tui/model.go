@@ -583,6 +583,22 @@ type Model struct {
 	// reconnects (remote.pause_all, linkbulk.go). Session only: never written
 	// to the config, so every launch starts with it off. destPaused ORs it in.
 	allPaused bool
+	// pausedAt is when each host's own pause began, and allPausedAt when the
+	// session-wide one did: a resume after a long pause restarts that host's
+	// ladder from the first rung (resetAfterLongPause, linkpause.go).
+	pausedAt    map[string]time.Time
+	allPausedAt time.Time
+	// coveredSince is, for a host whose own pause ended while the
+	// session-wide one went on, when its continuous pause really began (its
+	// own start, earlier than allPausedAt). Overlapping pauses are one pause
+	// to the host, so the session-wide resume measures from here.
+	coveredSince map[string]time.Time
+	// reconnectPlateau and reconnectMaxAttempts are [reconnect] as resolved at
+	// launch (NewModel → resolveReconnect). The zero values are the ladder as
+	// it was before the table existed — the default plateau and no attempt
+	// limit — which is what every Model literal a test builds gets.
+	reconnectPlateau     time.Duration
+	reconnectMaxAttempts int
 	// listenCountFn is a test seam: production leaves it nil. It exists because
 	// the failure it guards — a SECOND reader of the router's channel — has no
 	// error to assert on, only reordering.
@@ -1499,12 +1515,21 @@ func (m *Model) SetDestPaused(dest string, paused bool) {
 	}
 	if !paused {
 		delete(m.pausedDests, dest)
+		delete(m.pausedAt, dest)
 		return
 	}
 	if m.pausedDests == nil {
 		m.pausedDests = map[string]bool{}
 	}
 	m.pausedDests[dest] = true
+	// When the pause began, kept from the first call: pausing a paused host
+	// again does not restart the clock.
+	if _, ok := m.pausedAt[dest]; !ok {
+		if m.pausedAt == nil {
+			m.pausedAt = map[string]time.Time{}
+		}
+		m.pausedAt[dest] = m.clock()
+	}
 }
 
 // NewModel builds the client.
@@ -1573,6 +1598,7 @@ func NewModel(client Client, cfg config.Config, version string, registry *plugin
 	// nil filter that shows everything.
 	m.notifications.SetGroups(groupFilterFrom(cfg.Notification.Events))
 	m.initKeymap()
+	m.reconnectPlateau, m.reconnectMaxAttempts = resolveReconnect(cfg.Reconnect)
 	return m
 }
 
@@ -2431,6 +2457,19 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 			if m.destPaused(msg.dest) {
 				log.Printf("remote: reconnect to %s failed while paused; not retrying: %v",
 					m.linkHost(msg.dest), msg.err)
+				return m, nil
+			}
+			// [reconnect] max_attempts used up: park exactly like a permanent
+			// failure, with the limit as the reason instead of the ssh error.
+			// A manual r on a link parked here dials once without moving the
+			// attempt number (retryNow), so its failure lands here again and
+			// re-parks at once: the limit is still reached, and the press asked
+			// for one try, not for a fresh allowance.
+			if m.attemptLimitReached(msg.dest) {
+				link.parked = true
+				link.lastErr = fmt.Errorf("%w after %d attempts — last error: %s",
+					errReconnectGaveUp, link.attempt, firstErrLine(msg.err.Error()))
+				log.Printf("remote: parking reconnect to %s: %v", m.linkHost(msg.dest), link.lastErr)
 				return m, nil
 			}
 			return m.scheduleRedial(msg.dest)

@@ -77,7 +77,8 @@ waiting on, when the hook reported one), `✓` finished and not yet looked at,
 
 A project row can also carry a link marker, which is about the **connection**
 rather than the agents: `⟳` while that daemon is reconnecting, `⚡` when its
-reconnect is parked and it will not retry until you press `r`. In both states `r`
+reconnect is parked and it will not retry until you press `r` (a login the host
+refused, or the `[reconnect] max_attempts` limit reached). In both states `r`
 reconnects at once, without waiting for the next retry. Only a
 remote project can show either.
 

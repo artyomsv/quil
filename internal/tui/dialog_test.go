@@ -37,6 +37,8 @@ func TestSettingsFields_LabelsAndInitialValues(t *testing.T) {
 		"Sandbox",
 		"Keys",
 		"Max live overlays",
+		"Reconnect max delay",
+		"Reconnect max attempts",
 		"Log level",
 		"Show disclaimer",
 		"Update check",

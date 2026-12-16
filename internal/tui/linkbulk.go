@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -109,11 +110,31 @@ func (m Model) reconnectAllRemotes() (tea.Model, tea.Cmd) {
 func (m Model) toggleRemotesPaused() (tea.Model, tea.Cmd) {
 	if !m.allPaused {
 		m.allPaused = true
+		m.allPausedAt = m.clock()
 		log.Printf("remote: reconnecting to all remote hosts paused by the user")
 		m.setFlash("Reconnecting to all remote hosts paused")
 		return m, nil
 	}
 	m.allPaused = false
+	// A long session-wide pause restarts each covered ladder from the first
+	// rung (resetAfterLongPause). An individually paused host stays paused,
+	// and its own resume measures its own pause.
+	// Overlapping pauses are ONE pause to the host: a host resumed on its own
+	// while this pause went on is measured from its own earlier start
+	// (coveredSince), and a host still paused on its own carries this pause's
+	// start into its own if this one began first, so its later resume measures
+	// the whole stretch.
+	for _, dest := range m.remoteDests() {
+		if m.hostPaused(dest) {
+			// coveredSince too: resumed on its own and paused again while
+			// this pause went on, the host's pause began at its FIRST start.
+			m.pausedAt[dest] = earlierPause(earlierPause(m.pausedAt[dest], m.allPausedAt), m.coveredSince[dest])
+			continue
+		}
+		m.resetAfterLongPause(dest, earlierPause(m.allPausedAt, m.coveredSince[dest]))
+	}
+	m.allPausedAt = time.Time{}
+	m.coveredSince = nil
 	log.Printf("remote: reconnecting to all remote hosts resumed by the user")
 	m, cmds, _ := m.dialDownRemotes()
 	flash := "Reconnecting to all remote hosts resumed"

@@ -29,6 +29,7 @@ type Config struct {
 	Overlay      OverlayConfig      `toml:"overlay"`
 	Update       UpdateConfig       `toml:"update"`
 	Remote       RemoteConfig       `toml:"remote"`
+	Reconnect    ReconnectConfig    `toml:"reconnect"`
 	Sandbox      SandboxConfig      `toml:"sandbox"`
 	Agents       AgentsConfig       `toml:"agents"`
 	// Listener is the daemon's token-authenticated TCP listener.
@@ -308,6 +309,62 @@ func (c Config) RemoteShell(dest string) string { return c.Remote.Hosts[dest].Sh
 // diagnosable error with a crash.
 func (c *Config) ClearRemoteBinary(dest string) {
 	delete(c.Remote.Hosts, dest)
+}
+
+// Bounds of [reconnect] max_delay. The default is the plateau the ladder in
+// internal/tui/reconnect.go used before the key existed. The floor is the
+// ladder's early cap (30 s), so a configured plateau never sits below the
+// fast rungs; the ceiling keeps a typo from leaving a host unretried for a day.
+const (
+	DefaultReconnectMaxDelay = 5 * time.Minute
+	MinReconnectMaxDelay     = 30 * time.Second
+	MaxReconnectMaxDelay     = time.Hour
+)
+
+// ReconnectConfig tunes the TUI's reconnect ladder ([reconnect]). Read once at
+// TUI launch through Resolve, never field by field.
+type ReconnectConfig struct {
+	// MaxDelay is the plateau the backoff settles at after the first fast
+	// attempts, as a Go duration ("5m", "90s"). Applies to every ladder the
+	// TUI runs; the local daemon's parks after a few attempts long before the
+	// plateau matters.
+	MaxDelay string `toml:"max_delay"`
+	// MaxAttempts stops the automatic attempts to a REMOTE host after this
+	// many consecutive failures: the link parks, and r dials it again. 0 (the
+	// default) never gives up. The local daemon keeps its own short bound
+	// (cmd/quil/redial_local.go). Not capped: any positive count is a
+	// meaningful limit.
+	MaxAttempts int `toml:"max_attempts"`
+}
+
+// Resolve returns the plateau and the attempt limit the ladder uses, with one
+// line per value it had to correct. A bad value never fails the launch: an
+// unparseable or non-positive delay falls back to the default, an
+// out-of-range one is clamped, and a negative limit reads as 0. An empty
+// max_delay is the default without a complaint.
+func (c ReconnectConfig) Resolve() (maxDelay time.Duration, maxAttempts int, problems []string) {
+	maxDelay = DefaultReconnectMaxDelay
+	if s := strings.TrimSpace(c.MaxDelay); s != "" {
+		d, err := time.ParseDuration(s)
+		switch {
+		case err != nil || d <= 0:
+			problems = append(problems, fmt.Sprintf("reconnect.max_delay %q is not a positive duration; using %v", c.MaxDelay, DefaultReconnectMaxDelay))
+		case d < MinReconnectMaxDelay:
+			maxDelay = MinReconnectMaxDelay
+			problems = append(problems, fmt.Sprintf("reconnect.max_delay %v is below %v; using %v", d, MinReconnectMaxDelay, MinReconnectMaxDelay))
+		case d > MaxReconnectMaxDelay:
+			maxDelay = MaxReconnectMaxDelay
+			problems = append(problems, fmt.Sprintf("reconnect.max_delay %v is above %v; using %v", d, MaxReconnectMaxDelay, MaxReconnectMaxDelay))
+		default:
+			maxDelay = d
+		}
+	}
+	maxAttempts = c.MaxAttempts
+	if maxAttempts < 0 {
+		problems = append(problems, fmt.Sprintf("reconnect.max_attempts %d is negative; using 0 (never give up)", c.MaxAttempts))
+		maxAttempts = 0
+	}
+	return maxDelay, maxAttempts, problems
 }
 
 type NotificationConfig struct {
@@ -810,6 +867,10 @@ func Default() Config {
 		Overlay: OverlayConfig{
 			IdleTimeoutMinutes: 5,
 			MaxLive:            5,
+		},
+		Reconnect: ReconnectConfig{
+			MaxDelay:    "5m",
+			MaxAttempts: 0, // never give up
 		},
 		Update: UpdateConfig{
 			Check: true,

@@ -270,7 +270,12 @@ func reconnectDelayWith(attempt int, jitter float64, plateau time.Duration) time
 	// multiple of 2^(8+shift) ≥ 2^43 ns, three orders of magnitude above the
 	// cap, so it is caught by the first clause. The two together are exactly
 	// sufficient.
-	ceiling := min(reconnectMaxDelay, plateau)
+	// Not the min builtin: log_viewer_test.go declares a package-level
+	// min(int, int), which shadows it in the test build.
+	ceiling := time.Duration(reconnectMaxDelay)
+	if plateau < ceiling {
+		ceiling = plateau
+	}
 	if attempt > reconnectDecayAfter {
 		ceiling = plateau
 	}

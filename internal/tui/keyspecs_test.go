@@ -34,6 +34,8 @@ var promotedActions = map[keymap.ActionID]bool{
 	// client.take_control is new with multi-client sync and never had a
 	// [keybindings] field either.
 	"client.take_control": true,
+	// The bulk remote-host reconnect actions (artyomsv/quil#299) likewise.
+	"remote.reconnect_all": true, "remote.pause_all": true,
 }
 
 func TestKeySpecsFromConfig_MapsEveryConfigBackedAction(t *testing.T) {

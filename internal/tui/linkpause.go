@@ -28,12 +28,21 @@ import (
 // banner renders it until the dial answers.
 var errReconnectResumed = errors.New("reconnect resumed")
 
-// destPaused reports whether dest's automatic reconnects are paused.
+// destPaused reports whether dest's automatic reconnects are paused: by its
+// own per-host pause, or by the session-wide one (remote.pause_all), which
+// covers every destination canPauseDest admits and never the local daemon.
 //
-// Only the per-host flag today. A session-wide pause would be one more
-// disjunct here, which is why every reader goes through this function rather
-// than the map.
+// Every reader of "may the ladder act" goes through this function. Readers of
+// "did the user pause THIS host" — what is saved, what a success clears, what
+// the menu's per-host toggle says — use hostPaused instead, because the
+// session-wide flag is neither saved nor cleared by anything one host does.
 func (m Model) destPaused(dest string) bool {
+	return m.hostPaused(dest) || (m.allPaused && m.canPauseDest(dest))
+}
+
+// hostPaused reports whether dest itself was paused (the per-host pause),
+// whatever the session-wide flag says.
+func (m Model) hostPaused(dest string) bool {
 	return m.pausedDests[dest]
 }
 
@@ -49,8 +58,12 @@ func (m Model) canPauseDest(dest string) bool {
 // No gen bump: the armed tick is retired by the tick arm reading the pause,
 // and a dial already in flight is let finish (its result arm decides — see
 // the redialResultMsg arm in Update).
+//
+// Tests hostPaused, not destPaused: under the session-wide pause a per-host
+// pause is still a separate choice — it outlives turning the global one off,
+// and it is the one that is saved.
 func (m *Model) pauseDest(dest string) {
-	if !m.canPauseDest(dest) || m.destPaused(dest) {
+	if !m.canPauseDest(dest) || m.hostPaused(dest) {
 		return
 	}
 	m.SetDestPaused(dest, true)
@@ -76,10 +89,12 @@ func (m Model) destDown(dest string) bool {
 	return p != nil && p.Offline != nil
 }
 
-// clearDestPause drops a pause from memory and from the config. A no-op for a
-// destination that is not paused, so every caller can call it unconditionally.
+// clearDestPause drops dest's PER-HOST pause from memory and from the config.
+// A no-op for a destination that is not itself paused, so every caller can
+// call it unconditionally. It never touches the session-wide pause: a success,
+// a connect or an r on one host says nothing about the others.
 func (m *Model) clearDestPause(dest string) {
-	if !m.destPaused(dest) {
+	if !m.hostPaused(dest) {
 		return
 	}
 	m.SetDestPaused(dest, false)
@@ -93,26 +108,38 @@ func (m *Model) clearDestPause(dest string) {
 // seeded and never woken — so handleLinkLost runs first to give retryNow the
 // active link it acts on. The offline row's bookkeeping mirrors
 // retryOfflineDest: the user pressing resume is new information.
+//
+// Under the session-wide pause this clears only the host's own pause: the
+// dial still runs (the user asked for it), but a failure arms no ladder,
+// because destPaused is still true — the same as r on a globally paused host.
 func (m Model) resumeDest(dest string) (tea.Model, tea.Cmd) {
 	m.clearDestPause(dest)
 	if !m.canReconnect(dest) {
 		return m, nil
 	}
-	if !m.linkOf(dest).active {
-		p := m.projectForDest(dest)
-		if p == nil || p.Offline == nil {
-			// Paused in advance on a link that never dropped: it is up, so
-			// resuming only re-arms the ladder for the next drop.
-			m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " resumed")
-			return m, nil
-		}
-		p.Offline.Kind = offlineRetrying
-		p.Offline.Detail = "retrying…"
-		delete(m.installedDests, dest)
-		log.Printf("remote: user resumed reconnecting to %s", m.linkHost(dest))
-		m.handleLinkLost(dest, errReconnectResumed)
+	if !m.linkOf(dest).active && !m.startStandInLadder(dest) {
+		// Paused in advance on a link that never dropped: it is up, so
+		// resuming only re-arms the ladder for the next drop.
+		m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " resumed")
+		return m, nil
 	}
 	return m.retryNow(dest)
+}
+
+// startStandInLadder gives an offline stand-in row with no ladder the active
+// link retryNow acts on, reporting false when dest has no stand-in row (its
+// link is up). Shared by resumeDest and the bulk resume in linkbulk.go.
+func (m *Model) startStandInLadder(dest string) bool {
+	p := m.projectForDest(dest)
+	if p == nil || p.Offline == nil {
+		return false
+	}
+	p.Offline.Kind = offlineRetrying
+	p.Offline.Detail = "retrying…"
+	delete(m.installedDests, dest)
+	log.Printf("remote: user resumed reconnecting to %s", m.linkHost(dest))
+	m.handleLinkLost(dest, errReconnectResumed)
+	return true
 }
 
 // persistDestPaused writes the pause to the host's [[destinations]] entry.

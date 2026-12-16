@@ -579,6 +579,10 @@ type Model struct {
 	// because handleLinkLost and finishReconnect overwrite that struct wholesale
 	// and disconnectDest deletes it — a pause must survive a drop.
 	pausedDests map[string]bool
+	// allPaused is the session-wide pause of every remote host's automatic
+	// reconnects (remote.pause_all, linkbulk.go). Session only: never written
+	// to the config, so every launch starts with it off. destPaused ORs it in.
+	allPaused bool
 	// listenCountFn is a test seam: production leaves it nil. It exists because
 	// the failure it guards — a SECOND reader of the router's channel — has no
 	// error to assert on, only reordering.
@@ -6672,6 +6676,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		cmd := m.toggleAllGroups()
 		return m, cmd
 
+	case "remote.reconnect_all":
+		return m.reconnectAllRemotes()
+
+	case "remote.pause_all":
+		return m.toggleRemotesPaused()
+
 	case "tab.switch_1", "tab.switch_2", "tab.switch_3", "tab.switch_4", "tab.switch_5",
 		"tab.switch_6", "tab.switch_7", "tab.switch_8", "tab.switch_9":
 		// The ID's last rune is the 1-based tab number; switchTab is 0-based.
@@ -8893,6 +8903,13 @@ func (m Model) renderStatusBar() string {
 	if m.destReadOnly(m.rightsDest()) {
 		right = "[read-only] " + right
 		fixedBadges = joinBadge("[read-only]", fixedBadges)
+	}
+	// The session-wide reconnect pause. A fixed badge, so a flash cannot crowd
+	// it out: with it on, a host that drops stays down without a word, and
+	// this tag is the only standing reminder of why.
+	if m.allPaused {
+		right = remotesPausedBadge + " " + right
+		fixedBadges = joinBadge(remotesPausedBadge, fixedBadges)
 	}
 	// Multi-client sync (§4.3): the role marker sits beside [dev], in the same
 	// style, because it says something about how THIS process relates to the

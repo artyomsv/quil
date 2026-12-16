@@ -17,6 +17,8 @@ export const TUI_ONLY = new Set([
   'project.move_down',
   'project.group_toggle',
   'project.groups_collapse_all',
+  'remote.reconnect_all',
+  'remote.pause_all',
   'tab.move_left',
   'tab.move_right',
   'tab.layout_even',

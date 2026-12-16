@@ -699,6 +699,8 @@ func (m Model) retryNow(dest string) (tea.Model, tea.Cmd) {
 	// The key on a paused host IS the resume: asking for a dial now and keeping
 	// the automatic ones off would leave a failed press with no ladder behind it.
 	// Cleared before the dialing check, so a press during a dial still resumes.
+	// Only the host's own pause: under the session-wide pause the press dials
+	// once and a failure arms nothing, because destPaused is still true.
 	m.clearDestPause(dest)
 	ls := m.linkFor(dest)
 	if ls.dialing {
@@ -1245,8 +1247,13 @@ func (m Model) beginReconnect(dest string, cause error) (tea.Model, tea.Cmd) {
 		log.Printf("remote link to %s lost; reconnecting is paused: %v", m.linkHost(dest), cause)
 		m.handleLinkLost(dest, cause)
 		// A pause set while the host was up is held in memory only; now that
-		// it is down, the pause is what the next launch must honour.
-		m.persistDestPaused(dest, true)
+		// it is down, the pause is what the next launch must honour. Only the
+		// host's OWN pause: the session-wide one is never saved, and saving
+		// it here would turn "pause everything for now" into a per-host flag
+		// that skips this host at every later launch.
+		if m.hostPaused(dest) {
+			m.persistDestPaused(dest, true)
+		}
 		return m, nil
 	}
 	log.Printf("remote link to %s lost, reconnecting: %v", m.linkHost(dest), cause)

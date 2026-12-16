@@ -306,7 +306,7 @@ export const features: Feature[] = [
       "Spelling is normalized: modifier names fold and reorder (`Ctrl+Shift+A` = `shift+ctrl+a`), named keys alias (`escape`/`esc`, `pgdn`/`pagedown`, `meta`/`super`). Single-character keys keep their case, because on macOS with Option-as-Meta `alt+m` and `alt+M` are genuinely different presses.",
       "The shortcuts dialog is generated from the action table rather than hand-written, so it can't drift from what the keys actually do — the hand-maintained version had quietly lost seven of eight project bindings.",
       "Multi-key sequences (`\"ctrl+b c\"`) and two presets: `preset = \"tmux\"` in bindings.toml switches to a tmux-style prefix keymap, and `preset = \"default\"` switches back.",
-      "Some actions ship unbound, for you to give a key: the six tab layouts (`tab.layout_even`, `tab.layout_columns`, `tab.layout_rows`, `tab.layout_grid`, `tab.layout_main`, `tab.layout_spiral`) and the two project-group actions (`project.group_toggle`, `project.groups_collapse_all`).",
+      "Some actions ship unbound, for you to give a key: the six tab layouts (`tab.layout_even`, `tab.layout_columns`, `tab.layout_rows`, `tab.layout_grid`, `tab.layout_main`, `tab.layout_spiral`) the two project-group actions (`project.group_toggle`, `project.groups_collapse_all`) and the two remote-host actions (`remote.reconnect_all`, `remote.pause_all`).",
     ],
   },
   {

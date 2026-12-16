@@ -617,8 +617,13 @@ func (m Model) linkCtxMenuItems(p *ProjectModel) []ctxMenuItem {
 	ls := m.linkOf(p.Dest)
 	paused := m.destPaused(p.Dest)
 	canDial := (ls.active && !ls.dialing) || (paused && !ls.active && p.Offline != nil)
+	// The toggle reads the host's OWN pause, not destPaused. Under the
+	// session-wide pause a host paused only globally offers "Pause" (a
+	// per-host pause that outlives the global one and is saved), not a
+	// "Resume" that would clear nothing and leave it paused. Reconnect now
+	// stays the way to dial it once while everything is paused.
 	toggle := ctxMenuItem{id: ctxActTogglePause, label: "Pause reconnecting", enabled: true}
-	if paused {
+	if m.hostPaused(p.Dest) {
 		toggle.label = "Resume reconnecting"
 	}
 	return []ctxMenuItem{
@@ -1124,7 +1129,8 @@ func (m Model) executeCtxMenuItem(item ctxMenuItem) (tea.Model, tea.Cmd) {
 			}
 			return m.retryNow(dest)
 		case ctxActTogglePause:
-			if m.destPaused(dest) {
+			// The host's own pause, as the row's label reads it.
+			if m.hostPaused(dest) {
 				return m.resumeDest(dest)
 			}
 			m.pauseDest(dest)

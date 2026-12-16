@@ -137,6 +137,24 @@ func TestProjectGroupActionsShipUnbound(t *testing.T) {
 	}
 }
 
+// The two bulk remote-host actions ship UNBOUND: the palette reaches both, and
+// only a session with several remote hosts needs them at all.
+func TestRemoteBulkActionsShipUnbound(t *testing.T) {
+	for _, id := range []ActionID{"remote.reconnect_all", "remote.pause_all"} {
+		a, ok := Lookup(id)
+		if !ok {
+			t.Errorf("action %q is not registered", id)
+			continue
+		}
+		if a.Default != "" {
+			t.Errorf("action %q ships bound to %q, want unbound", id, a.Default)
+		}
+		if a.Tier != TierLate || a.Group != "Remote hosts" {
+			t.Errorf("action %q = tier %v group %q, want TierLate / Remote hosts", id, a.Tier, a.Group)
+		}
+	}
+}
+
 func TestLookup(t *testing.T) {
 	a, ok := Lookup("pane.split_h")
 	if !ok || a.Tier != TierLate {

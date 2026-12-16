@@ -654,16 +654,18 @@ var ErrLinkPermanent = errors.New("remote link failure is permanent")
 // and then waited anyway (artyomsv/quil#299). The user pressing the key IS the
 // signal that the network is back, so the dial runs now.
 //
-// The attempt counter is deliberately NOT reset, and the manual dial counts as
-// an attempt of its own. Every dial is a full ssh authentication: resetting
+// The manual dial REPLACES the attempt already armed; it neither resets the
+// counter nor adds a step. Every dial is a full ssh authentication: resetting
 // would put a still-broken key back on the fast curve, about ten
 // authentications in eight minutes per press, past a default fail2ban jail
-// (5 / 10 min). One press is one authentication; the user can press again.
+// (5 / 10 min). Adding a step instead (the first version of this) used up the
+// armed attempt without a dial, so one failed press doubled the wait for the
+// next automatic retry. One press is one authentication, and a failure
+// continues the ladder exactly where it was.
 //
-// Bumping attempt is also what retires the timer already armed: the tick arm
-// dials only for the attempt it was armed for, so that tick is dropped on
-// arrival. gen is not bumped — it would also retire the result of the dial
-// this starts.
+// The armed tick is retired by the state the tick arm reads — it drops a tick
+// while dialing or parked — not by renumbering. gen is not bumped either: it
+// would also retire the result of the dial this starts.
 //
 // Single-flight on dialing: a dial in flight cannot be cancelled, and a second
 // one is a second authentication plus a second live conn to throw away.
@@ -686,7 +688,6 @@ func (m Model) retryNow(dest string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	ls.parked = false
-	ls.attempt++
 	ls.nextAt = time.Now()
 	ls.dialing = true
 	log.Printf("remote: user retry of %s now, attempt %d (last error: %v)", m.linkHost(dest), ls.attempt, ls.lastErr)

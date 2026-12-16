@@ -2315,8 +2315,14 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		// no way to arise in the first place. Per destination, since two ladders
 		// can be climbing at once and their attempt numbers are unrelated — and
 		// so is the generation, for the same reason.
+		//
+		// dialing and parked retire a tick too. retryNow dials the ARMED
+		// attempt itself, so the tick for that attempt is still current by
+		// number when it fires: dialing drops it while that dial runs, and
+		// parked drops it after a permanent failure parked the link at the same
+		// number.
 		link := m.linkOf(msg.dest)
-		if msg.gen != link.gen || !link.active || msg.attempt != link.attempt {
+		if msg.gen != link.gen || !link.active || msg.attempt != link.attempt || link.dialing || link.parked {
 			return m, nil
 		}
 		m.linkFor(msg.dest).dialing = true

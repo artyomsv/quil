@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -68,8 +69,33 @@ func TestRetryNow_KeyDuringBackoffDialsAtOnce(t *testing.T) {
 	if !ls.dialing {
 		t.Error("dialing not set; a second press would start a second dial")
 	}
-	if ls.attempt != 6 {
-		t.Errorf("attempt = %d, want 6: the manual dial is an attempt of its own and must not reset the ladder", ls.attempt)
+	if ls.attempt != 5 {
+		t.Errorf("attempt = %d, want 5: the manual dial replaces the armed attempt, "+
+			"it neither resets the ladder nor uses up a step", ls.attempt)
+	}
+}
+
+// A failed press continues the ladder exactly where it was: the next automatic
+// retry is the one that would have followed the armed attempt, not one doubling
+// further out (review finding on PR 301).
+func TestRetryNow_FailedPressDoesNotSkipALadderStep(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m := retryNowModel(t, d)
+
+	updated, cmd := m.Update(retryKey)
+	dials := retryNowDials(cmd)
+	if len(dials) != 1 {
+		t.Fatalf("got %d dials, want one", len(dials))
+	}
+	updated, _ = updated.(Model).Update(dials[0])
+	got := updated.(Model)
+
+	if a := got.linkOf(testDest).attempt; a != 6 {
+		t.Errorf("attempt = %d after a failed press on armed attempt 5, want 6 — "+
+			"what attempt 5 failing on its own would have armed", a)
+	}
+	if got.linkOf(testDest).dialing {
+		t.Error("dialing survived the failed result")
 	}
 }
 
@@ -86,6 +112,33 @@ func TestRetryNow_ArmedTickIsRetired(t *testing.T) {
 	_, cmd := got.Update(redialTickMsg{gen: 2, dest: testDest, attempt: 5})
 	if cmd != nil || d.calls != 0 {
 		t.Errorf("the tick armed before the retry still dialled (cmd=%v, calls=%d)", cmd != nil, d.calls)
+	}
+}
+
+// The manual dial keeps the armed attempt's number, so the tick armed for it
+// is still current by number. A permanent failure parks the link at that same
+// number, and the late tick must not dial a parked link.
+func TestRetryNow_LateTickDoesNotDialAParkedLink(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m := retryNowModel(t, d)
+
+	updated, cmd := m.Update(retryKey)
+	dials := retryNowDials(cmd)
+	if len(dials) != 1 {
+		t.Fatalf("got %d dials, want one", len(dials))
+	}
+	res := dials[0]
+	res.err = fmt.Errorf("publickey: %w", ErrLinkPermanent)
+	updated, _ = updated.(Model).Update(res)
+	got := updated.(Model)
+	if !got.linkOf(testDest).parked {
+		t.Fatal("fixture: a permanent failure did not park the link")
+	}
+	d.calls = 0
+
+	_, cmd = got.Update(redialTickMsg{gen: 2, dest: testDest, attempt: 5})
+	if cmd != nil || d.calls != 0 {
+		t.Errorf("the late tick dialled a parked link (cmd=%v, calls=%d)", cmd != nil, d.calls)
 	}
 }
 
@@ -151,8 +204,8 @@ func TestRetryNow_ParkedLinkDialsAtOnce(t *testing.T) {
 
 	updated, _ = got.Update(dials[0])
 	got = updated.(Model)
-	if a := got.linkOf(testDest).attempt; a < 4 {
-		t.Errorf("attempt = %d after a failed retry, want the ladder continued past 3", a)
+	if a := got.linkOf(testDest).attempt; a != 4 {
+		t.Errorf("attempt = %d after a failed retry from parked attempt 3, want 4", a)
 	}
 	if !got.linkOf(testDest).active {
 		t.Error("a failed retry ended the ladder")
@@ -203,6 +256,50 @@ func TestRetryNow_WaitingBannerOffersTheKey(t *testing.T) {
 	out = stripANSI(m.renderReconnectBanner(120))
 	if strings.Contains(out, bannerRetryNowHint) {
 		t.Errorf("banner offers the key with no dialer behind it:\n%s", out)
+	}
+}
+
+// The offline pane area offers the key while the ladder waits — and only then:
+// not while a dial runs (the key would only flash "Already connecting"), not
+// with no dialer (the key does nothing), and not when the row does not fit
+// (PlaceVertical does not clip, so an extra row pushes the status bar off).
+func TestRetryNow_OfflineAreaOffersTheKeyOnlyWhenItCanAct(t *testing.T) {
+	const hint = "to retry now"
+	newModel := func(dialer bool, dialing bool) (Model, *ProjectModel) {
+		p := &ProjectModel{ID: "proj-1", Name: "api", Dest: testDest,
+			Offline: &OfflineState{Kind: OfflineRetrying}}
+		m := Model{projects: []*ProjectModel{p}}
+		if dialer {
+			m.SetRedialFunc(testDest, func(Client) (Client, error) { return nil, errors.New("refused") })
+		}
+		ls := m.linkFor(testDest)
+		ls.active, ls.dialing = true, dialing
+		return m, p
+	}
+
+	m, p := newModel(true, false)
+	if out := m.offlineTabAreaMsg(p, 100, 30); !strings.Contains(out, hint) {
+		t.Errorf("a waiting ladder with a dialer does not offer the key:\n%s", out)
+	}
+	m, p = newModel(true, true)
+	if out := m.offlineTabAreaMsg(p, 100, 30); strings.Contains(out, hint) {
+		t.Errorf("the key is offered while a dial is already running:\n%s", out)
+	}
+	m, p = newModel(false, false)
+	if out := m.offlineTabAreaMsg(p, 100, 30); strings.Contains(out, hint) {
+		t.Errorf("the key is offered with no dialer behind it:\n%s", out)
+	}
+
+	// Name, blank, "Reconnecting…" take three rows; the hint needs a fourth.
+	m, p = newModel(true, false)
+	for _, h := range []int{3, 4, 5} {
+		out := m.offlineTabAreaMsg(p, 100, h)
+		if rows := strings.Count(out, "\n") + 1; rows > h {
+			t.Errorf("h=%d produced %d rows — PlaceVertical will not clip them:\n%q", h, rows, out)
+		}
+		if want := h >= 4; strings.Contains(out, hint) != want {
+			t.Errorf("h=%d: hint shown = %v, want %v:\n%q", h, !want, want, out)
+		}
 	}
 }
 

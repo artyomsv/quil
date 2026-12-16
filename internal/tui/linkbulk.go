@@ -126,7 +126,9 @@ func (m Model) toggleRemotesPaused() (tea.Model, tea.Cmd) {
 	// the whole stretch.
 	for _, dest := range m.remoteDests() {
 		if m.hostPaused(dest) {
-			m.pausedAt[dest] = earlierPause(m.pausedAt[dest], m.allPausedAt)
+			// coveredSince too: resumed on its own and paused again while
+			// this pause went on, the host's pause began at its FIRST start.
+			m.pausedAt[dest] = earlierPause(earlierPause(m.pausedAt[dest], m.allPausedAt), m.coveredSince[dest])
 			continue
 		}
 		m.resetAfterLongPause(dest, earlierPause(m.allPausedAt, m.coveredSince[dest]))

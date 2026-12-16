@@ -409,3 +409,42 @@ func TestLongPause_SessionWideResumeCarriesAnEarlierOwnPause(t *testing.T) {
 		t.Error("coveredSince outlived the session-wide pause")
 	}
 }
+
+// Own pause at t0, session-wide at t3, host resumed at t5 and paused again at
+// t6, session-wide resume at t8, host resume at t11: one continuous pause
+// from t0, so the ladder restarts (review finding on PR 304).
+func TestLongPause_RepauseUnderSessionWideKeepsTheFirstStart(t *testing.T) {
+	d := &recordingDialer{err: errors.New("refused")}
+	m, now := pauseClockModel(t, d)
+	start := *now
+	m.pauseDest(testDest)
+
+	*now = start.Add(3 * time.Minute)
+	updated, _ := m.toggleRemotesPaused()
+	got := updated.(Model)
+
+	*now = start.Add(5 * time.Minute)
+	updated, cmd := got.resumeDest(testDest)
+	got = updated.(Model)
+	dials := retryNowDials(cmd)
+	if len(dials) != 1 {
+		t.Fatalf("the host's resume dialled %d time(s), want 1", len(dials))
+	}
+	got, _ = failDial(t, got, dials[0].gen)
+
+	*now = start.Add(6 * time.Minute)
+	got.pauseDest(testDest)
+	*now = start.Add(8 * time.Minute)
+	updated, _ = got.toggleRemotesPaused()
+	got = updated.(Model)
+
+	*now = start.Add(11 * time.Minute)
+	updated, cmd = got.resumeDest(testDest)
+	got = updated.(Model)
+	if n := len(retryNowDials(cmd)); n != 1 {
+		t.Fatalf("the final resume dialled %d time(s), want 1", n)
+	}
+	if a := got.linkOf(testDest).attempt; a != 0 {
+		t.Errorf("attempt = %d after 11 minutes of continuous pause, want 0", a)
+	}
+}

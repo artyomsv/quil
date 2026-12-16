@@ -2057,9 +2057,18 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 	// state nor hand back a mutated Model. It IS scoped to the active
 	// destination — it is a keypress, and keypresses go wherever the user is
 	// typing.
-	if link := m.linkOf(m.activeDest()); link.active && link.parked {
+	//
+	// Any active ladder, not only a parked one: while it waits out a backoff
+	// the key dials now instead of after the countdown (artyomsv/quil#299).
+	// Taking the key from the pane costs nothing there, because enqueueInput
+	// drops PTY bytes for a destination whose link is active anyway.
+	//
+	// Only while nothing else owns the keyboard. The palette query, a rename
+	// and every dialog sit DOWNSTREAM of this check, so without the gate an "r"
+	// typed into any of them retried the link and never reached the field.
+	if link := m.linkOf(m.activeDest()); link.active && m.reconnectKeyFree() {
 		if key, ok := msg.(tea.KeyPressMsg); ok && kbMatches(key.String(), reconnectResumeKey) {
-			return m.resumeReconnect()
+			return m.retryNow(m.activeDest())
 		}
 	}
 	// The same key for a destination with NO ladder running. The arm above
@@ -2068,7 +2077,7 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 	// upgrade left it with a stopped daemon and nothing to dial it. Without
 	// this the only way out of any of them is relaunching the client, which is
 	// a poor answer for a tool whose whole point is that sessions survive.
-	if p := m.cur(); p != nil && p.Offline != nil && p.Dest != "" && !m.linkOf(p.Dest).active {
+	if p := m.cur(); p != nil && p.Offline != nil && p.Dest != "" && !m.linkOf(p.Dest).active && m.reconnectKeyFree() {
 		if key, ok := msg.(tea.KeyPressMsg); ok && kbMatches(key.String(), reconnectResumeKey) {
 			return m.retryOfflineDest(p.Dest)
 		}
@@ -2310,6 +2319,7 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		if msg.gen != link.gen || !link.active || msg.attempt != link.attempt {
 			return m, nil
 		}
+		m.linkFor(msg.dest).dialing = true
 		return m, m.redialCmd(msg.dest)
 
 	case redialResultMsg:
@@ -2333,6 +2343,9 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 			}
 			return m, nil
 		}
+		// The dial this result answers is over, whatever it says. Cleared only
+		// past the generation check: a stale result is not the dial in flight.
+		m.linkFor(msg.dest).dialing = false
 		if msg.err != nil && errors.Is(msg.err, ErrRemoteVersionMismatch) {
 			// The ladder cannot fix this: every further attempt re-authenticates
 			// and re-fails until the far side is upgraded. Stop it and let the

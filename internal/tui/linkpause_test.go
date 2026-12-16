@@ -112,6 +112,11 @@ func TestPause_InFlightSuccessIsAdoptedAndClearsThePause(t *testing.T) {
 	d := &recordingDialer{err: errors.New("refused")}
 	m := pausedLadderModel(t, d)
 	m.cfg.Destinations = []config.Destination{{Dest: testDest}}
+	// The pause is written through config.Mutate, which edits the file on
+	// disk, so the host's [[destinations]] entry has to be there first.
+	if err := config.Save(config.ConfigPath(), m.cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
 	m.linkFor(testDest).dialing = true
 
 	got, _ := chooseProjectMenuRow(t, m, ctxActTogglePause)

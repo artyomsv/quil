@@ -270,6 +270,7 @@ func TestBulkPause_StatusBarTag(t *testing.T) {
 	b := bulkModel(t)
 	b.m.links = nil // nothing down: no banner, an ordinary bar
 	b.m.width = 140
+	b.m.notifications = NewNotificationCenter(30, 50) // the bar reads its count
 	if strings.Contains(b.m.renderStatusBar(), remotesPausedBadge) {
 		t.Fatal("the tag shows with the pause off")
 	}

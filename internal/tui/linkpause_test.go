@@ -474,3 +474,36 @@ func TestPause_SidebarGlyph(t *testing.T) {
 		t.Errorf("an unpaused row carries the paused style: %q", plain)
 	}
 }
+
+// A host paused at launch can still be connected by hand (New Project → that
+// host): destDialedMsg adopts it through adoptDest, not the redial result arm.
+// It is up, so its pause ends there too — in memory and in the config —
+// or the next launch skips a host the user just connected to.
+func TestPause_ConnectingThePausedHostClearsThePause(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	m := Model{
+		width: 100, height: 30,
+		client:   NewRouter(map[string]Client{"": newFakeConn()}),
+		attached: map[string]bool{},
+	}
+	m.cfg.Destinations = []config.Destination{{Dest: "gpu01", Paused: true}}
+	if err := config.Save(config.ConfigPath(), m.cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	m.SetDestPaused("gpu01", true)
+	m.projectFormDialing = "gpu01" // the New Project dialog asked for this host
+
+	updated, _ := m.Update(destDialedMsg{dest: "gpu01", client: newFakeConn()})
+	got := updated.(Model)
+
+	if got.destPaused("gpu01") {
+		t.Error("the host is still paused after the user connected it")
+	}
+	cfg, err := config.Load(config.ConfigPath())
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(cfg.Destinations) != 1 || cfg.Destinations[0].Paused {
+		t.Errorf("config destinations = %+v, want the entry unpaused", cfg.Destinations)
+	}
+}

@@ -120,6 +120,10 @@ func (m *Model) adoptDest(dest string, c Client) tea.Cmd {
 		m.SetRedialFunc(dest, m.redialDestFn(dest))
 	}
 	m.persistDestination(dest)
+	// A host paused at launch and connected here (New Project → that host) is
+	// up, so its pause ends exactly as a successful redial ends it — otherwise
+	// the next launch skips a host the user just connected to.
+	m.clearDestPause(dest)
 	return m.attachAllDests()
 }
 

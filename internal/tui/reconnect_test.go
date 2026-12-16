@@ -1978,6 +1978,9 @@ func TestReconnect_TransientFailureStillRetries(t *testing.T) {
 // option, which is what the banner exists to avoid.
 func TestReconnect_ResumeKeyRestartsAParkedLoop(t *testing.T) {
 	m := newReconnectTestModel(t, 1)
+	// NewModel's "no tab drag": the key is honoured only while nothing owns the
+	// keyboard, and a bare Model's 0 reads as a drag in progress.
+	m.tabDragFromIdx = -1
 	// A dialer, because THIS park is only reachable with one. A destination
 	// parked because it can never be redialled at all — the multi-daemon case —
 	// has no resume path and deliberately offers no key.

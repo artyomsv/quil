@@ -308,6 +308,12 @@ func (m Model) offlineTabAreaMsg(p *ProjectModel, w, h int) string {
 			lines = append(lines, "Reconnecting stopped.", "Press "+reconnectResumeKey+" to try again.")
 		} else {
 			lines = append(lines, "Reconnecting…")
+			// The key dials now rather than after the backoff (retryNow), so
+			// it is worth offering while the ladder waits — but not while a
+			// dial is already in flight, where it would only say so.
+			if ls := m.linkOf(p.Dest); m.canReconnect(p.Dest) && !ls.dialing && fits(1) {
+				lines = append(lines, "Press "+reconnectResumeKey+" to retry now.")
+			}
 		}
 	}
 	// The detail is dropped when the fixed line above already says it. The

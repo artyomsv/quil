@@ -80,6 +80,14 @@ type reconnectState struct {
 	// reconnectResumeKey restarts the loop once the operator has fixed the
 	// cause. Never set for a failure the classifier did not recognise.
 	parked bool
+	// dialing is true from the moment a dial starts (the tick arm or retryNow)
+	// until its result arrives. It is what makes retryNow single-flight: a dial
+	// cannot be cancelled (redialCmd has no context), so a second one started
+	// beside it would be a second authentication against the same host, and a
+	// second live conn the result arm has to throw away. It used to be inferred
+	// from nextAt being in the past, which cannot tell "dial in flight" from
+	// "parked with a stale nextAt".
+	dialing bool
 	// downAt is when this destination's CURRENT outage began. It bounds the
 	// input freeze (see freezesInput) and is deliberately separate from
 	// lastUpAt, which handleLinkLost clears on every drop.
@@ -637,33 +645,64 @@ var freezeEscapeKeys = []string{"ctrl+q", "ctrl+c"}
 // field.
 var ErrLinkPermanent = errors.New("remote link failure is permanent")
 
-// resumeReconnect leaves the parked state and arms a fresh attempt.
+// retryNow dials one destination at once, whatever its ladder is doing: waiting
+// out a backoff, or parked.
 //
-// The attempt counter is deliberately NOT reset. The operator resuming does not
-// make the earlier failures un-happen, and restarting at the base delay would
-// undo the rate decay that keeps a still-broken key under a fail2ban threshold.
+// It used to be resumeReconnect, which only applied to a parked link and only
+// re-armed the TIMER — at the plateau that is up to five minutes, so after a
+// laptop wake or a VPN reconnect the user pressed the key the banner offered
+// and then waited anyway (artyomsv/quil#299). The user pressing the key IS the
+// signal that the network is back, so the dial runs now.
 //
-// Acts on the ACTIVE destination, matching the banner: the key is pressed at a
-// banner naming one host, and resuming a daemon whose state the user cannot see
-// would be an invisible authentication attempt.
-func (m Model) resumeReconnect() (tea.Model, tea.Cmd) {
-	dest := m.activeDest()
+// The manual dial REPLACES the attempt already armed; it neither resets the
+// counter nor adds a step. Every dial is a full ssh authentication: resetting
+// would put a still-broken key back on the fast curve, about ten
+// authentications in eight minutes per press, past a default fail2ban jail
+// (5 / 10 min). Adding a step instead (the first version of this) used up the
+// armed attempt without a dial, so one failed press doubled the wait for the
+// next automatic retry. One press is one authentication, and a failure
+// continues the ladder exactly where it was.
+//
+// The armed tick is retired by the state the tick arm reads — it drops a tick
+// while dialing or parked — not by renumbering. gen is not bumped either: it
+// would also retire the result of the dial this starts.
+//
+// Single-flight on dialing: a dial in flight cannot be cancelled, and a second
+// one is a second authentication plus a second live conn to throw away.
+//
+// Acts on ONE destination, the one named by the caller (the active one, from
+// the key): retrying a daemon whose state the user cannot see would be an
+// invisible authentication attempt.
+func (m Model) retryNow(dest string) (tea.Model, tea.Cmd) {
 	// A destination can be parked with no dialer behind it: a multi-daemon
 	// session parks a link it cannot reconnect rather than quitting the whole
-	// client over it. Resuming that would reach redialCmd with a nil RedialFunc
+	// client over it. Retrying that would reach redialCmd with a nil RedialFunc
 	// and panic. The banner does not offer the key there either, but the guard
 	// belongs at the action, not only at its affordance.
-	if !m.canReconnect(dest) {
+	if !m.canReconnect(dest) || !m.linkOf(dest).active {
 		return m, nil
 	}
 	ls := m.linkFor(dest)
-	log.Printf("remote: resuming a parked reconnect to %s at attempt %d", m.linkHost(dest), ls.attempt)
+	if ls.dialing {
+		m.setFlash("Already connecting to " + m.linkHost(dest))
+		return m, nil
+	}
 	ls.parked = false
-	ls.lastErr = nil
-	// scheduleRedial returns (tea.Model, tea.Cmd) and carries the mutated copy
-	// forward — Model is a value type, so returning m here instead would drop
-	// whatever it set.
-	return m.scheduleRedial(dest)
+	ls.nextAt = time.Now()
+	ls.dialing = true
+	log.Printf("remote: user retry of %s now, attempt %d (last error: %v)", m.linkHost(dest), ls.attempt, ls.lastErr)
+	return m, m.redialCmd(dest)
+}
+
+// reconnectKeyFree reports whether the reconnect key may be read as "retry now"
+// rather than as text for whatever has the keyboard.
+//
+// The key is checked in Update ahead of every dialog, rename and the palette,
+// because it must also beat the input freeze. Without this gate an "r" typed
+// into the palette query or a tab rename while the active host was down
+// retried the link instead of reaching the field.
+func (m *Model) reconnectKeyFree() bool {
+	return !m.keyboardOwned() && !(m.sidebarFocused && m.notifications.visible)
 }
 
 // retryOfflineDest is the way back for a destination no ladder is running for.
@@ -737,14 +776,19 @@ func firstErrLine(s string) string {
 	return strings.TrimSpace(strings.ReplaceAll(s, "\t", " "))
 }
 
-// bannerSep separates the status core from the ssh diagnostic.
-// reconnectResumeKey restarts a parked loop.
+// reconnectResumeKey dials the active destination now (retryNow), whether its
+// ladder is waiting out a backoff or parked.
 //
 // Checked in Update ahead of the freezeInput choke point, because freezeInput
 // has a value receiver and returns (tea.Cmd, bool) — it can neither clear the
 // parked state nor hand back a mutated Model. It is also not a freeze ESCAPE:
-// isFreezeEscape means "this key ends the session", which resuming is not.
+// isFreezeEscape means "this key ends the session", which retrying is not.
 const reconnectResumeKey = "r"
+
+// bannerRetryNowHint is the waiting banner's retry affordance. A constant for
+// the same reason as bannerResumeHint: the test must assert the literal, since
+// the bare letter is in every rung already.
+const bannerRetryNowHint = "r retries now"
 
 // bannerResumeHint is the parked banner's resume affordance.
 //
@@ -754,6 +798,7 @@ const reconnectResumeKey = "r"
 // "Connecting" — so the assertion would pass with no hint rendered at all.
 const bannerResumeHint = "r retries"
 
+// bannerSep separates the status core from the ssh diagnostic.
 const bannerSep = " · "
 
 // minBannerDetail is the narrowest diagnostic worth showing. Below this a
@@ -808,9 +853,23 @@ func (m Model) bannerCandidates() []string {
 			bannerResumeHint + bannerSep + "ctrl+q",
 		}
 	}
-	if remain := time.Until(ls.nextAt); remain > 0 {
+	// dialing is checked ahead of the countdown: retryNow stamps nextAt with
+	// the moment it dialled, but the flag is the state itself rather than an
+	// inference from a timestamp.
+	if remain := time.Until(ls.nextAt); remain > 0 && !ls.dialing {
 		// +1 so a sub-second remainder reads as "1s" rather than "0s".
 		secs := int(remain.Seconds()) + 1
+		// The retry-now hint only where the key can act — the same rule as the
+		// parked rungs' resume hint.
+		if m.canReconnect(dest) {
+			return []string{
+				fmt.Sprintf("%s unreachable — retry in %ds (attempt %d), %s%sctrl+q quits",
+					host, secs, attempt, bannerRetryNowHint, bannerSep),
+				fmt.Sprintf("%s unreachable — retry in %ds, %s%sctrl+q", host, secs, bannerRetryNowHint, bannerSep),
+				fmt.Sprintf("Retry in %ds, %s%sctrl+q", secs, bannerRetryNowHint, bannerSep),
+				fmt.Sprintf("Unreachable — retry in %ds%sctrl+q", secs, bannerSep),
+			}
+		}
 		return []string{
 			fmt.Sprintf("%s unreachable — retry in %ds (attempt %d)%sctrl+q quits",
 				host, secs, attempt, bannerSep),

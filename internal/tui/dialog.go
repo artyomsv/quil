@@ -467,6 +467,21 @@ func settingsFields() []settingsField {
 			set: func(m *Model, v string) { m.applySetting("overlay.max_live", v) },
 		},
 		{
+			// [reconnect], read once at launch (resolveReconnect), so like the
+			// rest of this table it applies at the next launch. get goes
+			// through the shared row so a hand-edited value the ladder
+			// corrected shows as the value in use.
+			label: "Reconnect max delay",
+			get:   func(m *Model) string { return settingGet("reconnect.max_delay", m.cfg) },
+			set:   func(m *Model, v string) { m.applySetting("reconnect.max_delay", v) },
+		},
+		{
+			// 0 is legal and means "never give up".
+			label: "Reconnect max attempts",
+			get:   func(m *Model) string { return strconv.Itoa(m.cfg.Reconnect.MaxAttempts) },
+			set:   func(m *Model, v string) { m.applySetting("reconnect.max_attempts", v) },
+		},
+		{
 			label: "Log level",
 			get:   func(m *Model) string { return m.cfg.Logging.Level },
 			set:   func(m *Model, v string) { m.applySetting("logging.level", v) },

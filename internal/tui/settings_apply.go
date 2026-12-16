@@ -6,6 +6,16 @@ import (
 	"github.com/artyomsv/quil/internal/config"
 )
 
+// settingGet renders key's current value through the shared table's Get, or
+// "" for an unknown key.
+func settingGet(key string, cfg config.Config) string {
+	s, ok := config.LookupSetting(key)
+	if !ok {
+		return ""
+	}
+	return s.Get(cfg)
+}
+
 // applySetting stores v through the shared check (config.Settings) and
 // reports whether the stored value changed; only then is the config marked
 // for the exit save. A refused value changes nothing, which is how every

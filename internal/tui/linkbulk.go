@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -109,11 +110,21 @@ func (m Model) reconnectAllRemotes() (tea.Model, tea.Cmd) {
 func (m Model) toggleRemotesPaused() (tea.Model, tea.Cmd) {
 	if !m.allPaused {
 		m.allPaused = true
+		m.allPausedAt = m.clock()
 		log.Printf("remote: reconnecting to all remote hosts paused by the user")
 		m.setFlash("Reconnecting to all remote hosts paused")
 		return m, nil
 	}
 	m.allPaused = false
+	// A long session-wide pause restarts each covered ladder from the first
+	// rung (resetAfterLongPause). An individually paused host stays paused,
+	// and its own resume measures its own pause.
+	for _, dest := range m.remoteDests() {
+		if !m.hostPaused(dest) {
+			m.resetAfterLongPause(dest, m.allPausedAt)
+		}
+	}
+	m.allPausedAt = time.Time{}
 	log.Printf("remote: reconnecting to all remote hosts resumed by the user")
 	m, cmds, _ := m.dialDownRemotes()
 	flash := "Reconnecting to all remote hosts resumed"

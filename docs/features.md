@@ -745,7 +745,9 @@ A configured remote host that's unreachable when you launch no longer drops out 
 
 Each reconnect is a full ssh login, so a host you know is switched off can be **paused**: right-click one of its projects and choose **Pause reconnecting**. Quil stops dialling that host — at launch too, since the choice is saved as `paused = true` on its `[[destinations]]` entry — and marks it `‖` with a dimmed name. **Resume reconnecting**, **Reconnect now** or `r` dials it again; the pause also ends on its own whenever the host connects.
 
-To pause every remote host at once, run **Pause reconnecting to all remote hosts** from the command palette (`[remotes paused]` shows in the status bar); it lasts for this session only and is never saved. Running it again resumes them and dials every down host at once, and **Reconnect all remote hosts now** dials every down host without waiting for its next retry. Hosts paused one by one stay paused either way.
+To pause every remote host at once, run **Pause reconnecting to all remote hosts** from the command palette (`[remotes paused]` shows in the status bar); it lasts for this session only and is never saved. Running it again resumes them and dials every down host at once, and **Reconnect all remote hosts now** dials every down host without waiting for its next retry. Hosts paused one by one stay paused either way. Resuming after a pause of 10 minutes or more restarts that host's retries from the fast first attempts rather than the long wait between later ones.
+
+How long Quil waits between retries, and whether it ever gives up on a remote host, is set in [`[reconnect]`](configuration.md#reconnect): `max_delay` (default 5 minutes) is the longest wait, and `max_attempts` (default 0, never) stops retrying after that many failures in a row — the host then shows `⚡` until you press `r`.
 
 ---
 

@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"log"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -113,6 +114,8 @@ func (m *Model) clearDestPause(dest string) {
 // dial still runs (the user asked for it), but a failure arms no ladder,
 // because destPaused is still true — the same as r on a globally paused host.
 func (m Model) resumeDest(dest string) (tea.Model, tea.Cmd) {
+	// Read before clearDestPause forgets it.
+	since := m.pausedAt[dest]
 	m.clearDestPause(dest)
 	if !m.canReconnect(dest) {
 		return m, nil
@@ -123,7 +126,44 @@ func (m Model) resumeDest(dest string) (tea.Model, tea.Cmd) {
 		m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " resumed")
 		return m, nil
 	}
+	m.resetAfterLongPause(dest, since)
 	return m.retryNow(dest)
+}
+
+// longPauseReset is how long a pause must have lasted for its resume to
+// restart the ladder from the first rung.
+//
+// Without it a host paused for an evening resumes at the plateau: its first
+// dial (the resume itself) fails, and the next automatic one waits up to
+// max_delay — for a host the user just said is back. A pause this long says
+// the outage is over in the user's mind, which is what the fast rungs are for.
+// Shorter pauses keep their place on the ladder, so pause/resume cannot be
+// used to undo the rate decay that protects a fail2ban-guarded host.
+const longPauseReset = 10 * time.Minute
+
+// resetAfterLongPause zeroes dest's attempt count when the pause that began
+// at since lasted at least longPauseReset. Called on the resume paths only:
+// retryNow (r, Reconnect now) and resumeDest for a host's own pause, and the
+// session-wide resume for every host it covered.
+//
+// Skipped while a dial is in flight: gen is bumped to retire the tick armed
+// before the pause (it would otherwise be current again once the new ladder
+// reaches its attempt number), and bumping it under a live dial would discard
+// that dial's result and leave dialing set for good. A zero since — a pause
+// with no recorded start, or none at all — never resets. Resetting also
+// restores a max_attempts allowance, since the count IS the attempt number.
+func (m *Model) resetAfterLongPause(dest string, since time.Time) {
+	if since.IsZero() || m.clock().Sub(since) < longPauseReset {
+		return
+	}
+	ls := m.links[dest]
+	if ls == nil || !ls.active || ls.dialing || ls.attempt == 0 {
+		return
+	}
+	log.Printf("remote: %s was paused for %v; restarting its reconnect ladder from the first attempt (was attempt %d)",
+		m.linkHost(dest), m.clock().Sub(since).Round(time.Second), ls.attempt)
+	ls.attempt = 0
+	ls.gen++
 }
 
 // startStandInLadder gives an offline stand-in row with no ladder the active

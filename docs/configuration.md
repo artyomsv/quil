@@ -12,6 +12,7 @@ Quil reads `~/.quil/config.toml` (or `$QUIL_HOME/config.toml` when `QUIL_HOME` i
 - [`[mcp]`](#mcp)
 - [`[notification]`](#notification)
 - [`[overlay]`](#overlay)
+- [`[reconnect]`](#reconnect)
 - [`[update]`](#update)
 - [`[[destinations]]`](#destinations)
 - [`[listener]`](#listener)
@@ -94,6 +95,10 @@ idle = false                    # a pane went quiet
 [overlay]
 idle_timeout_minutes = 5        # destroy a hidden lazygit overlay after this long; 0 disables
 max_live = 5                    # cap live overlays across all tabs; 0 disables
+
+[reconnect]
+max_delay = "5m"                # longest wait between automatic reconnects (30s–1h)
+max_attempts = 0                # stop retrying a remote host after N failures; 0 = never
 
 [update]
 check = true                    # Daily check for new releases
@@ -308,6 +313,49 @@ Both keys are also editable at **F1 → Settings**, which pushes the change to t
 
 The daemon seeds both values from its **own** config at startup, so a daemon with no client attached still reclaims overlays on its own terms. A connected client then pushes its values to every daemon it is attached to, which overrides that daemon's `[overlay]` section for as long as the client is attached — so against a remote daemon it is the client's settings that govern, and if several clients disagree the last one to push wins.
 
+## `[reconnect]`
+
+How the TUI retries a daemon whose connection dropped. Every retry to a remote
+host is a full ssh login, so these two keys trade "back as soon as possible"
+against "not too many logins".
+
+```toml
+[reconnect]
+max_delay = "10m"     # wait up to 10 minutes between attempts
+max_attempts = 30     # and stop after 30 failures in a row
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `max_delay` | `"5m"` | The longest wait between two automatic attempts. A Go duration such as `"90s"`, `"5m"` or `"1h"`, from `30s` to `1h`. The first attempts still follow the fast curve (half a second, doubling, at most 30 s); from the fifth attempt on, the wait settles at this value, with up to half of it taken off at random. Applies to every reconnect the TUI runs. |
+| `max_attempts` | `0` | After this many failed attempts in a row, Quil stops retrying that **remote** host. `0` never stops. |
+
+When `max_attempts` is reached the host's link **parks**: the project row shows
+`⚡`, the banner reads `stopped, r retries` followed by
+`gave up after N attempts — last error: …`, and nothing is dialled until you
+act. Typing into the client is not blocked. Press `r` on the host (or use
+**Reconnect now** in its context menu) to dial it once; if that dial also
+fails, the link parks again at once, because the limit is still reached. A
+successful reconnect resets the count. A link that drops again less than 30
+seconds after it came back continues its count rather than starting over.
+
+Notes:
+
+- A value Quil cannot use does not stop the TUI from starting. An unreadable
+  `max_delay` falls back to `5m`, one outside `30s`–`1h` is clamped to the
+  nearest bound, and a negative `max_attempts` reads as `0`. Each correction is
+  written to `quil.log`.
+- Both are read when the TUI starts; restart the TUI after changing them. They
+  are also editable in F1 → Settings and on the browser's Settings page.
+- The **local** daemon keeps its own fixed limit: its connection parks after 4
+  failed attempts, whatever `max_attempts` says.
+- The MCP bridge (`quil mcp`) has its own retry for remote hosts (one attempt
+  per 30 s, when a tool needs the host) and does not read this table.
+- Resuming a host after a pause of 10 minutes or more (see
+  [`paused`](#destinations)) restarts its retries from the fast curve, so a
+  host you just switched back on is not left waiting at the `max_delay`
+  plateau. A shorter pause keeps its place.
+
 ## `[update]`
 
 Automatic update checking and staging.
@@ -345,7 +393,7 @@ dest = "prod-jump"        # an ~/.ssh/config Host alias works too
 |-----|---------|-------------|
 | `dest` | — | Required. Passed to `ssh` **verbatim**, so an `~/.ssh/config` `Host` alias keeps its `HostName`, `Port`, `User` and `ProxyJump`. This is also the routing key Quil uses internally, so it must be unique. |
 | `name` | the `dest` | Label shown in launch warnings and in the reconnect banner. Useful when `dest` is a bare IP. |
-| `paused` | `false` | Written by the sidebar's **Pause reconnecting** / **Resume reconnecting**. A paused host is not dialled at launch and is not redialled when its connection drops; its projects show offline until you resume it or press `r` on it. A successful reconnect clears it. It is written only while the host is down: pausing a connected host takes effect for this session and is saved if the connection then drops. The host you started with `--remote` is paused for the session only. |
+| `paused` | `false` | Written by the sidebar's **Pause reconnecting** / **Resume reconnecting**. A paused host is not dialled at launch and is not redialled when its connection drops; its projects show offline until you resume it or press `r` on it. A successful reconnect clears it. It is written only while the host is down: pausing a connected host takes effect for this session and is saved if the connection then drops. The host you started with `--remote` is paused for the session only. Resuming after a pause of 10 minutes or more restarts the host's retries from the fast curve (see [`[reconnect]`](#reconnect)). |
 
 Each host needs `quil` installed and reachable over ssh — run
 `quil remote setup <dest>` once per host; it records the absolute path under

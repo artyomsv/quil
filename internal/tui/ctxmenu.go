@@ -77,6 +77,12 @@ const (
 	ctxActGroupUp
 	ctxActGroupDown
 	ctxActDeleteGroup
+	// Remote project rows only (linkCtxMenuItems): dial the host now, and the
+	// stateful Pause / Resume reconnecting row. Both client-side, so neither is
+	// in readOnlyGreyedItems — like Disconnect host, they must work on exactly
+	// the down link that greys everything else.
+	ctxActReconnectNow
+	ctxActTogglePause
 )
 
 // readOnlyGreyedItems are the context-menu rows that change the workspace, or
@@ -596,6 +602,31 @@ func buildProjectCtxMenuItems(remote, unreachable bool) []ctxMenuItem {
 	return items
 }
 
+// linkCtxMenuItems is the reconnect pair for a remote project row with a
+// dialer, and nothing for any other row. Greyed rather than hidden when not
+// applicable, so the menu keeps its shape while a link comes and goes:
+//
+//   - Reconnect now: a down link not already dialling (retryNow's own rule), or
+//     a paused stand-in row that has no ladder yet (resumeDest starts one).
+//   - Pause / Resume reconnecting: offered on a healthy host too, where it
+//     means "if it drops, do not retry".
+func (m Model) linkCtxMenuItems(p *ProjectModel) []ctxMenuItem {
+	if p == nil || !m.canPauseDest(p.Dest) {
+		return nil
+	}
+	ls := m.linkOf(p.Dest)
+	paused := m.destPaused(p.Dest)
+	canDial := (ls.active && !ls.dialing) || (paused && !ls.active && p.Offline != nil)
+	toggle := ctxMenuItem{id: ctxActTogglePause, label: "Pause reconnecting", enabled: true}
+	if paused {
+		toggle.label = "Resume reconnecting"
+	}
+	return []ctxMenuItem{
+		{id: ctxActReconnectNow, label: "Reconnect now", enabled: canDial},
+		toggle,
+	}
+}
+
 // openProjectCtxMenu opens (or re-targets) the sidebar's project-row menu,
 // mirroring openCtxMenu but keyed by projectID instead of paneID — see
 // ctxMenuState's doc comment for why the two share one type. No
@@ -629,6 +660,12 @@ func (m *Model) openProjectCtxMenu(p *ProjectModel, anchorX, anchorY int) {
 				s.items[i].enabled = false
 			}
 		}
+	}
+	// Inserted ahead of the removal row, which stays last. After the greying
+	// above on purpose: these are client-side and must stay live on a down link.
+	if link := m.linkCtxMenuItems(p); len(link) > 0 {
+		last := s.items[len(s.items)-1]
+		s.items = append(append(s.items[:len(s.items)-1:len(s.items)-1], link...), last)
 	}
 	s.cursor = firstEnabled(s.items)
 	w, h := s.boxSize()
@@ -1078,6 +1115,19 @@ func (m Model) executeCtxMenuItem(item ctxMenuItem) (tea.Model, tea.Cmd) {
 			return m, cmd
 		case ctxActNewGroup:
 			m.beginGroupEdit(groupEditState{mode: groupEditNew, dest: dest, projectID: projectID})
+			return m, nil
+		case ctxActReconnectNow:
+			// The menu may have been open across a state change; each branch
+			// re-checks its own preconditions (retryNow is single-flight).
+			if m.destPaused(dest) {
+				return m.resumeDest(dest)
+			}
+			return m.retryNow(dest)
+		case ctxActTogglePause:
+			if m.destPaused(dest) {
+				return m.resumeDest(dest)
+			}
+			m.pauseDest(dest)
 			return m, nil
 		}
 		return m, nil

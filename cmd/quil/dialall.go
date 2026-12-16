@@ -152,6 +152,25 @@ func extraDestinations(cfg config.Config, primary string) []config.Destination {
 	return out
 }
 
+// pausedLaunchDetail is the offline row's detail for a host paused in config.
+const pausedLaunchDetail = "paused — not dialled at launch"
+
+// splitPausedDestinations separates the extras the launch dials from the ones
+// the user paused ([[destinations]] paused = true). A paused host is NOT
+// dialled — that dial is exactly the ssh authentication (and the `ssh-add -c`
+// prompt) the pause exists to avoid — and is seeded offline instead, with its
+// redial func still installed so resuming it has something to dial with.
+func splitPausedDestinations(extras []config.Destination) (dial, paused []config.Destination) {
+	for _, d := range extras {
+		if d.Paused {
+			paused = append(paused, d)
+			continue
+		}
+		dial = append(dial, d)
+	}
+	return dial, paused
+}
+
 // dialExtra builds the dial closure for one BACKGROUND destination.
 //
 // Batch, unlike the primary startup dial, so ssh cannot prompt. That is what

@@ -57,6 +57,9 @@ func TestSidebarGlyphs_OneCellAndNotEmojiCapable(t *testing.T) {
 		// pane border as a fixed segment, each budgeted as one cell.
 		"glyphSandboxDocker": glyphSandboxDocker,
 		"glyphSandboxSbx":    glyphSandboxSbx,
+		// The paused link marker rides the project row's badge run and is
+		// budgeted as one cell; U+2016 is East-Asian-ambiguous.
+		"glyphLinkPaused": glyphLinkPaused,
 	}
 	// The WORKING state animates (workingGlyph), so it is a SET of glyphs where
 	// the others are one — and the row arithmetic budgets whichever frame is
@@ -142,7 +145,7 @@ func TestSidebarRows_MeasureExactlyTheirWidth(t *testing.T) {
 	for _, w := range widths {
 		for _, name := range remoteTextSamples {
 			for _, c := range counts {
-				for _, link := range []string{"", glyphLinkParked, glyphLinkRetry} {
+				for _, link := range []string{"", glyphLinkParked, glyphLinkRetry, glyphLinkPaused} {
 					// Both arms of `active`. It was worth little when it chose
 					// only between two one-cell markers; it now also chooses the
 					// STYLE that paints the head segment, and the row is built by

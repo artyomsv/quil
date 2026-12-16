@@ -81,6 +81,13 @@ reconnect is parked and it will not retry until you press `r`. In both states `r
 reconnects at once, without waiting for the next retry. Only a
 remote project can show either.
 
+A third marker, `‖` with the project name dimmed, means you **paused**
+reconnecting to that host: right-click the project and choose
+**Pause reconnecting**, and Quil stops dialling it (each dial is an ssh login)
+until you choose **Resume reconnecting** or **Reconnect now**, or press `r`
+on it. Typing is never blocked on a paused host. A healthy host can be paused
+in advance; it shows no marker until its connection drops.
+
 Projects can be put into named **groups**. Ungrouped projects stay at the top;
 each group follows as a header — `▾ name (N)` expanded, `▸ name (N)`
 collapsed — carrying the summed badges of its projects, with its projects

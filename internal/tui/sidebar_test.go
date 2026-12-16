@@ -1378,13 +1378,19 @@ func TestLinkGlyph_EveryStateHasItsOwnColour(t *testing.T) {
 	t.Parallel()
 	m := &Model{links: map[string]*reconnectState{}}
 	seen := map[string]bool{}
-	for _, parked := range []bool{true, false} {
-		for _, active := range []bool{true, false} {
-			m.links["d"] = &reconnectState{parked: parked, active: active}
-			if g := m.linkGlyph("d", nil); g != "" {
-				seen[g] = true
+	for _, paused := range []bool{true, false} {
+		m.SetDestPaused("d", paused)
+		for _, parked := range []bool{true, false} {
+			for _, active := range []bool{true, false} {
+				m.links["d"] = &reconnectState{parked: parked, active: active}
+				if g := m.linkGlyph("d", nil); g != "" {
+					seen[g] = true
+				}
 			}
 		}
+	}
+	if !seen[glyphLinkPaused] {
+		t.Fatal("the sweep never produced the paused glyph; it no longer covers that state")
 	}
 	if len(seen) == 0 {
 		t.Fatal("linkGlyph produced no glyphs — this test cannot discriminate")
@@ -1491,6 +1497,7 @@ func TestProjectRow_LinkGlyphCarriesItsOwnColour(t *testing.T) {
 	}{
 		{glyphLinkParked, sidebarLinkParkedStyle},
 		{glyphLinkRetry, sidebarLinkRetryStyle},
+		{glyphLinkPaused, sidebarLinkPausedStyle},
 	} {
 		row := projectRow("alpha", paneStateCounts{}, 0, tt.glyph, false, 30, nil, rowHighlightNone)
 		want := styleSGR(t, tt.style) + " " + tt.glyph

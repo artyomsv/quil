@@ -623,7 +623,11 @@ func launchTUI() {
 	dials := map[string]func() (tui.Client, error){
 		primaryDest: func() (tui.Client, error) { return client, nil },
 	}
-	for _, d := range extraDestinations(cfg, primaryDest) {
+	// Paused hosts are not dialled; they are seeded offline below. Every loop
+	// after this that walks extraDestinations skips them on its own — they have
+	// no outcome — except the redial-func loop, which must include them.
+	dialExtras, pausedExtras := splitPausedDestinations(extraDestinations(cfg, primaryDest))
+	for _, d := range dialExtras {
 		log.Printf("remote: dialing configured destination %s (%s)", d.Label(), d.Dest)
 		dials[d.Dest] = dialExtra(cfg, d)
 	}
@@ -707,6 +711,20 @@ func launchTUI() {
 			o.err.Error(),
 			tui.LoadRemoteProjects(config.RemoteProjectsPath(d.Dest)),
 		)
+	}
+	// A paused host gets the same stand-in rows as an unreachable one, kind
+	// retrying, and the pause itself — which keeps wakeOfflineDests from
+	// starting its ladder. Its redial func is installed below with the rest.
+	for _, d := range pausedExtras {
+		log.Printf("remote: %s (%s) is paused; not dialling it at launch", d.Label(), d.Dest)
+		model.SeedOfflineDest(
+			d.Dest,
+			d.Label(),
+			tui.OfflineRetrying,
+			pausedLaunchDetail,
+			tui.LoadRemoteProjects(config.RemoteProjectsPath(d.Dest)),
+		)
+		model.SetDestPaused(d.Dest, true)
 	}
 	// No session-wide "this is remote" flag any more: the router keys --remote's
 	// connection by host, so its projects arrive stamped with that destination

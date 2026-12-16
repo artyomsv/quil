@@ -159,6 +159,10 @@ func (c *paneStateCounts) add(o paneStateCounts) {
 const (
 	glyphLinkParked = "⚡" // the reconnect ladder gave up; nothing happens until the user acts
 	glyphLinkRetry  = "⟳" // reconnecting on its own
+	// glyphLinkPaused (U+2016) is the user's pause: down, and deliberately not
+	// retried. East-Asian-ambiguous, so its one-cell width is what lipgloss
+	// MEASURES, pinned by TestSidebarGlyphs_OneCellAndNotEmojiCapable.
+	glyphLinkPaused = "‖"
 )
 
 // linkGlyphStyles is the ONE pairing of link glyph to colour, read by
@@ -178,9 +182,14 @@ const (
 // acts. Retrying takes the 208 orange projectFormMsgBusy uses for "the machine
 // is working": amber 214 is reserved for blocked-on-user, and a link healing
 // itself is the opposite of that.
+//
+// Paused takes a dim grey of its own: nothing is wrong that the user did not
+// ask for, so it must not borrow an alarm colour, and it must differ from
+// sidebarDimStyle, the fallback.
 var linkGlyphStyles = map[string]lipgloss.Style{
 	glyphLinkParked: sidebarLinkParkedStyle,
 	glyphLinkRetry:  sidebarLinkRetryStyle,
+	glyphLinkPaused: sidebarLinkPausedStyle,
 }
 
 // linkGlyph reports the connection health of a destination: ⟳ reconnecting,
@@ -198,9 +207,16 @@ var linkGlyphStyles = map[string]lipgloss.Style{
 // but a destination that needs an install or an upgrade never enters the ladder,
 // so its state stays zero and a link-only reading would render nothing at all
 // for exactly the two cases the user has to act on.
+//
+// Paused outranks both ladder states: the user's own choice is what explains
+// why nothing is retrying. Only for a link that is DOWN (or a stand-in row) —
+// a healthy host paused in advance ("if it drops, don't retry") is working, and
+// a dimmed row would say otherwise; its menu row reads Resume instead.
 func (m *Model) linkGlyph(dest string, off *OfflineState) string {
 	ls := m.linkOf(dest)
 	switch {
+	case m.destPaused(dest) && (ls.active || ls.parked || off != nil):
+		return glyphLinkPaused
 	case ls.parked:
 		return glyphLinkParked
 	case ls.active:
@@ -459,19 +475,26 @@ func indentSidebarRow(indent bool, w int, hl rowHighlight, build func(w int) str
 }
 
 // groupHeaderText is a group's header row: the members' pane counts summed,
-// and the link glyph when any member's host is parked (⚡ wins) or retrying.
+// and the link glyph when any member's host is parked (⚡ wins), retrying or
+// paused.
 func (m *Model) groupHeaderText(grp *projectGroup, members []int, w int, hl rowHighlight) string {
 	var c paneStateCounts
 	link := ""
 	for _, i := range members {
 		p := m.projects[i]
 		c.add(p.counts())
+		// Parked > retrying > paused: a paused member is the user's own
+		// choice, so it shows only when no member needs attention.
 		switch m.linkGlyph(p.Dest, p.Offline) {
 		case glyphLinkParked:
 			link = glyphLinkParked
 		case glyphLinkRetry:
-			if link == "" {
+			if link == "" || link == glyphLinkPaused {
 				link = glyphLinkRetry
+			}
+		case glyphLinkPaused:
+			if link == "" {
+				link = glyphLinkPaused
 			}
 		}
 	}
@@ -1084,6 +1107,10 @@ var (
 	// these come from outside the pane-state palette above.
 	sidebarLinkParkedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	sidebarLinkRetryStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("208"))
+	// 240, not sidebarDimStyle's 243: that one is linkGlyphStyle's fallback,
+	// and a real state must not be mistakable for it. Also paints the NAME of a
+	// paused project, so the row reads as switched off.
+	sidebarLinkPausedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
 )
 
 // styledSegment is one run of a row's PLAIN text paired with the style that
@@ -1517,6 +1544,11 @@ func projectRow(name string, c paneStateCounts, workFrame int, link string, acti
 	switch {
 	case active:
 		style = sidebarActiveStyle
+	case link == glyphLinkPaused:
+		// Keyed off the glyph, like linkGlyphStyle, so the row stays a pure
+		// function of resolved strings. Ahead of offline: a paused stand-in is
+		// switched off by choice, not broken.
+		style = sidebarLinkPausedStyle
 	case offline != nil:
 		style = sidebarOfflineStyle
 	}

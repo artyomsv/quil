@@ -304,7 +304,14 @@ func (m Model) offlineTabAreaMsg(p *ProjectModel, w, h int) string {
 		// over is safe as a default because it is a POSITIVE test, so a new
 		// kind falls out as "not laddered". This switch defaults to a CLAIM,
 		// which a kind nobody has written yet would inherit silently.
-		if m.linkOf(p.Dest).parked {
+		// Paused before parked: a pause can sit on a parked link, and it is the
+		// user's own choice, which is what the screen should say.
+		if m.destPaused(p.Dest) {
+			lines = append(lines, "Reconnecting paused.")
+			if fits(1) {
+				lines = append(lines, "Press "+reconnectResumeKey+" to reconnect.")
+			}
+		} else if m.linkOf(p.Dest).parked {
 			lines = append(lines, "Reconnecting stopped.", "Press "+reconnectResumeKey+" to try again.")
 		} else {
 			lines = append(lines, "Reconnecting…")

@@ -743,6 +743,8 @@ Disconnecting removes the machine from your sidebar and stops nothing on it — 
 
 A configured remote host that's unreachable when you launch no longer drops out of the sidebar: its projects stay in place, shown in orange, while Quil retries the connection in the background. If the host needs a fresh install or an upgrade rather than a retry, `quil remote setup <host>` repairs it from a terminal — no need to wait for the next launch. There's also an in-session route: open the New Project dialog and enter the same host — it dials in, detects the version mismatch, upgrades the remote daemon, reconnects, and the offline row goes live again with no relaunch or separate terminal needed.
 
+Each reconnect is a full ssh login, so a host you know is switched off can be **paused**: right-click one of its projects and choose **Pause reconnecting**. Quil stops dialling that host — at launch too, since the choice is saved as `paused = true` on its `[[destinations]]` entry — and marks it `‖` with a dimmed name. **Resume reconnecting**, **Reconnect now** or `r` dials it again; the pause also ends on its own whenever the host connects.
+
 ---
 
 ## Multi-client sync

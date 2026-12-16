@@ -229,6 +229,12 @@ type Destination struct {
 	// the transport does not parse it. It is also the routing key — the key a
 	// project's Dest, its reconnect state and its link banner all carry.
 	Dest string `toml:"dest"`
+	// Paused stops automatic reconnects to this host: it is not dialled at
+	// launch and its link is not redialled when it drops, until the user
+	// resumes it (the sidebar menu, or r). Written by the TUI through Mutate;
+	// a successful reconnect clears it, so a host that is up is never left
+	// paused for the next launch.
+	Paused bool `toml:"paused,omitempty"`
 }
 
 // Label returns the name to show for a destination, falling back to the ssh

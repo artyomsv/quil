@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -459,3 +460,33 @@ func TestSetupLogWriter_FramesLinesAndDropsBlanks(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A paused [[destinations]] entry is not dialled at launch — that dial is the
+// ssh authentication the pause exists to avoid — and is handed back to be
+// seeded offline instead. Order is kept on both sides.
+func TestSplitPausedDestinations_PausedHostsAreNotDialled(t *testing.T) {
+	path := t.TempDir() + "/config.toml"
+	const body = "[[destinations]]\ndest = \"gpu\"\n\n" +
+		"[[destinations]]\ndest = \"build\"\npaused = true\n\n" +
+		"[[destinations]]\ndest = \"prod\"\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	dial, paused := splitPausedDestinations(extraDestinations(cfg, ""))
+
+	var dialed []string
+	for _, d := range dial {
+		dialed = append(dialed, d.Dest)
+	}
+	if !slices.Equal(dialed, []string{"gpu", "prod"}) {
+		t.Errorf("dialled %v, want [gpu prod]: a paused host must not be dialled at launch", dialed)
+	}
+	if len(paused) != 1 || paused[0].Dest != "build" || !paused[0].Paused {
+		t.Errorf("paused = %+v, want only build, still marked paused", paused)
+	}
+}

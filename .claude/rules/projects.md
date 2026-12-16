@@ -157,6 +157,19 @@ losing the local daemon while a configured remote is still laddering in the
 background reads as "the last daemon died" and quits the client, taking the
 ladder and the still-recoverable remote down with it.
 
+**A paused host is seeded offline at launch and never woken** (artyomsv/quil#299,
+`linkpause.go`). `[[destinations]] paused = true` makes `cmd/quil` skip its
+dial (`splitPausedDestinations`), seed its rows as `OfflineRetrying` and call
+`SetDestPaused`; its redial func is still installed. `wakeOfflineDests` skips a
+paused dest WITHOUT marking it woken, so `resumeDest` (menu or `r`) starts the
+ladder itself — `handleLinkLost` then `retryNow`. Sidebar: `glyphLinkPaused`
+(`‖`, own grey 240) outranks parked and retrying on a down link or stand-in,
+never on a healthy host paused in advance; the row's NAME takes the same style,
+keyed off the glyph. A group header shows `‖` only when no member is parked or
+retrying. The project menu's `Reconnect now` and `Pause`/`Resume reconnecting`
+rows (`linkCtxMenuItems`) exist only for a remote with a dialer, sit before
+the removal row, and are deliberately NOT in `readOnlyGreyedItems`.
+
 ## One remote host, one project
 
 A daemon must hold at least one tab and a tab must belong to a project, so a

@@ -1,0 +1,134 @@
+package tui
+
+import (
+	"errors"
+	"log"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/artyomsv/quil/internal/config"
+)
+
+// Pausing one remote host's reconnects (artyomsv/quil#299).
+//
+// Every automatic redial is a full ssh authentication. With an agent that
+// confirms each use (`ssh-add -c`) that is a prompt on the desktop every time
+// the ladder fires, for a host the user may know is switched off. A pause
+// stops the automatic attempts for that host alone; the user's own "r" or the
+// menu's Resume dials it again.
+//
+// Client-side only: the daemon is not told, and the link table is untouched
+// by the pause itself. What a pause changes is which of the ladder's own arms
+// act — the tick arm drops a tick, a failed result arms no new one,
+// beginReconnect records the drop without scheduling, and wakeOfflineDests
+// skips the host at launch.
+
+// errReconnectResumed is the cause recorded when resuming a destination whose
+// ladder never started (paused at launch): handleLinkLost needs one, and the
+// banner renders it until the dial answers.
+var errReconnectResumed = errors.New("reconnect resumed")
+
+// destPaused reports whether dest's automatic reconnects are paused.
+//
+// Only the per-host flag today. A session-wide pause would be one more
+// disjunct here, which is why every reader goes through this function rather
+// than the map.
+func (m Model) destPaused(dest string) bool {
+	return m.pausedDests[dest]
+}
+
+// canPauseDest reports whether dest is one whose reconnects can be paused:
+// a remote destination with a dialer. The local daemon never — its ladder is
+// the socket redial that parks by itself, and no ssh prompt rides on it.
+func (m Model) canPauseDest(dest string) bool {
+	return dest != "" && m.canReconnect(dest)
+}
+
+// pauseDest stops automatic reconnects for dest and records it in the config.
+//
+// No gen bump: the armed tick is retired by the tick arm reading the pause,
+// and a dial already in flight is let finish (its result arm decides — see
+// the redialResultMsg arm in Update).
+func (m *Model) pauseDest(dest string) {
+	if !m.canPauseDest(dest) || m.destPaused(dest) {
+		return
+	}
+	m.SetDestPaused(dest, true)
+	log.Printf("remote: reconnecting to %s paused by the user", m.linkHost(dest))
+	m.persistDestPaused(dest, true)
+	m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " paused")
+}
+
+// clearDestPause drops a pause from memory and from the config. A no-op for a
+// destination that is not paused, so every caller can call it unconditionally.
+func (m *Model) clearDestPause(dest string) {
+	if !m.destPaused(dest) {
+		return
+	}
+	m.SetDestPaused(dest, false)
+	m.persistDestPaused(dest, false)
+}
+
+// resumeDest clears the pause and dials dest at once; a failure afterwards
+// continues the ordinary ladder.
+//
+// A destination paused at LAUNCH has no ladder at all — its offline row was
+// seeded and never woken — so handleLinkLost runs first to give retryNow the
+// active link it acts on. The offline row's bookkeeping mirrors
+// retryOfflineDest: the user pressing resume is new information.
+func (m Model) resumeDest(dest string) (tea.Model, tea.Cmd) {
+	m.clearDestPause(dest)
+	if !m.canReconnect(dest) {
+		return m, nil
+	}
+	if !m.linkOf(dest).active {
+		p := m.projectForDest(dest)
+		if p == nil || p.Offline == nil {
+			// Paused in advance on a link that never dropped: it is up, so
+			// resuming only re-arms the ladder for the next drop.
+			m.setFlash("Reconnecting to " + sanitizeRemoteText(m.linkHost(dest)) + " resumed")
+			return m, nil
+		}
+		p.Offline.Kind = offlineRetrying
+		p.Offline.Detail = "retrying…"
+		delete(m.installedDests, dest)
+		log.Printf("remote: user resumed reconnecting to %s", m.linkHost(dest))
+		m.handleLinkLost(dest, errReconnectResumed)
+	}
+	return m.retryNow(dest)
+}
+
+// persistDestPaused writes the pause to the host's [[destinations]] entry.
+//
+// Through config.Mutate, never a Save of m.cfg: m.cfg is the launch-time copy
+// and a whole-file save would revert whatever another writer stored since
+// (persistDestination states the same rule). m.cfg's own entry is updated too,
+// because the exit save writes Destinations as one leaf whenever it differs
+// from launch — a stale flag here would overwrite the one written below.
+//
+// A destination that is not a [[destinations]] entry (the --remote host) is
+// paused for this session only: nothing to write, and no error.
+func (m *Model) persistDestPaused(dest string, paused bool) {
+	found := false
+	for i := range m.cfg.Destinations {
+		if m.cfg.Destinations[i].Dest == dest {
+			m.cfg.Destinations[i].Paused = paused
+			found = true
+		}
+	}
+	if !found {
+		return
+	}
+	if err := config.Mutate(config.ConfigPath(), func(c *config.Config) {
+		for i := range c.Destinations {
+			if c.Destinations[i].Dest == dest {
+				c.Destinations[i].Paused = paused
+			}
+		}
+	}); err != nil {
+		// The in-memory state stands: the pause works for this session, it is
+		// only not remembered.
+		log.Printf("pause %s: could not record it in config: %v", dest, err)
+		m.setErrorFlash("Could not save the reconnect pause for " + sanitizeRemoteText(m.linkHost(dest)))
+	}
+}

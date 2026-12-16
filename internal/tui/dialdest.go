@@ -276,6 +276,9 @@ func (m *Model) disconnectDest(dest string) bool {
 	delete(m.redialFns, dest)
 	delete(m.attached, dest)
 	delete(m.links, dest)
+	// Its pause: a host connected again later starts unpaused. The config half
+	// leaves with its [[destinations]] entry in forgetDestination.
+	delete(m.pausedDests, dest)
 	// The rights the last login granted, and what a viewer of it followed: a
 	// later connect of the same name logs in again and records its own, and a
 	// leftover read-only entry would gate a destination that no longer exists.

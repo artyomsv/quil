@@ -345,6 +345,7 @@ dest = "prod-jump"        # an ~/.ssh/config Host alias works too
 |-----|---------|-------------|
 | `dest` | — | Required. Passed to `ssh` **verbatim**, so an `~/.ssh/config` `Host` alias keeps its `HostName`, `Port`, `User` and `ProxyJump`. This is also the routing key Quil uses internally, so it must be unique. |
 | `name` | the `dest` | Label shown in launch warnings and in the reconnect banner. Useful when `dest` is a bare IP. |
+| `paused` | `false` | Written by the sidebar's **Pause reconnecting** / **Resume reconnecting**. A paused host is not dialled at launch and is not redialled when its connection drops; its projects show offline until you resume it or press `r` on it. A successful reconnect clears it. |
 
 Each host needs `quil` installed and reachable over ssh — run
 `quil remote setup <dest>` once per host; it records the absolute path under

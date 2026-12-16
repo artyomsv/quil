@@ -574,6 +574,11 @@ type Model struct {
 	// offlineWoken records which offline destinations have had their ladder
 	// started, so the wake-up fires once rather than on every resize.
 	offlineWoken map[string]bool
+	// pausedDests holds the remote destinations whose automatic reconnects the
+	// user paused (linkpause.go). On the Model rather than in reconnectState
+	// because handleLinkLost and finishReconnect overwrite that struct wholesale
+	// and disconnectDest deletes it — a pause must survive a drop.
+	pausedDests map[string]bool
 	// listenCountFn is a test seam: production leaves it nil. It exists because
 	// the failure it guards — a SECOND reader of the router's channel — has no
 	// error to assert on, only reordering.
@@ -1481,6 +1486,23 @@ func (m *Model) remoteModeFor(dest string) bool { return dest != "" }
 // developer's real ~/.quil.
 func (m *Model) SetRecentCWDs(list []string) { m.recentCWDs = list }
 
+// SetDestPaused records, before the program starts, that a destination's
+// reconnects are paused ([[destinations]] paused = true). A pure setter for
+// the SetRecentCWDs reason: it persists nothing — the value came from disk.
+func (m *Model) SetDestPaused(dest string, paused bool) {
+	if dest == "" {
+		return
+	}
+	if !paused {
+		delete(m.pausedDests, dest)
+		return
+	}
+	if m.pausedDests == nil {
+		m.pausedDests = map[string]bool{}
+	}
+	m.pausedDests[dest] = true
+}
+
 // NewModel builds the client.
 //
 // The first parameter is the Client INTERFACE rather than *ipc.Client so a
@@ -2079,6 +2101,11 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 	// a poor answer for a tool whose whole point is that sessions survive.
 	if p := m.cur(); p != nil && p.Offline != nil && p.Dest != "" && !m.linkOf(p.Dest).active && m.reconnectKeyFree() {
 		if key, ok := msg.(tea.KeyPressMsg); ok && kbMatches(key.String(), reconnectResumeKey) {
+			// A host paused at launch has no ladder either; the key resumes it,
+			// which dials at once rather than arming a first backoff.
+			if m.destPaused(p.Dest) {
+				return m.resumeDest(p.Dest)
+			}
 			return m.retryOfflineDest(p.Dest)
 		}
 	}
@@ -2321,8 +2348,12 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		// number when it fires: dialing drops it while that dial runs, and
 		// parked drops it after a permanent failure parked the link at the same
 		// number.
+		//
+		// A pause retires it the same way: pauseDest bumps nothing, so the tick
+		// armed before the pause is still current by number.
 		link := m.linkOf(msg.dest)
-		if msg.gen != link.gen || !link.active || msg.attempt != link.attempt || link.dialing || link.parked {
+		if msg.gen != link.gen || !link.active || msg.attempt != link.attempt || link.dialing || link.parked ||
+			m.destPaused(msg.dest) {
 			return m, nil
 		}
 		m.linkFor(msg.dest).dialing = true
@@ -2390,6 +2421,14 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 					m.linkHost(msg.dest), msg.err)
 				return m, nil
 			}
+			// Paused while this dial was in flight: the failure is recorded
+			// for the banner, and no next attempt is armed. The ladder stays
+			// active so r and Resume still have a link to act on.
+			if m.destPaused(msg.dest) {
+				log.Printf("remote: reconnect to %s failed while paused; not retrying: %v",
+					m.linkHost(msg.dest), msg.err)
+				return m, nil
+			}
 			return m.scheduleRedial(msg.dest)
 		}
 		// Before finishReconnect: the reattach it sends, and the unseen
@@ -2397,6 +2436,13 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		if msg.login {
 			m.SetDestRights(msg.dest, msg.rights)
 		}
+		// A dial that was already in flight when the user paused SUCCEEDED: it
+		// is adopted, since the authentication already happened and a live link
+		// costs nothing more. The success also ends the pause, in memory and in
+		// the config — a pause is "stop trying to reach a host that is down",
+		// and leaving a host that is up paused would skip it at the next launch
+		// with nothing on screen saying why.
+		m.clearDestPause(msg.dest)
 		return m.finishReconnect(msg.dest, msg.client)
 
 	case sizePollMsg:

@@ -342,6 +342,12 @@ func (m *Model) wakeOfflineDests() tea.Cmd {
 		if p.Offline == nil || p.Dest == "" || !p.Offline.Kind.laddered() {
 			continue
 		}
+		// A paused host stays asleep: waking it is an ssh authentication the
+		// user asked not to have. Not marked woken either — resumeDest starts
+		// its ladder directly.
+		if m.destPaused(p.Dest) {
+			continue
+		}
 		if m.offlineWoken[p.Dest] {
 			continue
 		}

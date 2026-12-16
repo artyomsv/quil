@@ -342,6 +342,11 @@ func (m Model) linkDownReason(dest string) string {
 	if ls.lastErr != nil {
 		why = firstErrLine(ls.lastErr.Error())
 	}
+	// The pause wins over the last error: that error is old news once nothing
+	// is retrying, and "paused" is what tells the user how to get the host back.
+	if m.destPaused(dest) {
+		why = "reconnecting paused"
+	}
 	return hostLabel(dest) + " is disconnected — " + truncateCells(sanitizeRemoteText(why), createErrFlashCap)
 }
 
@@ -593,7 +598,8 @@ func (m Model) freezeInput(msg tea.Msg) (tea.Cmd, bool) {
 	// is the right default here: a pane that vanished mid-read has nowhere to
 	// deliver to, and sendClipboardToPaneID drops it on arrival anyway.
 	if p, ok := msg.(clipboardPastedMsg); ok {
-		return nil, m.linkOf(m.destOfPane(p.paneID)).freezesInput()
+		dest := m.destOfPane(p.paneID)
+		return nil, m.linkFreezesInput(dest)
 	}
 	// An OFFLINE project is a client-side stand-in: it has no tabs and no panes,
 	// so no keystroke here can reach a PTY, and freezing would trap the user on
@@ -607,7 +613,7 @@ func (m Model) freezeInput(msg tea.Msg) (tea.Cmd, bool) {
 	if p := m.cur(); p != nil && p.Offline != nil {
 		return nil, false
 	}
-	if !m.linkOf(m.activeDest()).freezesInput() {
+	if !m.linkFreezesInput(m.activeDest()) {
 		return nil, false
 	}
 	switch msg := msg.(type) {
@@ -622,6 +628,14 @@ func (m Model) freezeInput(msg tea.Msg) (tea.Cmd, bool) {
 		return nil, true
 	}
 	return nil, false
+}
+
+// linkFreezesInput is freezesInput plus the pause: a paused destination never
+// freezes, for the reason a parked one does not — nothing is retrying, so no
+// imminent success exists for a keystroke to be confused about. PTY bytes for
+// it are still dropped by enqueueInput, which gates on `active` alone.
+func (m Model) linkFreezesInput(dest string) bool {
+	return !m.destPaused(dest) && m.linkOf(dest).freezesInput()
 }
 
 // freezeEscapeKeys are always honoured during a freeze, whatever the config says.
@@ -682,6 +696,10 @@ func (m Model) retryNow(dest string) (tea.Model, tea.Cmd) {
 	if !m.canReconnect(dest) || !m.linkOf(dest).active {
 		return m, nil
 	}
+	// The key on a paused host IS the resume: asking for a dial now and keeping
+	// the automatic ones off would leave a failed press with no ladder behind it.
+	// Cleared before the dialing check, so a press during a dial still resumes.
+	m.clearDestPause(dest)
 	ls := m.linkFor(dest)
 	if ls.dialing {
 		m.setFlash("Already connecting to " + m.linkHost(dest))
@@ -798,6 +816,10 @@ const bannerRetryNowHint = "r retries now"
 // "Connecting" — so the assertion would pass with no hint rendered at all.
 const bannerResumeHint = "r retries"
 
+// bannerPausedHint is the paused banner's affordance — a constant for the
+// reason bannerResumeHint is one.
+const bannerPausedHint = "r reconnects"
+
 // bannerSep separates the status core from the ssh diagnostic.
 const bannerSep = " · "
 
@@ -830,6 +852,17 @@ func (m Model) bannerCandidates() []string {
 	dest := m.activeDest()
 	ls := m.linkOf(dest)
 	host, attempt := m.linkHost(dest), ls.attempt
+	// Paused first, ahead of parked: the user stopped the retries, so neither
+	// "unreachable — stopped" nor a countdown describes what is happening, and
+	// a pause can sit on top of either. Only a destination with a dialer can be
+	// paused, so the key always has something to dial.
+	if m.destPaused(dest) {
+		return []string{
+			fmt.Sprintf("%s paused — %s%sctrl+q quits", host, bannerPausedHint, bannerSep),
+			fmt.Sprintf("Paused — %s%sctrl+q", bannerPausedHint, bannerSep),
+			bannerPausedHint + bannerSep + "ctrl+q",
+		}
+	}
 	// Checked BEFORE both phases. nextAt is stale-past while parked, so the
 	// countdown branch below falls through to "Connecting" — the single most
 	// misleading string available, since nothing is connecting and nothing will
@@ -1205,6 +1238,13 @@ func (m *Model) handleLinkLost(dest string, err error) {
 func (m Model) beginReconnect(dest string, cause error) (tea.Model, tea.Cmd) {
 	if m.linkOf(dest).active {
 		return m, nil // already reconnecting; one loop per destination
+	}
+	// A paused destination still records the drop — banner, freeze bookkeeping,
+	// active — so resume and r find a ladder to act on. It just arms no attempt.
+	if m.destPaused(dest) {
+		log.Printf("remote link to %s lost; reconnecting is paused: %v", m.linkHost(dest), cause)
+		m.handleLinkLost(dest, cause)
+		return m, nil
 	}
 	log.Printf("remote link to %s lost, reconnecting: %v", m.linkHost(dest), cause)
 	m.handleLinkLost(dest, cause)

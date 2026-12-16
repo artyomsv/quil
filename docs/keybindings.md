@@ -88,6 +88,14 @@ until you choose **Resume reconnecting** or **Reconnect now**, or press `r`
 on it. Typing is never blocked on a paused host. A healthy host can be paused
 in advance; it shows no marker until its connection drops.
 
+To act on every remote host at once, the command palette's **Remote hosts**
+section has two commands, also bindable as unbound actions in `bindings.toml`:
+
+| Key | Action |
+|-----|--------|
+| *(unbound)* | `remote.pause_all` — pause reconnecting to all remote hosts for this session (the status bar shows `[remotes paused]`); run it again to resume, which dials every down host that you did not pause one by one. Never saved |
+| *(unbound)* | `remote.reconnect_all` — dial every down remote host now, in parallel, except hosts you paused one by one. Works while all hosts are paused too: a failed dial then does not retry by itself |
+
 Projects can be put into named **groups**. Ungrouped projects stay at the top;
 each group follows as a header — `▾ name (N)` expanded, `▸ name (N)`
 collapsed — carrying the summed badges of its projects, with its projects

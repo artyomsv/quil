@@ -101,6 +101,10 @@ const (
 	palActTabLayout // arg = the keymap action id, e.g. "tab.layout_grid"
 	// Multi-client sync (D6): sends MsgTakeControl to the ACTIVE destination.
 	palActTakeControl
+	// Bulk remote-host reconnect controls (linkbulk.go). Client-side only,
+	// so never greyed on a read-only destination.
+	palActReconnectAllRemotes
+	palActToggleRemotesPaused
 )
 
 // paletteCommand is one row of the palette. Disabled rows render greyed and are
@@ -569,6 +573,31 @@ func (m *Model) buildPaletteCommands() []paletteCommand {
 			keywords: []string{"sidebar", "project", "panel", "column"},
 		},
 	)
+
+	// --- Remote hosts: bulk reconnect controls ------------------------------
+	//
+	// Only in a session that has a remote host — or while the session-wide
+	// pause is on, so the way to turn it off never disappears with the last
+	// host that needed it.
+	if len(m.remoteDests()) > 0 || m.allPaused {
+		header("Remote hosts")
+		cmds = append(cmds,
+			paletteCommand{
+				action:   palActReconnectAllRemotes,
+				enabled:  true,
+				label:    "Reconnect all remote hosts now",
+				detail:   m.keymap.Display("remote.reconnect_all"),
+				keywords: []string{"remote", "host", "reconnect", "retry", "ssh", "all"},
+			},
+			paletteCommand{
+				action:   palActToggleRemotesPaused,
+				enabled:  true,
+				label:    remotesPausedPaletteLabel(m.allPaused),
+				detail:   m.keymap.Display("remote.pause_all"),
+				keywords: []string{"remote", "host", "reconnect", "pause", "resume", "ssh", "all"},
+			},
+		)
+	}
 
 	// --- Pane: actions on the active pane ----------------------------------
 	header("Pane")
@@ -1306,6 +1335,10 @@ func (m Model) executePaletteCommand(c paletteCommand) (tea.Model, tea.Cmd) {
 	case palActTakeControl:
 		cmd := m.takeControl()
 		return m, cmd
+	case palActReconnectAllRemotes:
+		return m.reconnectAllRemotes()
+	case palActToggleRemotesPaused:
+		return m.toggleRemotesPaused()
 
 	// --- Appearance --------------------------------------------------------
 	case palActDimToggle:

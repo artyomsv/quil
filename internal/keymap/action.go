@@ -154,6 +154,11 @@ var registry = []Action{
 	// a user binds it, and TierLate keeps the legacy early-tier table intact.
 	{ID: "project.group_toggle", Label: "Collapse or expand the active project's group", Group: "Projects", Tier: TierLate, Order: 6200, Default: ""},
 	{ID: "project.groups_collapse_all", Label: "Collapse every project group (expand all when all are collapsed)", Group: "Projects", Tier: TierLate, Order: 6300, Default: ""},
+	// Bulk reconnect controls for remote hosts (artyomsv/quil#299). Unbound,
+	// like the group actions: the palette reaches both, and they matter only
+	// to a session with several remote hosts. Late tier for the same reason.
+	{ID: "remote.reconnect_all", Label: "Reconnect all remote hosts now", Group: "Remote hosts", Tier: TierLate, Order: 6400, Default: ""},
+	{ID: "remote.pause_all", Label: "Pause or resume reconnecting to all remote hosts", Group: "Remote hosts", Tier: TierLate, Order: 6500, Default: ""},
 }
 
 // Actions returns every registered action. The slice is a copy.
@@ -180,7 +185,7 @@ func Lookup(id ActionID) (Action, bool) {
 // GroupOrder is the order F1 renders groups in. A group missing here sorts
 // last, alphabetically — a new group shows up rather than vanishing.
 var GroupOrder = []string{
-	"System", "Projects", "Tabs", "Panes", "Pane navigation", "Notifications",
+	"System", "Projects", "Remote hosts", "Tabs", "Panes", "Pane navigation", "Notifications",
 }
 
 // ActionsByGroup buckets actions by Group, each bucket sorted by Order, with

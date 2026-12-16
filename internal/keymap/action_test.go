@@ -4,8 +4,8 @@ import "testing"
 
 func TestActions_RegistryIntegrity(t *testing.T) {
 	acts := Actions()
-	if len(acts) != 68 {
-		t.Fatalf("registry has %d actions, want 68 (42 config-backed + 12 promoted from the reserved-key switch + 4 reorder + 6 tab layout + 2 project groups + 1 multi-client sync + 1 yazi overlay)", len(acts))
+	if len(acts) != 70 {
+		t.Fatalf("registry has %d actions, want 70 (42 config-backed + 12 promoted from the reserved-key switch + 4 reorder + 6 tab layout + 2 project groups + 1 multi-client sync + 1 yazi overlay + 2 remote hosts)", len(acts))
 	}
 	seen := make(map[ActionID]bool, len(acts))
 	orders := make(map[int]ActionID, len(acts))
@@ -133,6 +133,24 @@ func TestProjectGroupActionsShipUnbound(t *testing.T) {
 		}
 		if a.Tier != TierLate || a.Group != "Projects" {
 			t.Errorf("action %q = tier %v group %q, want TierLate / Projects", id, a.Tier, a.Group)
+		}
+	}
+}
+
+// The two bulk remote-host actions ship UNBOUND: the palette reaches both, and
+// only a session with several remote hosts needs them at all.
+func TestRemoteBulkActionsShipUnbound(t *testing.T) {
+	for _, id := range []ActionID{"remote.reconnect_all", "remote.pause_all"} {
+		a, ok := Lookup(id)
+		if !ok {
+			t.Errorf("action %q is not registered", id)
+			continue
+		}
+		if a.Default != "" {
+			t.Errorf("action %q ships bound to %q, want unbound", id, a.Default)
+		}
+		if a.Tier != TierLate || a.Group != "Remote hosts" {
+			t.Errorf("action %q = tier %v group %q, want TierLate / Remote hosts", id, a.Tier, a.Group)
 		}
 	}
 }

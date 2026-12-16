@@ -579,6 +579,10 @@ type Model struct {
 	// because handleLinkLost and finishReconnect overwrite that struct wholesale
 	// and disconnectDest deletes it — a pause must survive a drop.
 	pausedDests map[string]bool
+	// allPaused is the session-wide pause of every remote host's automatic
+	// reconnects (remote.pause_all, linkbulk.go). Session only: never written
+	// to the config, so every launch starts with it off. destPaused ORs it in.
+	allPaused bool
 	// listenCountFn is a test seam: production leaves it nil. It exists because
 	// the failure it guards — a SECOND reader of the router's channel — has no
 	// error to assert on, only reordering.
@@ -6672,6 +6676,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		cmd := m.toggleAllGroups()
 		return m, cmd
 
+	case "remote.reconnect_all":
+		return m.reconnectAllRemotes()
+
+	case "remote.pause_all":
+		return m.toggleRemotesPaused()
+
 	case "tab.switch_1", "tab.switch_2", "tab.switch_3", "tab.switch_4", "tab.switch_5",
 		"tab.switch_6", "tab.switch_7", "tab.switch_8", "tab.switch_9":
 		// The ID's last rune is the 1-based tab number; switchTab is 0-based.
@@ -8894,6 +8904,13 @@ func (m Model) renderStatusBar() string {
 		right = "[read-only] " + right
 		fixedBadges = joinBadge("[read-only]", fixedBadges)
 	}
+	// The session-wide reconnect pause. A fixed badge, so a flash cannot crowd
+	// it out: with it on, a host that drops stays down without a word, and
+	// this tag is the only standing reminder of why.
+	if m.allPaused {
+		right = remotesPausedBadge + " " + right
+		fixedBadges = joinBadge(remotesPausedBadge, fixedBadges)
+	}
 	// Multi-client sync (§4.3): the role marker sits beside [dev], in the same
 	// style, because it says something about how THIS process relates to the
 	// workspace rather than about any one pane or project. Shown only once a
@@ -8948,6 +8965,16 @@ func (m Model) renderStatusBar() string {
 		// pushes the frame one row past the terminal. (No width yet — a
 		// Model before its first WindowSizeMsg — keeps the old behaviour.)
 		if m.width > 2 {
+			// The hints go, the badges stay — the same rule fitFlash applies
+			// over a flash. Dropping them here hid [remotes paused] (and
+			// [dev], [remote …]) on a narrow terminal as soon as a flash
+			// expired, while the state it reports was still in force.
+			if fixedBadges != "" || remoteHost != "" {
+				right = strings.TrimSpace(fitFlash("", remoteHost, fixedBadges, m.width-2))
+				left = truncateToWidth(left, max(m.width-2-lipgloss.Width(right)-1, 0))
+				gap = max(m.width-lipgloss.Width(left)-lipgloss.Width(right)-2, 0)
+				return statusBarStyle.Width(m.width).Render(left + strings.Repeat(" ", gap) + right)
+			}
 			left = truncateToWidth(left, m.width-2)
 		}
 		return statusBarStyle.Width(m.width).Render(left)

@@ -8965,6 +8965,16 @@ func (m Model) renderStatusBar() string {
 		// pushes the frame one row past the terminal. (No width yet — a
 		// Model before its first WindowSizeMsg — keeps the old behaviour.)
 		if m.width > 2 {
+			// The hints go, the badges stay — the same rule fitFlash applies
+			// over a flash. Dropping them here hid [remotes paused] (and
+			// [dev], [remote …]) on a narrow terminal as soon as a flash
+			// expired, while the state it reports was still in force.
+			if fixedBadges != "" || remoteHost != "" {
+				right = strings.TrimSpace(fitFlash("", remoteHost, fixedBadges, m.width-2))
+				left = truncateToWidth(left, max(m.width-2-lipgloss.Width(right)-1, 0))
+				gap = max(m.width-lipgloss.Width(left)-lipgloss.Width(right)-2, 0)
+				return statusBarStyle.Width(m.width).Render(left + strings.Repeat(" ", gap) + right)
+			}
 			left = truncateToWidth(left, m.width-2)
 		}
 		return statusBarStyle.Width(m.width).Render(left)

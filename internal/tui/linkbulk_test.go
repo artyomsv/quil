@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/keymap"
@@ -297,7 +298,26 @@ func TestBulkPause_StatusBarTag(t *testing.T) {
 		}
 	}
 
+	// With NO flash on a narrow bar the hints are dropped, but the badges
+	// stay: the pause is still in force once the flash has expired.
 	got.flashText = ""
+	for _, width := range []int{60, 40} {
+		got.width = width
+		bar := got.renderStatusBar()
+		for _, want := range []string{remotesPausedBadge, "[dev]"} {
+			if !strings.Contains(bar, want) {
+				t.Errorf("width %d, no flash: status bar %q lacks %q", width, bar, want)
+			}
+		}
+		if strings.Contains(bar, "F1 help") {
+			t.Errorf("width %d: the hints fit after all, so this case proves nothing: %q", width, bar)
+		}
+		if strings.Contains(bar, "\n") || lipgloss.Width(bar) != width {
+			t.Errorf("width %d: status bar is %d cells or wrapped: %q", width, lipgloss.Width(bar), bar)
+		}
+	}
+
+	got.width = 140
 	got, _ = b.press(t, &got, "remote.pause_all")
 	got.flashText = ""
 	if strings.Contains(got.renderStatusBar(), remotesPausedBadge) {

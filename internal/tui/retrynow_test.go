@@ -22,6 +22,9 @@ func retryNowModel(t *testing.T, d *recordingDialer) *Model {
 	m := newReconnectTestModel(t, 1)
 	m.initKeymap()
 	m.client = newFakeConn()
+	// NewModel's "no tab drag". A bare Model has 0, which keyboardOwned reads
+	// as a drag in progress, so the key would never be free.
+	m.tabDragFromIdx = -1
 	m.SetRedialFunc(testDest, d.dial)
 	ls := m.linkFor(testDest)
 	ls.active = true

@@ -155,6 +155,11 @@ jobs:
       - name: sandbox image version regression test
         run: sh scripts/test-sandbox-image.sh
 
+      # The release job swaps signed programs into the Windows zip with this
+      # script; a wrong checksum line there would fail every self-update.
+      - name: Windows archive signing regression test
+        run: sh scripts/test-sign-windows-archive.sh
+
   # The release workflow does not write changelog prose — it only collects the
   # fragments under `changelog.d/` into a version section. So an entry that is
   # not written HERE, while the author still has the context, is never written

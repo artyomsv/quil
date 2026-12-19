@@ -139,7 +139,7 @@ release:
   # Upload assets to a HIDDEN draft. The release becomes public only when the
   # workflow's final "Publish" step flips the draft — so an interruption during
   # asset upload leaves an invisible draft, never a partial PUBLIC release. See
-  # release.yml (goreleaser job) for the flip + the recovery path.
+  # release.yml (publish job) for the flip + the recovery path.
   draft: true
   prerelease: auto
   name_template: "v{{.Version}}"

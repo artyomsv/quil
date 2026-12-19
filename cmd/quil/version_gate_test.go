@@ -22,6 +22,7 @@ import (
 // tests are pure bookkeeping with no I/O to overlap.
 func stubStopSpawn(t *testing.T, stop func(bool) (bool, error), spawn func() (int, error)) {
 	t.Helper()
+	stubDaemonBinary(t) // restartDaemonForUpgrade refuses to stop without one
 	origStop, origSpawn := stopDaemonForUpgradeFn, spawnDaemonForUpgradeFn
 	stopDaemonForUpgradeFn, spawnDaemonForUpgradeFn = stop, spawn
 	t.Cleanup(func() {

@@ -6,9 +6,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/artyomsv/quil/internal/update"
 )
 
 // pinBackup makes "<target>.old" impossible to remove on EVERY platform, so
@@ -221,6 +224,85 @@ func TestSwapPair_PinnedQuilBackup_SecondSwapFails_RollsBackFromFallback(t *test
 	if _, err := os.Stat(quilTarget + ".old.1"); !os.IsNotExist(err) {
 		t.Errorf("fallback backup should be gone after rollback, stat err = %v", err)
 	}
+}
+
+// writeFiles creates name → content under dir.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertContent(t *testing.T, path, want string) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+		t.Errorf("%s = %q (err %v), want %q", filepath.Base(path), got, err, want)
+	}
+}
+
+// A quild quarantined by an antivirus must not block the update that would
+// bring it back.
+func TestSwapPair_MissingQuild(t *testing.T) {
+	tests := []struct {
+		name            string
+		installed       map[string]string
+		staged          map[string]string
+		wantErr         bool
+		wantQuil, quild string // quild "" = must not exist
+	}{
+		{"installs the staged pair",
+			map[string]string{"quil.exe": "old-quil"},
+			map[string]string{"quil.exe": "new-quil", "quild.exe": "new-quild"},
+			false, "new-quil", "new-quild"},
+		{"staged quild unusable: quil rolls back",
+			map[string]string{"quil.exe": "old-quil"},
+			map[string]string{"quil.exe": "new-quil"},
+			true, "old-quil", ""},
+		{"a failed install does not leave an older backup in place",
+			map[string]string{"quil.exe": "old-quil", "quild.exe.old": "older-quild"},
+			map[string]string{"quil.exe": "new-quil"},
+			true, "old-quil", ""},
+		{"an older backup does not win over the stage",
+			map[string]string{"quil.exe": "old-quil", "quild.exe.old": "older-quild"},
+			map[string]string{"quil.exe": "new-quil", "quild.exe": "new-quild"},
+			false, "new-quil", "new-quild"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			install, staged := t.TempDir(), t.TempDir()
+			writeFiles(t, install, tt.installed)
+			writeFiles(t, staged, tt.staged)
+			quil, quild := filepath.Join(install, "quil.exe"), filepath.Join(install, "quild.exe")
+			err := swapPair(quil, quild, staged, manifestDeclaring("quil.exe", "quild.exe"), "windows")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("swapPair = %v, wantErr %v", err, tt.wantErr)
+			}
+			assertContent(t, quil, tt.wantQuil)
+			if tt.quild == "" {
+				assertAbsent(t, quild)
+				return
+			}
+			assertContent(t, quild, tt.quild)
+		})
+	}
+}
+
+// Through swapBinaries, because the refusal that blocked the update lived
+// there and not in swapPair.
+func TestSwapBinaries_QuildNowhere_InstallsBesideQuil(t *testing.T) {
+	noDaemonBinary(t)
+	install, staged := t.TempDir(), t.TempDir()
+	names := update.BinaryNames(runtime.GOOS)
+	writeFiles(t, install, map[string]string{names[0]: "old-quil"})
+	writeFiles(t, staged, map[string]string{names[0]: "new-quil", names[1]: "new-quild"})
+	if err := swapBinaries(filepath.Join(install, names[0]), staged, manifestDeclaring(names...)); err != nil {
+		t.Fatalf("swapBinaries = %v, want nil", err)
+	}
+	assertContent(t, filepath.Join(install, names[0]), "new-quil")
+	assertContent(t, filepath.Join(install, names[1]), "new-quild")
 }
 
 func TestUpdateRestartPreapproved(t *testing.T) {

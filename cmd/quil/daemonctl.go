@@ -202,6 +202,14 @@ func cleanupDaemonFiles(sockPath string) {
 // environment first so production vs dev is always explicit.
 func restartDaemonCmd() {
 	fmt.Printf("environment: %s\n", envDescription())
+	// Before the stop: with no binary to start, stopping would cost the user
+	// a daemon that still runs.
+	offerDaemonRepair()
+	if err := requireDaemonBinary(findDaemonBinaryFn()); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		exitFn(1)
+		return
+	}
 	wasRunning, err := stopDaemonEscalating(true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "stop daemon: %v\n", err)

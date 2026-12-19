@@ -473,7 +473,11 @@ jobs:
         if: vars.SIGNPATH_ENABLED == 'true'
         env:
           VERSION: ${{ needs.release.outputs.version }}
-        run: sh scripts/sign-windows-archive.sh extract "dist/quil_${VERSION}_windows_amd64.zip" signing/unsigned
+        # The script comes from this workflow's own commit, not from the tag
+        # that is checked out: publish_tag may name a tag older than the script.
+        run: |
+          git show "${GITHUB_SHA}:scripts/sign-windows-archive.sh" > "${RUNNER_TEMP}/sign-windows-archive.sh"
+          sh "${RUNNER_TEMP}/sign-windows-archive.sh" extract "dist/quil_${VERSION}_windows_amd64.zip" signing/unsigned
 
       - name: Upload the unsigned programs for SignPath
         id: unsigned
@@ -506,7 +510,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           zip="dist/quil_${VERSION}_windows_amd64.zip"
-          sh scripts/sign-windows-archive.sh repack "$zip" signing/signed dist/checksums.txt
+          sh "${RUNNER_TEMP}/sign-windows-archive.sh" repack "$zip" signing/signed dist/checksums.txt
           gh release upload "v${VERSION}" "$zip" dist/checksums.txt --clobber
 
       - name: Set release notes

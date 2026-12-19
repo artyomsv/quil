@@ -89,7 +89,7 @@ There is deliberately no override flag, for the same reason `refuse_if_binaries_
 from `uname` and are overridable with `QUIL_BUILD_GOOS`/`QUIL_BUILD_GOARCH`
 (`QUIL_BUILD_GOOS=windows ./scripts/dev.sh build` restores the old behaviour from any
 host). On a non-Windows target the entire Windows prologue is SKIPPED, not merely
-unused: `fetch-conpty.sh`, both `go-winres` invocations and `quil-activate.exe` are each
+unused: `fetch-conpty.sh`, the `go-winres` invocations and `quil-activate.exe` are each
 gated behind `//go:build windows` in the tree, so their output cannot be linked into a
 darwin or linux binary, and each costs a network fetch. The names lose the `.exe` —
 `.gitignore` already lists both spellings of all six, and `findDaemonBinary` appends
@@ -121,7 +121,7 @@ Go module cache is persisted in a Docker volume (`quil-gomod`) for fast repeated
 
 ### Windows Icon
 
-`build` and `cross` embed the Quil brand mark as a Windows executable icon via `go-winres` (v0.3.3). Build assets live in `winres/` (icon PNGs + `winres.json` manifest with `RT_GROUP_ICON` + `RT_VERSION`). The build script installs `go-winres` inside the Docker container and generates `.syso` files in `cmd/quil/` and `cmd/quild/` before `go build`. The Go linker picks up `.syso` files automatically (Windows only — ignored on Linux/Darwin). Generated `.syso` files are gitignored.
+`build` and `cross` embed the Quil brand mark as a Windows executable icon via `go-winres` (v0.3.3). Build assets live in `winres/` (icon PNGs + one manifest per program, `winres.json` for `quil`, so each names its own file: a wrong `OriginalFilename` looks like malware to a scanner; with `RT_GROUP_ICON` + `RT_VERSION`). The build script installs `go-winres` inside the Docker container and generates `.syso` files in `cmd/quil/`, `cmd/quild/` and `cmd/quil-activate/` before `go build`. The Go linker picks up `.syso` files automatically (Windows only — ignored on Linux/Darwin). Generated `.syso` files are gitignored.
 
 ## Release Process
 
@@ -291,6 +291,7 @@ Project docs are now organized as a navigable tree under `docs/` (with the index
 - `docs/plugin-reference.md` — TOML plugin schema (every field, every strategy, examples)
 - `docs/troubleshooting.md` — Daemon won't start, MCP not detected, log file locations, reset
 - `docs/sandbox-panes.md` — Docker sandbox panes: building the image, signing in, what the sandbox does and does not bound; the sbx backend (profile, approval, attach to an existing sandbox)
+- `docs/code-signing.md` — code signing policy (SignPath): roles, and every network connection Quil makes itself — update it when you add one
 - `docs/security.md` — tokens, rights levels, the TCP listener, audit log, Windows ACL status
 - `docs/sharing-a-workspace.md` — user guide in simple words: listener set-up, token examples per level, `--connect` locally and through an ssh tunnel, error messages
 - `docs/web.md` — user guide for `quil web`: start, the login code, ssh access, token mode, size, limits, troubleshooting by banner and close code

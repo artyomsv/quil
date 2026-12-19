@@ -165,6 +165,11 @@ func (m *Model) applyAgentWTAct(msg agentWTActMsg) tea.Cmd {
 // visibleAgentWT is the list the cursor walks: gone entries only when asked
 // for, the active project's repository first, newest first inside.
 func (m Model) visibleAgentWT() []ipc.AgentWorktreeInfo {
+	return m.agentWTRows(m.filterQueryFor(scopeAgentWT))
+}
+
+// agentWTRows is visibleAgentWT for a given query; "" is the whole list.
+func (m Model) agentWTRows(q string) []ipc.AgentWorktreeInfo {
 	root := ""
 	if p := m.cur(); p != nil {
 		root = filepath.Clean(p.RootDir)
@@ -173,7 +178,6 @@ func (m Model) visibleAgentWT() []ipc.AgentWorktreeInfo {
 	// repository. It only DROPS rows: the order stays repository by
 	// repository, because the rows are drawn under repository headers and a
 	// best-match-first order would repeat a header for every row.
-	q := m.filterQueryFor(scopeAgentWT)
 	var out []ipc.AgentWorktreeInfo
 	for _, e := range m.agentWT.entries {
 		if e.Gone && !m.agentWT.showGone {
@@ -369,6 +373,39 @@ func (m Model) renderAgentWTDialog() string {
 	b.WriteString("\n\n")
 
 	rows := m.visibleAgentWT()
+	// Lines left for rows and repository headers: the terminal minus the
+	// box chrome and the seven fixed lines (title, subtitle, blank,
+	// blank + notice, blank, footer).
+	budget := 24
+	if m.height > 0 {
+		budget = max(2, m.height-dialogVChrome-7-extra)
+	}
+	// listLines is how many lines a list takes inside the budget: one per
+	// row, plus one per repository header.
+	listLines := func(list []ipc.AgentWorktreeInfo, cursor int) int {
+		start, _ := historyWindow(len(list), cursor, 0, max(1, budget/2))
+		used, lastRepo := 0, ""
+		for i := start; i < len(list); i++ {
+			need := 1
+			if list[i].Repo != lastRepo {
+				need = 2
+			}
+			if used+need > budget {
+				break
+			}
+			lastRepo = list[i].Repo
+			used += need
+		}
+		return used
+	}
+	// Under a filter the list is padded back to the height of the whole
+	// list, so narrowing it does not move the centred box.
+	filterQuery := m.filterQueryFor(scopeAgentWT)
+	padTo := 0
+	if filterQuery != "" && !m.agentWT.loading && m.agentWT.err == "" {
+		padTo = max(1, listLines(m.agentWTRows(""), 0))
+	}
+	drawn := 1
 	switch {
 	case m.agentWT.loading:
 		b.WriteString("  " + dialogSubtle.Render("Loading…"))
@@ -379,15 +416,9 @@ func (m Model) renderAgentWTDialog() string {
 	case len(rows) == 0:
 		b.WriteString("  " + dialogSubtle.Render("Nothing recorded."))
 	default:
-		// Lines left for rows and repository headers: the terminal minus the
-		// box chrome and the seven fixed lines (title, subtitle, blank,
-		// blank + notice, blank, footer). Each row may bring a header, so the
-		// window is half the budget — which keeps the cursor row on screen —
-		// and rows are drawn until the budget is spent.
-		budget := 24
-		if m.height > 0 {
-			budget = max(2, m.height-dialogVChrome-7-extra)
-		}
+		// Each row may bring a header, so the window is half the budget —
+		// which keeps the cursor row on screen — and rows are drawn until
+		// the budget is spent.
 		start, _ := historyWindow(len(rows), m.agentWT.cursor, 0, max(1, budget/2))
 		used, lastRepo := 0, ""
 		for i := start; i < len(rows); i++ {
@@ -406,6 +437,12 @@ func (m Model) renderAgentWTDialog() string {
 			b.WriteString(m.agentWTRow(e, i == m.agentWT.cursor, inner) + "\n")
 			used += need
 		}
+		// Every row line ends in a line break, so the block is one line
+		// taller than the single-line states above.
+		drawn = used + 1
+	}
+	for ; drawn < padTo+1; drawn++ {
+		b.WriteByte('\n')
 	}
 	if m.agentWT.notice != "" {
 		b.WriteString("\n" + dialogSubtle.Render(truncateToWidth(sanitizeRemoteText(m.agentWT.notice), inner)))

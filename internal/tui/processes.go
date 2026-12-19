@@ -778,9 +778,21 @@ func (m Model) handleProcessesDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 	// change goes to the best match, a cleared filter returns to the same row.
 	if m.proc.resp != nil {
 		key := m.procCursorKey()
+		// The row under the cursor while a query is set. Clearing the search
+		// opens the tree to it first: a row found inside a collapsed tab is
+		// not in the unfiltered rows, and seeking it there would leave the
+		// highlight on an unrelated row.
+		var found *procRow
+		if rows := m.procRows(); m.listFilter.query != "" && m.proc.cursor >= 0 && m.proc.cursor < len(rows) {
+			found = &rows[m.proc.cursor]
+		}
 		if m.filterKey(msg, func(mm *Model, changed bool) {
 			if changed {
 				mm.snapProcCursor(true)
+				return
+			}
+			if found != nil && mm.listFilter.query == "" {
+				*mm = mm.revealProcRow(*found)
 				return
 			}
 			mm.procSeekKey(key)

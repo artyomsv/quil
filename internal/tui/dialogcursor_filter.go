@@ -3,6 +3,8 @@ package tui
 import (
 	"strconv"
 	"strings"
+
+	"charm.land/lipgloss/v2"
 )
 
 // The lists that share Model.dialogCursor — the Ctrl+N category / plugin /
@@ -143,4 +145,39 @@ func (m Model) filterFooter(scope, hint string, w int) string {
 		return m.listFilter.line(w)
 	}
 	return truncateToWidth(hint, w)
+}
+
+// listPageRows is one PgUp / PgDn step in the lists that have no window of
+// their own to take a page size from.
+const listPageRows = 10
+
+// wrappedLines is how many lines s takes in a box whose text is w cells wide.
+// A dialog row longer than that is wrapped by the box, so one row can be
+// several lines.
+func wrappedLines(s string, w int) int {
+	if w < 1 {
+		w = 1
+	}
+	return lipgloss.Height(lipgloss.NewStyle().Width(w).Render(s))
+}
+
+// writeFilteredRows draws the rows of view and, under a filter, pads the list
+// back to the height of all total rows. The pad is counted in WRAPPED lines:
+// hiding a row with a long description would otherwise make the box shorter,
+// and renderDialog centres the box without clearing what the old one covered.
+func (m Model) writeFilteredRows(b *strings.Builder, view []int, total int, row func(i int) string, filtering bool, inner int) {
+	shown := 0
+	for _, i := range view {
+		r := row(i)
+		shown += wrappedLines(r, inner)
+		b.WriteString(r + "\n")
+	}
+	if !filtering {
+		return
+	}
+	full := 0
+	for i := 0; i < total; i++ {
+		full += wrappedLines(row(i), inner)
+	}
+	writeFilterPad(b, shown, full, m.listFilter, true, "  ", inner-2)
 }

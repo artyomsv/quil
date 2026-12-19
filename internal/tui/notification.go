@@ -416,6 +416,20 @@ func (nc *NotificationCenter) HandleKey(key string) (action, eventID, paneID str
 			nc.cursor++
 		}
 		return "none", "", ""
+	case "pgup", "pgdown", "home", "end":
+		last := len(nc.visibleEvents()) - 1
+		switch key {
+		case "pgup":
+			nc.cursor -= notificationPageCards
+		case "pgdown":
+			nc.cursor += notificationPageCards
+		case "home":
+			nc.cursor = 0
+		case "end":
+			nc.cursor = last
+		}
+		nc.cursor = max(0, min(nc.cursor, last))
+		return "none", "", ""
 	case "a":
 		// Reveal every stored event regardless of the configured groups, for
 		// as long as the user wants it. Not persisted: F1 -> Settings ->
@@ -899,3 +913,7 @@ func relativeTime(t time.Time) string {
 		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	}
 }
+
+// notificationPageCards is one PgUp / PgDn step in the sidebar. A card is
+// several lines tall, so a page is counted in cards, not rows.
+const notificationPageCards = 5

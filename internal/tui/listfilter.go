@@ -134,11 +134,17 @@ func (f *listFilter) paste(s string) bool {
 	}
 	// Bound the work before the rune walk: a megabyte paste must not be
 	// sanitized whole to keep 64 runes of it.
-	if len(s) > listFilterCap*utf8.UTFMax*4 {
-		s = s[:listFilterCap*utf8.UTFMax*4]
-		for len(s) > 0 && !utf8.ValidString(s) {
-			s = s[:len(s)-1]
+	//
+	// The cut steps back to a rune start, so it never splits a rune. It must
+	// not test the whole prefix for validity: one invalid byte anywhere in it
+	// would then shrink the paste to nothing, where a short paste holding the
+	// same byte is kept (the sanitizer maps it to U+FFFD).
+	if limit := listFilterCap * utf8.UTFMax * 4; len(s) > limit {
+		cut := limit
+		for cut > 0 && cut > limit-utf8.UTFMax && !utf8.RuneStart(s[cut]) {
+			cut--
 		}
+		s = s[:cut]
 	}
 	f.appendText(sanitizePaletteQuery(s))
 	return true

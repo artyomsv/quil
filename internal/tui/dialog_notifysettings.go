@@ -200,6 +200,18 @@ func (m Model) handleNotifySettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 	case "down", "j":
 		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		m.syncNotifyScroll(len(rows))
+	case "pgup":
+		m.dialogCursor = moveInView(view, m.dialogCursor, -max(1, m.notifyVisibleRows()-1))
+		m.syncNotifyScroll(len(rows))
+	case "pgdown":
+		m.dialogCursor = moveInView(view, m.dialogCursor, max(1, m.notifyVisibleRows()-1))
+		m.syncNotifyScroll(len(rows))
+	case "home":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, false)
+		m.syncNotifyScroll(len(rows))
+	case "end":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, true)
+		m.syncNotifyScroll(len(rows))
 	case "enter", " ":
 		// posInView also refuses a filter that matches nothing: the cursor is
 		// then on a toggle that is not on screen.

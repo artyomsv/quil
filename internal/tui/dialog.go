@@ -2586,6 +2586,22 @@ func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		return m, nil
 
+	case "pgup":
+		m.dialogCursor = moveInView(view, m.dialogCursor, -listPageRows)
+		return m, nil
+
+	case "pgdown":
+		m.dialogCursor = moveInView(view, m.dialogCursor, listPageRows)
+		return m, nil
+
+	case "home":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, false)
+		return m, nil
+
+	case "end":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, true)
+		return m, nil
+
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not select it.
@@ -3345,7 +3361,7 @@ func (m Model) renderCreatePaneDialog() string {
 
 			cursorOnUnavailable := false
 			availDest := m.createPaneDialogDest()
-			for _, i := range view {
+			row := func(i int) string {
 				p := cat.plugins[i]
 				cursor := "  "
 				selected := i == m.dialogCursor
@@ -3354,7 +3370,6 @@ func (m Model) renderCreatePaneDialog() string {
 					// Greyed, not selectable — show why and where to get it.
 					if selected {
 						cursor = "> "
-						cursorOnUnavailable = true
 					}
 					note := "(not installed"
 					if p.Homepage != "" {
@@ -3373,9 +3388,12 @@ func (m Model) renderCreatePaneDialog() string {
 						line += "  " + dialogSubtle.Render(p.Description)
 					}
 				}
-				b.WriteString(cursor + line + "\n")
+				return cursor + line
 			}
-			writeFilterPad(&b, len(view), len(cat.plugins), m.listFilter, filtering, "  ", inner-2)
+			if c := m.dialogCursor; posInView(view, c) >= 0 && c < len(cat.plugins) {
+				cursorOnUnavailable = !m.pluginAvailableFor(availDest, cat.plugins[c].Name)
+			}
+			m.writeFilteredRows(&b, view, len(cat.plugins), row, filtering, inner)
 
 			b.WriteByte('\n')
 			if cursorOnUnavailable {
@@ -3398,7 +3416,7 @@ func (m Model) renderCreatePaneDialog() string {
 
 		// Rows in the filter's order: source index 0 is "+ New" (hidden while
 		// a query is set), index i+1 is saved instance i.
-		for _, row := range view {
+		instRow := func(row int) string {
 			cursor := "  "
 			style := dialogNormal
 			if row == 0 {
@@ -3407,12 +3425,11 @@ func (m Model) renderCreatePaneDialog() string {
 					cursor = "> "
 					style = dialogSelected
 				}
-				b.WriteString(cursor + style.Render("+ New Connection") + "\n")
-				continue
+				return cursor + style.Render("+ New Connection")
 			}
 			i := row - 1
 			if i >= len(instances) {
-				continue
+				return ""
 			}
 			inst := instances[i]
 			if i+1 == m.dialogCursor {
@@ -3426,9 +3443,15 @@ func (m Model) renderCreatePaneDialog() string {
 			if inst.Description != "" {
 				line += "  " + dialogSubtle.Render(inst.Description)
 			}
-			b.WriteString(cursor + line + "\n")
+			return cursor + line
 		}
-		writeFilterPad(&b, len(view), len(instances)+1, m.listFilter, filtering, "  ", inner-2)
+		// This step's box can be wider than the standard one (the plugin's
+		// own dialog width), and rows wrap at the box's text width.
+		instInner := inner
+		if p != nil && p.Display.DialogWidth > 0 {
+			instInner = dialogInnerWidth(m.width, p.Display.DialogWidth)
+		}
+		m.writeFilteredRows(&b, view, len(instances)+1, instRow, filtering, instInner)
 
 		b.WriteByte('\n')
 		b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "Enter select  Del remove  / filter  Esc back", inner)))
@@ -4305,9 +4328,12 @@ func (m *Model) applyBrowseResponse(resp ipc.BrowseDirRespPayload, gen string) t
 		// like applyGitReposPickList: this same client machinery answers the
 		// project dialog's browser too, which has no worktree field to go
 		// stale.
+		// Text typed ahead of this listing may name the next level too.
+		ahead := m.dirBrowseTypeAhead()
 		if m.dialog == dialogCreatePaneSetup {
-			return m.onSetupCWDChanged(m.cwdBrowseDir)
+			return tea.Batch(m.onSetupCWDChanged(m.cwdBrowseDir), ahead)
 		}
+		return ahead
 	}
 	return nil
 }

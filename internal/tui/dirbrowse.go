@@ -145,7 +145,16 @@ func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool,
 		// PREVIOUS level, so "foo/ba/" typed faster than one round trip would
 		// descend into a match beside foo, and replace the request for foo.
 		// The text typed so far is kept and narrows the listing when it lands.
-		if m.browse.pending || m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
+		if m.browse.pending {
+			// Kept in the query as typed. dirBrowseTypeAhead walks it when
+			// the listing lands, so "rep/qu/src" typed faster than the round
+			// trips still ends in rep*/qu* narrowed by src.
+			if m.listFilter.query != "" {
+				m.listFilter.appendText("/")
+			}
+			return true, nil
+		}
+		if m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
 			return true, nil
 		}
 		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
@@ -153,6 +162,36 @@ func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool,
 		return true, m.dirBrowseDescend(entry, ops)
 	}
 	return m.filterKey(msg, (*Model).snapBrowseCursor), nil
+}
+
+// dirBrowseTypeAhead runs when a listing lands. A query that holds a
+// separator was typed ahead of this listing: the part before the separator
+// picks a folder HERE, and the rest is for the level below it. One level per
+// listing, because the daemon takes one path element per request.
+//
+// A part that matches nothing stops the walk: the query becomes that part, so
+// the list says which name was not found, and the rest is dropped.
+func (m *Model) dirBrowseTypeAhead() tea.Cmd {
+	if !m.listFilter.typing || m.filterQueryFor(m.dirBrowseScope()) == "" {
+		return nil
+	}
+	head, rest, found := strings.Cut(m.listFilter.query, "/")
+	if !found {
+		return nil
+	}
+	ops, ok := m.dirBrowseOpsForScope()
+	if !ok {
+		return nil
+	}
+	m.listFilter.query = head
+	m.snapBrowseCursor(true)
+	view := m.browseView()
+	if head == "" || len(view) == 0 || posInView(view, m.cwdBrowseCursor) < 0 {
+		return nil
+	}
+	entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
+	m.listFilter.query = rest
+	return m.dirBrowseDescend(entry, ops)
 }
 
 // dirBrowsePaste routes a paste made while the browser's filter is being

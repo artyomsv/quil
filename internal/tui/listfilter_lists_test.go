@@ -934,10 +934,26 @@ func TestNotifFilter_NewEventWhileFilteredKeepsSelection(t *testing.T) {
 
 // --- found in review ---
 
-// "rep/ol/" typed faster than one listing round trip: the rows on screen are
-// still the previous level, so the second separator must not descend into a
-// match there and replace the request for repos.
-func TestDirBrowseFilter_SeparatorWaitsForThePendingListing(t *testing.T) {
+// lfLand answers the browser's pending request with a listing, through the
+// same function the IPC answer takes.
+func lfLand(t *testing.T, m Model, resolved string, names ...string) Model {
+	t.Helper()
+	if !m.browse.pending {
+		t.Fatalf("lfLand(%s): no request is pending", resolved)
+	}
+	resp := ipc.BrowseDirRespPayload{Path: m.browse.path, Child: m.browse.child, Resolved: resolved, Parent: "/home"}
+	for _, n := range names {
+		resp.Entries = append(resp.Entries, ipc.BrowseEntry{Name: n, IsDir: true})
+	}
+	m.applyBrowseResponse(resp, m.browse.gen)
+	return m
+}
+
+// "rep/qu/src" typed faster than one listing round trip. The rows on screen
+// are the previous level until the answer lands, so a separator typed then
+// must neither descend there nor be lost: the text is kept and walked one
+// level per listing.
+func TestDirBrowseFilter_TypeAheadWalksOneLevelPerListing(t *testing.T) {
 	for name, m := range lfBrowseDialogs(t) {
 		t.Run(name, func(t *testing.T) {
 			m = lfType(t, m, "rep")
@@ -945,28 +961,195 @@ func TestDirBrowseFilter_SeparatorWaitsForThePendingListing(t *testing.T) {
 			if !m.browse.pending || m.browse.child != "repos" {
 				t.Fatalf("browse = %+v, want a pending request for repos", m.browse)
 			}
-			// The old listing still holds old-repos, which "ol" matches.
+			// The old listing still holds old-repos; "ol" would match it.
 			m = lfPress(t, m, "o", "l", "/")
 			if m.browse.child != "repos" {
-				t.Fatalf("the second separator replaced the request: child = %q, want repos", m.browse.child)
+				t.Fatalf("a separator typed while loading replaced the request: child = %q", m.browse.child)
 			}
 			m = lfPress(t, m, "enter")
 			if m.browse.child != "repos" {
-				t.Fatalf("Enter replaced the request: child = %q, want repos", m.browse.child)
+				t.Fatalf("Enter typed while loading replaced the request: child = %q", m.browse.child)
 			}
-			// The typed text is kept and narrows the level that lands.
-			if m.listFilter.query != "ol" {
-				t.Fatalf("query = %q, want ol kept for the next level", m.listFilter.query)
+			m = lfPress(t, m, "s", "r", "c")
+			if m.listFilter.query != "ol/src" {
+				t.Fatalf("query = %q, want ol/src kept as typed", m.listFilter.query)
 			}
-			m.browse.pending = false
-			m.applyBrowseListing("/home/u/repos", []ipc.BrowseEntry{
-				{Name: "alpha", IsDir: true}, {Name: "old", IsDir: true},
-			}, true, "")
-			if got := m.cwdBrowseEntries[m.cwdBrowseCursor]; got != "old" {
-				t.Errorf("cursor on %q after the listing landed, want the match old", got)
+
+			m = lfLand(t, m, "/home/u/repos", "alpha", "old")
+			if !m.browse.pending || m.browse.path != "/home/u/repos" || m.browse.child != "old" {
+				t.Fatalf("browse = %+v, want a pending request for old under repos", m.browse)
+			}
+			if m.listFilter.query != "src" {
+				t.Fatalf("query = %q, want src left for the next level", m.listFilter.query)
+			}
+
+			m = lfLand(t, m, "/home/u/repos/old", "docs", "src")
+			if m.browse.pending {
+				t.Fatal("a third request was sent; the text held no more separators")
+			}
+			if got := m.cwdBrowseEntries[m.cwdBrowseCursor]; got != "src" {
+				t.Errorf("cursor on %q, want src", got)
+			}
+			if !m.listFilter.typing || m.listFilter.query != "src" {
+				t.Errorf("filter = %+v, want still typing src", m.listFilter)
 			}
 		})
 	}
+}
+
+// A typed-ahead name that the level does not hold stops the walk and says so.
+func TestDirBrowseFilter_TypeAheadStopsAtAMissingName(t *testing.T) {
+	m := lfBrowseDialogs(t)["project"]
+	m = lfPress(t, lfType(t, m, "rep"), "/", "z", "z", "/", "x")
+	m = lfLand(t, m, "/home/u/repos", "alpha", "old")
+	if m.browse.pending {
+		t.Fatal("a request was sent for a name the level does not hold")
+	}
+	if m.listFilter.query != "zz" {
+		t.Errorf("query = %q, want zz — the name that was not found", m.listFilter.query)
+	}
+	if !strings.Contains(stripANSI(m.renderDialog()), `"zz" not found`) {
+		t.Error("the browser does not say which name was not found")
+	}
+}
+
+// One invalid byte near the start of a long paste must not empty it: a short
+// paste with the same byte is kept.
+func TestListFilter_LongPasteWithAnInvalidByteIsKept(t *testing.T) {
+	bad := "caf" + string([]byte{0xE9}) + " "
+	short := listFilter{typing: true}
+	short.paste(bad + "tail")
+	long := listFilter{typing: true}
+	long.paste(bad + strings.Repeat("x", 4096))
+	if short.query == "" {
+		t.Fatal("fixture: the short paste was dropped too")
+	}
+	if !strings.HasPrefix(long.query, "caf") {
+		t.Errorf("long paste query = %q, want it to start with caf like the short one (%q)", long.query, short.query)
+	}
+}
+
+// Esc after a search that found a process inside a collapsed tab must leave
+// the highlight on that process.
+func TestProcFilter_EscKeepsTheFoundProcess(t *testing.T) {
+	m := procModel()
+	m.proc.expandedTabs["tab-1"] = false
+	m.proc.expandedPanes["pane-a"] = false
+	m = lfPress(t, lfType(t, m, "esb"), "esc")
+	if m.dialog != dialogProcesses || m.listFilter.engaged() {
+		t.Fatalf("dialog %v filter %+v, want the dialog open with no filter", m.dialog, m.listFilter)
+	}
+	rows := m.procRows()
+	if m.proc.cursor < 0 || m.proc.cursor >= len(rows) || rows[m.proc.cursor].pid != 5301 {
+		t.Errorf("cursor is not on esbuild after Esc (cursor %d of %d rows)", m.proc.cursor, len(rows))
+	}
+}
+
+// Narrowing the worktree list must not change the height of its box.
+func TestAgentWTFilter_HeightStable(t *testing.T) {
+	base := lipgloss.Height(lfAgentWTModel().renderAgentWTDialog())
+	for _, q := range []string{"billing", "agent-1", "zzz"} {
+		if got := lipgloss.Height(lfType(t, lfAgentWTModel(), q).renderAgentWTDialog()); got != base {
+			t.Errorf("height with %q = %d, want %d", q, got, base)
+		}
+	}
+}
+
+// A plugin row with a long description wraps in the box. Hiding it under a
+// filter must not make the box shorter.
+func TestCreatePaneFilter_PadCountsWrappedLines(t *testing.T) {
+	m := Model{dialog: dialogCreatePane, pluginRegistry: registryWithOverlayTools(t), width: 120, height: 40, cfg: config.Default()}
+	cats := m.createPaneCategories()
+	ci := -1
+	for i, c := range cats {
+		for _, p := range c.plugins {
+			if p.Name == "yazi" {
+				ci = i
+			}
+		}
+	}
+	if ci < 0 || len(cats[ci].plugins) < 2 {
+		t.Fatalf("fixture: need the yazi category with two plugins")
+	}
+	for _, p := range cats[ci].plugins {
+		if p.Name != "yazi" {
+			p.Description = strings.Repeat("TEST long description ", 8)
+		}
+	}
+	m.createPaneStep, m.selectedCategory = 1, ci
+	boxRows := func(m Model) int {
+		return lipgloss.Height(dialogBorder.Width(dialogWidth).Render(m.renderCreatePaneDialog()))
+	}
+	base := boxRows(m)
+	if base <= lipgloss.Height(m.renderCreatePaneDialog())+dialogVChrome {
+		t.Fatalf("fixture: no row wraps, so the test would prove nothing (box %d rows)", base)
+	}
+	if got := boxRows(lfType(t, m, "yaz")); got != base {
+		t.Errorf("box is %d rows with the long rows hidden, want %d", got, base)
+	}
+}
+
+// The key table promises PgUp, PgDn, Home and End in every filtered list.
+func TestListKeys_PageAndEdgeKeys(t *testing.T) {
+	t.Run("notify settings", func(t *testing.T) {
+		rows := notifySettingsRows()
+		first, last := firstNotifyRow(rows), -1
+		for i, r := range rows {
+			if !r.heading {
+				last = i
+			}
+		}
+		m := Model{dialog: dialogNotifySettings, width: 120, height: 40, cfg: config.Default(), dialogCursor: first}
+		if m = lfPress(t, m, "end"); m.dialogCursor != last {
+			t.Errorf("End: cursor %d, want %d", m.dialogCursor, last)
+		}
+		if m = lfPress(t, m, "home"); m.dialogCursor != first {
+			t.Errorf("Home: cursor %d, want %d", m.dialogCursor, first)
+		}
+		if m = lfPress(t, m, "pgdown"); m.dialogCursor == first || rows[m.dialogCursor].heading {
+			t.Errorf("PgDn: cursor %d, want a toggle below the first", m.dialogCursor)
+		}
+		if m = lfPress(t, m, "pgup", "pgup", "pgup"); m.dialogCursor != first {
+			t.Errorf("PgUp: cursor %d, want %d", m.dialogCursor, first)
+		}
+	})
+	t.Run("create pane", func(t *testing.T) {
+		m := Model{dialog: dialogCreatePane, pluginRegistry: registryWithOverlayTools(t), width: 120, height: 40, cfg: config.Default()}
+		last := len(m.createPaneCategories()) - 1
+		if last < 1 {
+			t.Fatalf("fixture: need two categories")
+		}
+		if m = lfPress(t, m, "end"); m.dialogCursor != last {
+			t.Errorf("End: cursor %d, want %d", m.dialogCursor, last)
+		}
+		if m = lfPress(t, m, "pgup"); m.dialogCursor != 0 {
+			t.Errorf("PgUp: cursor %d, want 0", m.dialogCursor)
+		}
+		if m = lfPress(t, m, "pgdown"); m.dialogCursor != last {
+			t.Errorf("PgDn: cursor %d, want %d", m.dialogCursor, last)
+		}
+		if m = lfPress(t, m, "home"); m.dialogCursor != 0 {
+			t.Errorf("Home: cursor %d, want 0", m.dialogCursor)
+		}
+	})
+	t.Run("sidebar", func(t *testing.T) {
+		m := lfUpdate(t, lfSidebarModel(t), "end")
+		if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e1" {
+			t.Errorf("End: selected %+v, want the oldest card e1", e)
+		}
+		m = lfUpdate(t, m, "home")
+		if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e3" {
+			t.Errorf("Home: selected %+v, want the newest card e3", e)
+		}
+		m = lfUpdate(t, m, "pgdown")
+		if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e1" {
+			t.Errorf("PgDn: selected %+v, want e1 (clamped at the end)", e)
+		}
+		m = lfUpdate(t, m, "pgup")
+		if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e3" {
+			t.Errorf("PgUp: selected %+v, want e3 (clamped at the start)", e)
+		}
+	})
 }
 
 // f forgets a record with no confirm. A reload that starts while a filter is

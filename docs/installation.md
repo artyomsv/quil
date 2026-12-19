@@ -13,6 +13,8 @@ Pre-built binaries are the recommended path. Quil ships single-static-binary rel
   - [With local Go and make](#with-local-go-and-make)
 - [Verify your install](#verify-your-install)
 - [Uninstall](#uninstall)
+  - [Windows](#uninstall-on-windows)
+  - [Linux / macOS](#uninstall-on-linux--macos)
 
 ---
 
@@ -37,9 +39,11 @@ The installer drops two binaries: `quil` (TUI client) and `quild` (daemon).
 ### Windows
 
 1. Open [Releases](https://github.com/artyomsv/quil/releases/latest).
-2. Download `quil-windows-amd64.zip`.
-3. Extract `quil.exe` and `quild.exe` somewhere on your `PATH` — e.g., `%LOCALAPPDATA%\Programs\Quil\`.
+2. Download `quil_<version>_windows_amd64.zip`.
+3. Extract `quil.exe`, `quild.exe` and `quil-activate.exe` into one folder on your `PATH` — e.g., `%LOCALAPPDATA%\Programs\Quil\`.
 4. Open Windows Terminal and run `quil`.
+
+[Code signing policy](code-signing.md): who signs the Windows files, and whether signing is active.
 
 > **Tip:** Windows Terminal captures `Ctrl+V` for its own paste action before the TUI sees it. Use `F8` to paste inside Quil — see [Keybindings → Clipboard](keybindings.md#clipboard).
 
@@ -138,16 +142,50 @@ Once installed, see [Quick start](quick-start.md) for the first-launch walkthrou
 
 ## Uninstall
 
+Close every open `quil` window first.
+
+### Uninstall on Windows
+
+In PowerShell:
+
+```powershell
+# Stop the daemon. This ends every pane.
+quil daemon stop
+
+# Remove the log-on task and the notification shortcut, if you set them up
+quil daemon install-logon --remove
+quil notify setup --remove
+
+# Delete the programs. Use the folder where you extracted them.
+Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\Quil"
+
+# Remove all state (WARNING: drops your workspace snapshot, ghost buffers, plugin configs,
+# instance presets, notes, MCP logs, clipboard paste history)
+Remove-Item -Recurse -Force "$env:USERPROFILE\.quil"
+```
+
+If the install folder holds other programs too, delete only `quil*.exe` in it. Then take the folder off your `PATH` if you added it.
+
+If you signed in to Claude for [sandbox panes](sandbox-panes.md), Windows still holds the token as a user variable. Other tools can use the same variable, so delete it only if nothing else needs it:
+
+```powershell
+[Environment]::SetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN", $null, "User")
+```
+
+### Uninstall on Linux / macOS
+
 ```bash
+# Stop the daemon if it's running. This ends every pane.
+quil daemon stop 2>/dev/null || true
+
 # Remove binaries
 rm ~/.local/bin/quil ~/.local/bin/quild
-
-# Stop the daemon if it's running
-quil daemon stop 2>/dev/null || true
 
 # Remove all state (WARNING: drops your workspace snapshot, ghost buffers, plugin configs,
 # instance presets, notes, MCP logs, clipboard paste history)
 rm -rf ~/.quil/
 ```
+
+### AI client configuration
 
 If you also wired Quil into an AI client (Claude Desktop, Cursor, …) via MCP, remove the `quil` entry from that client's config too. See [MCP → wiring](mcp.md#wiring-quil-into-your-ai-client) for client-specific file locations.

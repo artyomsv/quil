@@ -57,7 +57,7 @@ If Quil saves you time, a ⭐ helps other developers find it.
 curl -sSfL https://raw.githubusercontent.com/artyomsv/quil/master/scripts/install.sh | sh
 ```
 
-**Windows** — download `quil-windows-amd64.zip` from [Releases](https://github.com/artyomsv/quil/releases/latest), extract anywhere on `PATH`.
+**Windows** — download `quil_<version>_windows_amd64.zip` from [Releases](https://github.com/artyomsv/quil/releases/latest), extract anywhere on `PATH`.
 
 **Go users**:
 
@@ -66,7 +66,7 @@ go install github.com/artyomsv/quil/cmd/quil@latest
 go install github.com/artyomsv/quil/cmd/quild@latest
 ```
 
-Full install options + build-from-source — see [docs/installation.md](docs/installation.md).
+Full install options + build-from-source — see [docs/installation.md](docs/installation.md). Windows signing: [Code signing policy](docs/code-signing.md).
 
 ## Quick start
 
@@ -323,6 +323,7 @@ Define your own pane types in TOML — see the [plugin reference](docs/plugin-re
 | **Custom plugins** | [plugin-reference.md](docs/plugin-reference.md) |
 | **Sandbox panes (Docker, sbx)** | [sandbox-panes.md](docs/sandbox-panes.md) |
 | **Troubleshooting** | [troubleshooting.md](docs/troubleshooting.md) |
+| **Code signing policy** | [code-signing.md](docs/code-signing.md) |
 | **Architecture (37 ADRs)** | [architecture.md](docs/architecture.md) |
 | **Roadmap** | [roadmap.md](docs/roadmap.md) |
 | **Why Quil exists** | [vision.md](docs/vision.md) |

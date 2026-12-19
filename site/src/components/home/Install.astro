@@ -16,10 +16,11 @@ import { SITE, GITHUB_BLOB } from "@/data/seo";
       <div>
         <h3>Windows</h3>
         <ol>
-          <li>Download <code>quil-windows-amd64.zip</code> from the <a href={`${SITE.github}/releases/latest`} rel="noopener">latest release</a>.</li>
-          <li>Extract <code>quil.exe</code> and <code>quild.exe</code> to a folder on your <code>PATH</code>, for example <code>%LOCALAPPDATA%\Programs\Quil\</code>.</li>
+          <li>Download <code>{"quil_<version>_windows_amd64.zip"}</code> from the <a href={`${SITE.github}/releases/latest`} rel="noopener">latest release</a>.</li>
+          <li>Extract the three <code>.exe</code> files to a folder on your <code>PATH</code>, for example <code>%LOCALAPPDATA%\Programs\Quil\</code>.</li>
           <li>Open Windows Terminal and run <code>quil</code>.</li>
         </ol>
+        <p><a href={`${GITHUB_BLOB}docs/code-signing.md`} rel="noopener">Code signing policy</a></p>
       </div>
       <div>
         <h3>With Go 1.25 or newer</h3>

@@ -75,10 +75,13 @@ const schemas = [
         <p>
           Quil itself, when installed, stores all state locally under
           <code>~/.quil/</code>. The workspace snapshot, ghost buffers, plugin
-          configs, and logs never leave your machine. There is no telemetry, no
-          usage reporting, no auto-update phone-home. Quil does not open any
-          outbound network connections on its own — only the commands you run
-          inside a pane do.
+          configs, and logs stay on the machine that runs the daemon. There is no
+          telemetry and no usage reporting. By default Quil asks GitHub once a
+          day for its newest release and downloads it, and it uses your own
+          <code>gh</code> login to show pull request status. You can turn both
+          off. Every connection Quil makes itself, and its setting, is listed in the
+          <a href={SITE.github + "/blob/master/docs/code-signing.md#privacy"} rel="noopener external">privacy section of the code signing policy</a>.
+          The programs you run inside a pane make their own connections.
         </p>
 
         <h2>Your responsibility</h2>

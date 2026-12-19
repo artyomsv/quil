@@ -347,7 +347,7 @@ case "${1:-help}" in
       # go-winres runs INSIDE the container, so it is installed for the
       # container's platform: under the exported GOOS=windows, `go install`
       # cross-compiles it into /go/bin/windows_amd64/, off PATH.
-      WIN_PREP="apk add --no-cache curl unzip >/dev/null 2>&1 && sh scripts/fetch-conpty.sh && GOOS= GOARCH= go install github.com/tc-hib/go-winres@v0.3.3 && go-winres make --in winres/winres.json --out cmd/quil/rsrc --product-version \$VER --file-version \$VER && go-winres make --in winres/winres.json --out cmd/quild/rsrc --product-version \$VER --file-version \$VER &&"
+      WIN_PREP="apk add --no-cache curl unzip >/dev/null 2>&1 && sh scripts/fetch-conpty.sh && GOOS= GOARCH= go install github.com/tc-hib/go-winres@v0.3.3 && go-winres make --in winres/winres.json --out cmd/quil/rsrc --product-version \$VER --file-version \$VER && go-winres make --in winres/winres.json --out cmd/quild/rsrc --product-version \$VER --file-version \$VER && go-winres make --in winres/winres.json --out cmd/quil-activate/rsrc --product-version \$VER --file-version \$VER &&"
       # quil-activate is a Windows URI handler. Its non-Windows file is a stub
       # that prints an error and exits 1 — building it elsewhere produces a
       # 2 MB executable whose only behaviour is to refuse.
@@ -472,6 +472,7 @@ case "${1:-help}" in
       VER=\$(cat VERSION) && \
       go-winres make --in winres/winres.json --out cmd/quil/rsrc --product-version \$VER --file-version \$VER && \
       go-winres make --in winres/winres.json --out cmd/quild/rsrc --product-version \$VER --file-version \$VER && \
+      go-winres make --in winres/winres.json --out cmd/quil-activate/rsrc --product-version \$VER --file-version \$VER && \
       LDFLAGS=\"-X main.version=\$VER\" && \
       mkdir -p dist && \
       GOOS=linux   GOARCH=amd64 go build -ldflags \"\$LDFLAGS\" -o dist/quil-linux-amd64        ./cmd/quil && \
@@ -500,7 +501,7 @@ case "${1:-help}" in
     # list this replaces named only the .exe spellings plus bare quil/quild, so
     # a native quil-dev built on macOS was never removed by `clean` at all.
     for name in $BUILT_BINARIES; do rm -f "$PROJECT_DIR/$name"; done
-    rm -f "$PROJECT_DIR"/cmd/quil/rsrc*.syso "$PROJECT_DIR"/cmd/quild/rsrc*.syso
+    rm -f "$PROJECT_DIR"/cmd/quil/rsrc*.syso "$PROJECT_DIR"/cmd/quild/rsrc*.syso "$PROJECT_DIR"/cmd/quil-activate/rsrc*.syso
     rm -rf "$PROJECT_DIR/dist/"
     ;;
 

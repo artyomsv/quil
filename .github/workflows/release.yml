@@ -398,9 +398,11 @@ jobs:
     runs-on: ubuntu-latest
     # Cross-compiles 5 platforms + publishes assets — give it more room than the
     # release job, but still bounded so a stuck upload can't hang indefinitely.
-    timeout-minutes: 30
+    # Signing waits up to 50 minutes for a person to approve it.
+    timeout-minutes: 90
     permissions:
       contents: write  # publish GitHub release assets
+      actions: read  # SignPath reads this run and the uploaded programs
     steps:
       - name: Validate version
         env:
@@ -463,6 +465,50 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # --- Windows code signing -------------------------------------------
+      # Off until the repository variable SIGNPATH_ENABLED is "true". The
+      # release is a hidden draft here, so a refused or missed approval fails
+      # this job and publishes nothing: never an unsigned release in silence.
+      - name: Take the Windows programs out of the archive
+        if: vars.SIGNPATH_ENABLED == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: sh scripts/sign-windows-archive.sh extract "dist/quil_${VERSION}_windows_amd64.zip" signing/unsigned
+
+      - name: Upload the unsigned programs for SignPath
+        id: unsigned
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: windows-unsigned
+          path: signing/unsigned
+          if-no-files-found: error
+          overwrite: true  # a re-run of this job uploads the same name again
+          retention-days: 7
+
+      - name: Sign the Windows programs (waits for the approval)
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb  # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3000
+          output-artifact-directory: signing/signed
+
+      - name: Put the signed programs into the release
+        if: vars.SIGNPATH_ENABLED == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          zip="dist/quil_${VERSION}_windows_amd64.zip"
+          sh scripts/sign-windows-archive.sh repack "$zip" signing/signed dist/checksums.txt
+          gh release upload "v${VERSION}" "$zip" dist/checksums.txt --clobber
+
       - name: Set release notes
         # The release body must NEVER be empty. The CHANGELOG section is the
         # preferred source, but when a PR ships without a `## [Unreleased]`
@@ -498,14 +544,66 @@ jobs:
           gh release edit "v${VERSION}" --notes-file release-notes.md
           echo "::notice::Release notes applied to v${VERSION}"
 
-      - name: Publish release
-        # Final, atomic step: flip the draft to public ONLY after every asset is
-        # uploaded (GoReleaser) and the notes are set. Any earlier interruption
-        # leaves a hidden draft — never a partial PUBLIC release. Recovery is to
-        # re-run this job, or dispatch the workflow with publish_tag=v${VERSION}.
+  # Windows decides whether a user sees a valid signature, so Windows checks it.
+  # A Linux runner cannot: its CA bundle has no code-signing roots.
+  verify-windows-signature:
+    needs: [release, goreleaser]
+    if: vars.SIGNPATH_ENABLED == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # a draft release is invisible to a read-only token
+    steps:
+      - name: Check the signatures in the draft
+        shell: pwsh
         env:
           VERSION: ${{ needs.release.outputs.version }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download "v$env:VERSION" --pattern '*_windows_amd64.zip' --dir assets
+          if ($LASTEXITCODE -ne 0) { throw 'cannot download the Windows archive' }
+          Expand-Archive "assets/quil_$($env:VERSION)_windows_amd64.zip" -DestinationPath programs
+          foreach ($name in 'quil.exe', 'quild.exe', 'quil-activate.exe') {
+            $sig = Get-AuthenticodeSignature "programs/$name"
+            Write-Host "$name $($sig.Status) $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "$name is not validly signed: $($sig.StatusMessage)" }
+            if ($sig.SignerCertificate.Subject -notmatch 'CN="?SignPath Foundation') { throw "$name has another signer" }
+          }
+
+  publish:
+    needs: [release, goreleaser, verify-windows-signature]
+    # The signature job is skipped while signing is off, and a skipped need
+    # would skip this job too; hence !cancelled() and the explicit results.
+    if: >-
+      !cancelled() && needs.goreleaser.result == 'success' &&
+      (needs.verify-windows-signature.result == 'success' ||
+      (needs.verify-windows-signature.result == 'skipped' && vars.SIGNPATH_ENABLED != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # read the draft and publish it
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check the uploaded files against checksums.txt
+        # The self-updater and install.sh verify this file. A mismatch here
+        # would fail every update, so it must not become public.
+        run: |
+          gh release download "v${VERSION}" --dir assets
+          cd assets
+          sha256sum -c checksums.txt
+
+      - name: Publish release
+        # Final, atomic step: flip the draft to public ONLY after every asset is
+        # uploaded and checked, and the notes are set. Any earlier interruption
+        # leaves a hidden draft — never a partial PUBLIC release. Recovery is to
+        # re-run the failed jobs, or dispatch the workflow with
+        # publish_tag=v${VERSION}. Both build again after a missed signing
+        # approval, so both ask for a new one.
         run: |
           gh release edit "v${VERSION}" --draft=false
           echo "::notice::Published v${VERSION}"

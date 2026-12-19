@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -35,6 +36,7 @@ const (
 	repairRetryAfter  = 24 * time.Hour
 	repairSettle      = 2 * time.Second
 	repairFetchBudget = 5 * time.Minute
+	versionProbeLimit = 5 * time.Second
 
 	// errnoVirusInfected is Windows' ERROR_VIRUS_INFECTED: the operation was
 	// refused because the file contains a virus. Spelled as a number so the
@@ -67,6 +69,53 @@ func daemonSibling(exe, goos string) string {
 		name += ".exe"
 	}
 	return filepath.Join(filepath.Dir(exe), name)
+}
+
+// daemonForRestart is the daemon a version-gate restart would start, or the
+// path beside quil when that one is gone and only a quild of ANOTHER version is
+// left on PATH. Restarting into that one would end every pane for a daemon the
+// gate then refuses, so the caller must see quild as missing. A PATH quild of
+// this version is a working split install, and one that cannot say its version
+// is left to the gate's own check after the restart.
+func daemonForRestart() string {
+	found := findDaemonBinaryForUpgrade()
+	if !versionpkg.IsRelease() || !filepath.IsAbs(found) {
+		return found
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return found
+	}
+	sibling := daemonSibling(exe, runtime.GOOS)
+	if !daemonBinaryMissing(sibling) {
+		return found
+	}
+	if v, ok := daemonVersionFn(found); ok && v != versionpkg.Current() {
+		log.Printf("restart: %s is v%s, this quil is v%s — not using it", found, v, versionpkg.Current())
+		return sibling
+	}
+	return found
+}
+
+// daemonVersionFn is daemonVersionOf; a seam, because a test cannot put a real
+// quild on PATH.
+var daemonVersionFn = daemonVersionOf
+
+func daemonVersionOf(path string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), versionProbeLimit)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "version").Output()
+	if err != nil {
+		log.Printf("restart: ask %s for its version: %v", path, err)
+		return "", false
+	}
+	return parseDaemonVersion(string(out))
+}
+
+// parseDaemonVersion reads `quild version` output: "quild v1.2.3".
+func parseDaemonVersion(out string) (string, bool) {
+	v, ok := strings.CutPrefix(strings.TrimSpace(out), "quild v")
+	return v, ok && v != ""
 }
 
 // missingDaemonError says the daemon binary is gone. A type, so the version
@@ -326,14 +375,17 @@ var newDaemonRepairFn = func(exe string) daemonRepair {
 	}
 }
 
-// offerDaemonRepair offers to put a missing quild back. It does nothing when
-// the binary is present. What remains wrong afterwards is reported by the
+// offerDaemonRepair offers to put quild back when a start would find none.
+func offerDaemonRepair() { offerDaemonRepairFor(findDaemonBinaryFn()) }
+
+// offerDaemonRepairFor offers to put a missing quild back. It does nothing when
+// found, the daemon the caller is about to start, is present. What remains wrong afterwards is reported by the
 // caller's own requireDaemonBinary check.
 //
 // INTERACTIVE CALLERS ONLY: it prompts on stdin. `quil mcp` and `quil --stdio`
 // carry a protocol there, and `quil web` may run with nobody watching.
-func offerDaemonRepair() {
-	if remoteMode() || !daemonBinaryMissing(findDaemonBinaryFn()) {
+func offerDaemonRepairFor(found string) {
+	if remoteMode() || !daemonBinaryMissing(found) {
 		return
 	}
 	// Dev and debug builds carry ldflags a release binary does not.

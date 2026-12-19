@@ -176,7 +176,7 @@ func gateVersionCheck(client *ipc.Client) *ipc.Client {
 		// before it runs rather than leaving a second client attached to a
 		// daemon we are about to shut down.
 		client.Close()
-		offerDaemonRepair()
+		offerDaemonRepairFor(daemonForRestart())
 		newClient, err := restartDaemonForUpgrade()
 		if err != nil {
 			if missing := (missingDaemonError{}); errors.As(err, &missing) {
@@ -357,7 +357,7 @@ func restartDaemonForUpgrade() (*ipc.Client, error) {
 	}
 	// Before the stop: with no binary to start, stopping would cost the user
 	// a daemon that still runs.
-	if err := requireDaemonBinary(findDaemonBinaryForUpgrade()); err != nil {
+	if err := requireDaemonBinary(daemonForRestart()); err != nil {
 		return nil, err
 	}
 	sockPath := config.SocketPath()

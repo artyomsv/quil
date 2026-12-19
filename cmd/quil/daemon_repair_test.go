@@ -434,7 +434,7 @@ func TestRepairOffer_OnlyInteractiveCallers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Count(string(src), "offerDaemonRepair()"); got != want {
+		if got := strings.Count(string(src), "offerDaemonRepair"); got != want {
 			t.Errorf("%s calls offerDaemonRepair %d times, want %d", file, got, want)
 		}
 	}
@@ -526,30 +526,90 @@ func TestFetchRunningDaemon(t *testing.T) {
 }
 
 // The generic restart advice is "quil daemon stop", which here would end every
-// pane and still leave nothing to start.
+// pane and still leave nothing to start. An older quild elsewhere on PATH is no
+// better: the gate would stop the daemon, start that one, and refuse it.
 func TestGateVersionCheck_MissingBinary_SaysKeepTheOldDaemon(t *testing.T) {
-	quilHome(t)
-	asReleaseBuild(t, "2.0.0")
-	t.Setenv("QUIL_UPDATE_RESTART", "1") // consent already given: no prompt
-	stubStopSpawn(t,
-		func(bool) (bool, error) { t.Error("stopped the old daemon"); return true, nil },
-		func() (int, error) { t.Error("spawned"); return 0, errors.New("no") },
-	)
-	noDaemonBinary(t)
-	prevExit, prevFn := exitFn, newDaemonRepairFn
-	t.Cleanup(func() { exitFn, newDaemonRepairFn = prevExit, prevFn })
-	var codes []int
-	exitFn = func(c int) { codes = append(codes, c) }
-	fx := newRepairFixture(t)
-	fx.Confirm = func() bool { return false }
-	newDaemonRepairFn = func(string) daemonRepair { return fx.daemonRepair }
+	for _, olderOnPath := range []bool{false, true} {
+		t.Run(fmt.Sprintf("older quild on PATH %v", olderOnPath), func(t *testing.T) {
+			quilHome(t)
+			asReleaseBuild(t, "2.0.0")
+			t.Setenv("QUIL_UPDATE_RESTART", "1") // consent already given: no prompt
+			stubStopSpawn(t,
+				func(bool) (bool, error) { t.Error("stopped the old daemon"); return true, nil },
+				func() (int, error) { t.Error("spawned"); return 0, errors.New("no") },
+			)
+			if !olderOnPath {
+				noDaemonBinary(t) // stubStopSpawn put one on PATH
+			}
+			prevExit, prevFn, prevVersion, prevUpdates := exitFn, newDaemonRepairFn, daemonVersionFn, versionpkg.UpdatesEnabled()
+			t.Cleanup(func() {
+				exitFn, newDaemonRepairFn, daemonVersionFn = prevExit, prevFn, prevVersion
+				versionpkg.SetUpdatesEnabled(prevUpdates)
+			})
+			versionpkg.SetUpdatesEnabled(true)
+			daemonVersionFn = func(string) (string, bool) { return "1.0.0", true }
+			var codes []int
+			exitFn = func(c int) { codes = append(codes, c) }
+			fx := newRepairFixture(t)
+			offers := 0
+			fx.Confirm = func() bool { offers++; return false }
+			newDaemonRepairFn = func(string) daemonRepair { return fx.daemonRepair }
 
-	out := captureStderr(t, func() { gateVersionCheck(fakeDaemonAnswering(t, "1.0.0")) })
+			out := captureStderr(t, func() { gateVersionCheck(fakeDaemonAnswering(t, "1.0.0")) })
 
-	if len(codes) != 1 || codes[0] != 1 {
-		t.Errorf("exit codes = %v, want [1]", codes)
+			if offers != 1 {
+				t.Errorf("reinstall offered %d times, want 1", offers)
+			}
+			if len(codes) != 1 || codes[0] != 1 {
+				t.Errorf("exit codes = %v, want [1]", codes)
+			}
+			if !strings.Contains(out, "Do not stop it") || strings.Contains(out, "quil daemon stop") {
+				t.Errorf("stderr gives the wrong advice:\n%s", out)
+			}
+		})
 	}
-	if !strings.Contains(out, "Do not stop it") || strings.Contains(out, "quil daemon stop") {
-		t.Errorf("stderr gives the wrong advice:\n%s", out)
+}
+
+func TestDaemonForRestart_OnlyOnPath(t *testing.T) {
+	tests := []struct {
+		name, release, version string
+		known, usePath         bool
+	}{
+		{"same version: a split install", "2.0.0", "2.0.0", true, true},
+		{"other version", "2.0.0", "1.0.0", true, false},
+		{"version unknown", "2.0.0", "", false, true},
+		{"not a release build", "dev", "1.0.0", true, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			asReleaseBuild(t, tt.release)
+			onPath := stubDaemonBinary(t)
+			prev := daemonVersionFn
+			t.Cleanup(func() { daemonVersionFn = prev })
+			daemonVersionFn = func(string) (string, bool) { return tt.version, tt.known }
+			got := daemonForRestart()
+			if (got == onPath) != tt.usePath {
+				t.Errorf("daemonForRestart = %q, use PATH's %q: want %v", got, onPath, tt.usePath)
+			}
+			if !tt.usePath && !daemonBinaryMissing(got) {
+				t.Errorf("%q must read as missing", got)
+			}
+		})
+	}
+}
+
+func TestParseDaemonVersion(t *testing.T) {
+	tests := []struct {
+		out, want string
+		ok        bool
+	}{
+		{"quild v1.2.3\r\n", "1.2.3", true},
+		{"quild v", "", false},
+		{"something else", "", false},
+	}
+	for _, tt := range tests {
+		if got, ok := parseDaemonVersion(tt.out); ok != tt.ok || (ok && got != tt.want) {
+			t.Errorf("parseDaemonVersion(%q) = %q, %v; want %q, %v", tt.out, got, ok, tt.want, tt.ok)
+		}
 	}
 }

@@ -30,7 +30,6 @@ import (
 // days.
 
 const (
-	releasesURL       = "https://github.com/artyomsv/quil/releases"
 	falseAlarmURL     = "https://www.microsoft.com/wdsi/filesubmission"
 	repairMarkerName  = "daemon-repair.json"
 	repairRetryAfter  = 24 * time.Hour
@@ -70,6 +69,13 @@ func daemonSibling(exe, goos string) string {
 	return filepath.Join(filepath.Dir(exe), name)
 }
 
+// missingDaemonError says the daemon binary is gone. A type, so the version
+// gate can tell it from a daemon that would not stop: the two need opposite
+// advice.
+type missingDaemonError struct{ target string }
+
+func (e missingDaemonError) Error() string { return missingDaemonMessage(e.target, runtime.GOOS) }
+
 // requireDaemonBinary returns the explanation to show when found (a finder's
 // answer) names no daemon binary, and nil when it does.
 func requireDaemonBinary(found string) error {
@@ -82,7 +88,7 @@ func requireDaemonBinary(found string) error {
 			target = daemonSibling(exe, runtime.GOOS)
 		}
 	}
-	return errors.New(missingDaemonMessage(target, runtime.GOOS))
+	return missingDaemonError{target: target}
 }
 
 func missingDaemonMessage(target, goos string) string {
@@ -104,6 +110,15 @@ func missingDaemonMessage(target, goos string) string {
 func blockedByAntivirus(err error, goos string) bool {
 	var errno syscall.Errno
 	return goos == "windows" && errors.As(err, &errno) && errno == errnoVirusInfected
+}
+
+// takenByAntivirus reports whether a failed copy looks like an antivirus at
+// work rather than a disk fault. It can quarantine the download or the copy's
+// temp file at any moment, which surfaces as a file that does not exist or, on
+// Windows, as access denied — in a folder Run has just proven writable.
+func takenByAntivirus(err error, goos string) bool {
+	return blockedByAntivirus(err, goos) || errors.Is(err, fs.ErrNotExist) ||
+		(goos == "windows" && errors.Is(err, fs.ErrPermission))
 }
 
 // describeSpawnError is err's text, or what to do about it when an antivirus
@@ -180,6 +195,13 @@ func (r daemonRepair) Run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), repairFetchBudget)
 	defer cancel()
 	fetched, err := r.Fetch(ctx, tmp)
+	if blockedByAntivirus(err, r.GOOS) {
+		log.Printf("repair: the download was blocked: %v", err)
+		if markErr := r.mark(); markErr != nil {
+			return markErr
+		}
+		return errRepairRemovedAgain
+	}
 	if err != nil {
 		return fmt.Errorf("download quild v%s: %w", r.Version, err)
 	}
@@ -196,6 +218,18 @@ func (r daemonRepair) Run() error {
 	return f.Close()
 }
 
+// mark records the attempt that recentlyTried reads.
+func (r daemonRepair) mark() error {
+	data, err := json.Marshal(repairMarker{Version: r.Version, AttemptedAt: r.Now().UnixMilli()})
+	if err != nil {
+		return fmt.Errorf("encode repair marker: %w", err)
+	}
+	if err := atomicfile.Write(r.markerPath(), data); err != nil {
+		return fmt.Errorf("save repair marker: %w", err)
+	}
+	return nil
+}
+
 // install copies fetched to Target under the apply lock.
 func (r daemonRepair) install(fetched string) error {
 	release, locked := acquireApplyLock(r.UpdateDir)
@@ -209,15 +243,12 @@ func (r daemonRepair) install(fetched string) error {
 
 	// The marker goes first: an antivirus can act, or this process can die,
 	// at any point after the copy.
-	data, err := json.Marshal(repairMarker{Version: r.Version, AttemptedAt: r.Now().UnixMilli()})
-	if err != nil {
-		return fmt.Errorf("marshal repair marker: %w", err)
-	}
-	if err := atomicfile.Write(r.markerPath(), data); err != nil {
-		return fmt.Errorf("write repair marker: %w", err)
+	if err := r.mark(); err != nil {
+		return err
 	}
 	if err := binswap.CopyFile(fetched, r.Target); err != nil {
-		if blockedByAntivirus(err, r.GOOS) {
+		if takenByAntivirus(err, r.GOOS) {
+			log.Printf("repair: install %s: %v", r.Target, err)
 			return errRepairRemovedAgain
 		}
 		// A full disk is not an antivirus: it must not cost the 24 hours.
@@ -265,6 +296,13 @@ func promptDaemonRepair(version, target string, in io.Reader, out io.Writer) boo
 	return a == "y" || a == "yes"
 }
 
+// stdinIsTerminal reports whether a person can answer a prompt. A script with
+// an open, silent stdin would otherwise hang on it.
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 // newDaemonRepairFn builds the real repair; a seam so a test can prove a build
 // that must never download does not get as far as building one.
 var newDaemonRepairFn = func(exe string) daemonRepair {
@@ -275,9 +313,11 @@ var newDaemonRepairFn = func(exe string) daemonRepair {
 		UpdateDir: config.UpdateDir(),
 		GOOS:      runtime.GOOS,
 		Fetch:     fetchRunningDaemon(version),
-		Confirm:   func() bool { return promptDaemonRepair(version, target, os.Stdin, os.Stderr) },
-		Settle:    func() { time.Sleep(repairSettle) },
-		Now:       time.Now,
+		Confirm: func() bool {
+			return stdinIsTerminal() && promptDaemonRepair(version, target, os.Stdin, os.Stderr)
+		},
+		Settle: func() { time.Sleep(repairSettle) },
+		Now:    time.Now,
 	}
 }
 

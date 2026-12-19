@@ -207,7 +207,8 @@ func restartDaemonCmd() {
 	offerDaemonRepair()
 	if err := requireDaemonBinary(findDaemonBinaryFn()); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
+		exitFn(1)
+		return
 	}
 	wasRunning, err := stopDaemonEscalating(true)
 	if err != nil {

@@ -176,8 +176,19 @@ func gateVersionCheck(client *ipc.Client) *ipc.Client {
 		// before it runs rather than leaving a second client attached to a
 		// daemon we are about to shut down.
 		client.Close()
+		offerDaemonRepair()
 		newClient, err := restartDaemonForUpgrade()
 		if err != nil {
+			if missing := (missingDaemonError{}); errors.As(err, &missing) {
+				// The old daemon was never asked to stop and still holds every
+				// pane, so the "quil daemon stop" advice below would cost the
+				// user all of them for nothing.
+				log.Printf("version gate: no daemon binary at %s", missing.target)
+				fmt.Fprintf(os.Stderr, "%v\n\n"+
+					"Your panes still run in the older daemon. Do not stop it before quild is back.\n", err)
+				exitFn(1)
+				return nil
+			}
 			if errors.Is(err, winjob.ErrNoBreakaway) {
 				// Not the orphan-daemon case below: the old daemon stopped
 				// cleanly, but this session cannot start its replacement — it

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -117,8 +119,37 @@ func TestRestartDaemonForUpgrade_MissingBinary_LeavesOldDaemonRunning(t *testing
 		func() (int, error) { t.Error("spawned"); return 0, errors.New("no") },
 	)
 	noDaemonBinary(t)
-	if _, err := restartDaemonForUpgrade(); err == nil || !strings.Contains(err.Error(), "is missing") {
-		t.Fatalf("err = %v, want the missing-binary message", err)
+	_, err := restartDaemonForUpgrade()
+	// The type is what keeps the version gate from advising "quil daemon stop".
+	if missing := (missingDaemonError{}); !errors.As(err, &missing) {
+		t.Fatalf("err = %v, want a missingDaemonError", err)
+	}
+}
+
+// The listener stands in for the daemon that still runs: a stop would connect.
+func TestRestartDaemonCmd_MissingBinary_LeavesOldDaemonRunning(t *testing.T) {
+	ln, err := net.Listen("unix", quilHome(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	noDaemonBinary(t)
+	prev := exitFn
+	t.Cleanup(func() { exitFn = prev })
+	var codes []int
+	exitFn = func(c int) { codes = append(codes, c) }
+
+	restartDaemonCmd()
+
+	if len(codes) != 1 || codes[0] != 1 {
+		t.Errorf("exit codes = %v, want [1]", codes)
+	}
+	if err := ln.(*net.UnixListener).SetDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := ln.Accept(); err == nil {
+		conn.Close()
+		t.Error("the running daemon was contacted, want it left alone")
 	}
 }
 
@@ -236,15 +267,65 @@ func TestDaemonRepair_FetchFails_LeavesNoFileNoMarker(t *testing.T) {
 	assertAbsent(t, fx.markerPath())
 }
 
-func TestDaemonRepair_CopyFails(t *testing.T) {
-	// The fetched path does not exist, so the copy cannot succeed.
+// An antivirus can act at every step, and each one must stop the offers.
+func TestDaemonRepair_AntivirusDuringInstall_StopsOffering(t *testing.T) {
+	tests := []struct {
+		name  string
+		fetch func(context.Context, string) (string, error)
+	}{
+		{"download blocked", func(context.Context, string) (string, error) {
+			return "", fmt.Errorf("extract: %w", syscall.Errno(225))
+		}},
+		{"download quarantined before the copy", func(_ context.Context, dir string) (string, error) {
+			return filepath.Join(dir, "gone.exe"), nil
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newRepairFixture(t)
+			fx.Fetch = tt.fetch
+			if err := fx.Run(); !errors.Is(err, errRepairRemovedAgain) {
+				t.Fatalf("Run = %v, want errRepairRemovedAgain", err)
+			}
+			assertAbsent(t, fx.Target)
+			if err := fx.Run(); !errors.Is(err, errRepairRecentlyTried) {
+				t.Errorf("second Run = %v, want errRepairRecentlyTried", err)
+			}
+		})
+	}
+}
+
+// An ordinary fault must not cost the 24 hours. A directory as the source
+// opens and then fails to read.
+func TestDaemonRepair_CopyFaults_LeavesNoMarker(t *testing.T) {
 	fx := newRepairFixture(t)
-	fx.Fetch = func(_ context.Context, dir string) (string, error) { return filepath.Join(dir, "none"), nil }
+	fx.Fetch = func(_ context.Context, dir string) (string, error) { return dir, nil }
 	if err := fx.Run(); err == nil || errors.Is(err, errRepairRemovedAgain) {
 		t.Fatalf("Run = %v, want a plain install error", err)
 	}
 	assertAbsent(t, fx.Target)
 	assertAbsent(t, fx.markerPath())
+}
+
+func TestTakenByAntivirus(t *testing.T) {
+	tests := []struct {
+		name, goos string
+		err        error
+		want       bool
+	}{
+		{"virus errno", "windows", syscall.Errno(225), true},
+		{"file vanished", "windows", fs.ErrNotExist, true},
+		{"access denied on windows", "windows", fs.ErrPermission, true},
+		{"access denied elsewhere", "linux", fs.ErrPermission, false},
+		{"disk fault", "windows", errors.New("no space left"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := takenByAntivirus(fmt.Errorf("copy: %w", tt.err), tt.goos); got != tt.want {
+				t.Errorf("takenByAntivirus = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestDaemonRepair_RemovedAfterInstall_ReportsAndStops(t *testing.T) {
@@ -339,7 +420,7 @@ func TestOfferDaemonRepair_Gates(t *testing.T) {
 // `quil --stdio` and may have nobody behind it in `quil web`.
 func TestRepairOffer_OnlyInteractiveCallers(t *testing.T) {
 	for file, want := range map[string]int{
-		"main.go": 2, "daemonctl.go": 1, "mcp.go": 0, "stdio.go": 0, "web.go": 0,
+		"main.go": 2, "daemonctl.go": 1, "version_gate.go": 1, "mcp.go": 0, "stdio.go": 0, "web.go": 0,
 	} {
 		src, err := os.ReadFile(file)
 		if err != nil {

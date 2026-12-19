@@ -127,7 +127,7 @@ Defender quarantined a running `quild.exe`, and the staged release could not be 
 
 With no stage on disk (the normal case: `cleanupAppliedUpdate` deletes it), `offerDaemonRepair` (`cmd/quil/daemon_repair.go`) asks, then downloads the RUNNING version, never latest, through `FetchVerified`. Rules that must hold:
 
-- **Interactive callers only** (TUI launch, `daemon start`, `restart`). `mcp`, `--stdio` and `web` get `requireDaemonBinary`'s text and no prompt.
-- **The marker `update/daemon-repair.json` is written before the copy** and refuses the same version for 24 h. Without it quil and the antivirus would undo each other on every launch. A failed download or a full disk leaves no marker.
-- **The check runs before any stop.** `restartDaemonCmd` and `restartDaemonForUpgrade` refuse while the old daemon still runs.
+- **Interactive callers only** (TUI launch, the version gate, `daemon start`, `restart`), and only with a terminal on stdin. `mcp`, `--stdio` and `web` get `requireDaemonBinary`'s text and no prompt.
+- **The marker `update/daemon-repair.json` is written before the copy** and refuses the same version for 24 h. Without it quil and the antivirus would undo each other on every launch. An antivirus can act at any step, so a file that vanishes mid-install (or access denied on Windows) keeps the marker too (`takenByAntivirus`); an offline download or a full disk leaves none.
+- **The check runs before any stop.** `restartDaemonCmd` and `restartDaemonForUpgrade` refuse while the old daemon still runs. The version gate recognises that refusal by type (`missingDaemonError`): its generic text advises `quil daemon stop`, which would end every pane.
 - The download happens outside the apply lock, which counts as abandoned after 2 minutes.

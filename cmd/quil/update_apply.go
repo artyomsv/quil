@@ -131,14 +131,12 @@ func quildInstallTarget(exe, goos string) string {
 	return daemonSibling(exe, goos)
 }
 
-// installQuild puts the staged quild at target: a swap when an installed one
-// (or the backup an interrupted swap left) is there to displace, a plain copy
-// when nothing is. Only fs.ErrNotExist selects the copy, for the reason
-// installOptional gives.
+// installQuild puts the staged quild at target: a swap when an installed one is
+// there to displace, a plain copy when nothing is. Only fs.ErrNotExist selects
+// the copy, for the reason installOptional gives. The copy deliberately skips
+// SwapOne's RestoreMissing: restoring an older "<target>.old" first would leave
+// it standing beside a rolled-back quil when the staged copy then fails.
 func installQuild(target, staged string) error {
-	if _, err := binswap.RestoreMissing(target); err != nil {
-		return err
-	}
 	if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
 		log.Printf("update: quild was missing at %s, installing it", target)
 		if err := binswap.CopyFile(staged, target); err != nil {

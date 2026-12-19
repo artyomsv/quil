@@ -34,7 +34,10 @@ const (
 func (m Model) listFilterScope() string {
 	switch m.dialog {
 	case dialogNone:
-		if m.sidebarFocused && m.notifications != nil && m.notifications.visible {
+		// Not under the context menu or a rename: they take the keys while
+		// the sidebar still reads as focused.
+		if m.sidebarFocused && m.notifications != nil && m.notifications.visible &&
+			!m.ctxMenu.open() && !m.renaming {
 			return scopeSidebar
 		}
 		return ""
@@ -211,9 +214,15 @@ func (m *Model) syncNotificationFilter() {
 // snapNotificationFilter is the sidebar's "rows changed" step: push the new
 // query to the centre (which keeps the selection by event id) and bring the
 // selected card into view.
-func (m *Model) snapNotificationFilter(bool) {
+//
+// A changed query puts the selection on the first card it leaves, as every
+// other list does.
+func (m *Model) snapNotificationFilter(changed bool) {
 	m.syncNotificationFilter()
 	if m.notifications != nil {
+		if changed {
+			m.notifications.cursor = 0
+		}
 		m.notifications.revealCursor(m.tabAreaHeight())
 	}
 }

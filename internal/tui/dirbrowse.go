@@ -141,7 +141,11 @@ func (m *Model) dirBrowseDescend(entry string, ops dirBrowseOps) tea.Cmd {
 // path element as the child and refuses anything holding a separator.
 func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool, tea.Cmd) {
 	if m.listFilter.typing && (msg.Text == "/" || msg.Text == `\`) {
-		if m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
+		// Not while a listing is on its way: the rows on screen are then the
+		// PREVIOUS level, so "foo/ba/" typed faster than one round trip would
+		// descend into a match beside foo, and replace the request for foo.
+		// The text typed so far is kept and narrows the listing when it lands.
+		if m.browse.pending || m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
 			return true, nil
 		}
 		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
@@ -230,6 +234,12 @@ func (m Model) handleDirBrowseKey(key string, ops dirBrowseOps) (tea.Model, tea.
 		if m.filterHides(view, m.cwdBrowseCursor) || m.cwdBrowseCursor < 0 || m.cwdBrowseCursor >= len(m.cwdBrowseEntries) {
 			return m, nil
 		}
+		// Under a filter the highlighted row was chosen by text typed against
+		// the rows on screen. While a listing is on its way those rows are
+		// the previous level, so the match is not the one the user means.
+		if m.listFilter.engaged() && m.browse.pending {
+			return m, nil
+		}
 		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
 		m.listFilter.reset()
 		cmd := m.dirBrowseDescend(entry, ops)
@@ -256,6 +266,12 @@ func (m Model) handleDirBrowseKey(key string, ops dirBrowseOps) (tea.Model, tea.
 		// is the DAEMON's answer to give: statting locally is what made a
 		// perfectly valid remote path unpasteable, and the response's Error
 		// reports a bad path honestly.
+		// While a filter is typed, Ctrl+V follows the same rule a terminal
+		// paste does: text with no separator is filter text, not a path.
+		if m.listFilter.typing {
+			cmd := m.dirBrowsePaste(text, ops)
+			return m, cmd
+		}
 		path := sanitizePastedPath(text)
 		if path == "" {
 			return m, nil

@@ -776,7 +776,9 @@ func (m Model) handleCommandHistoryKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 	// The filter gets the key first, and only while there is a list to
 	// narrow: its Esc clears the filter, and only an Esc with no filter closes
 	// the modal.
-	if m.historyListShown() && m.filterKey(msg, (*Model).snapHistoryCursor) {
+	// A filter being typed keeps its keys even while the list is reloading:
+	// a typed letter must never reach the keys below (r retries).
+	if (m.listFilter.typing || m.historyListShown()) && m.filterKey(msg, (*Model).snapHistoryCursor) {
 		return m, nil
 	}
 	last := len(m.history.entries) - 1
@@ -4514,7 +4516,9 @@ func (m *Model) applyBrowseListing(resolved string, entries []ipc.BrowseEntry, s
 	// A filter can still be set when a listing lands (a pre-fill answer, or
 	// the level a typed separator just descended into): the cursor must be on
 	// a row the filter shows, and the scroll counts those rows.
-	m.snapBrowseCursor(false)
+	// A query typed while this listing was on its way was matched against the
+	// previous level; put the cursor on its best match here.
+	m.snapBrowseCursor(selectName == "" && m.filterQueryFor(m.dirBrowseScope()) != "")
 }
 
 // browserVisibleRows is the height of the directory browser viewport.

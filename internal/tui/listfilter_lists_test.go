@@ -931,3 +931,87 @@ func TestNotifFilter_NewEventWhileFilteredKeepsSelection(t *testing.T) {
 		t.Errorf("selected = %+v after a new matching event, want it still e2", e)
 	}
 }
+
+// --- found in review ---
+
+// "rep/ol/" typed faster than one listing round trip: the rows on screen are
+// still the previous level, so the second separator must not descend into a
+// match there and replace the request for repos.
+func TestDirBrowseFilter_SeparatorWaitsForThePendingListing(t *testing.T) {
+	for name, m := range lfBrowseDialogs(t) {
+		t.Run(name, func(t *testing.T) {
+			m = lfType(t, m, "rep")
+			m = lfPress(t, m, "/")
+			if !m.browse.pending || m.browse.child != "repos" {
+				t.Fatalf("browse = %+v, want a pending request for repos", m.browse)
+			}
+			// The old listing still holds old-repos, which "ol" matches.
+			m = lfPress(t, m, "o", "l", "/")
+			if m.browse.child != "repos" {
+				t.Fatalf("the second separator replaced the request: child = %q, want repos", m.browse.child)
+			}
+			m = lfPress(t, m, "enter")
+			if m.browse.child != "repos" {
+				t.Fatalf("Enter replaced the request: child = %q, want repos", m.browse.child)
+			}
+			// The typed text is kept and narrows the level that lands.
+			if m.listFilter.query != "ol" {
+				t.Fatalf("query = %q, want ol kept for the next level", m.listFilter.query)
+			}
+			m.browse.pending = false
+			m.applyBrowseListing("/home/u/repos", []ipc.BrowseEntry{
+				{Name: "alpha", IsDir: true}, {Name: "old", IsDir: true},
+			}, true, "")
+			if got := m.cwdBrowseEntries[m.cwdBrowseCursor]; got != "old" {
+				t.Errorf("cursor on %q after the listing landed, want the match old", got)
+			}
+		})
+	}
+}
+
+// f forgets a record with no confirm. A reload that starts while a filter is
+// being typed must not hand the typed letters to that key.
+func TestAgentWTFilter_TypingKeepsKeysWhileLoading(t *testing.T) {
+	for _, state := range []string{"loading", "error"} {
+		t.Run(state, func(t *testing.T) {
+			m := lfType(t, lfAgentWTModel(), "fe")
+			if state == "loading" {
+				m.agentWT.loading = true
+			} else {
+				m.agentWT.err = "TEST listing failed"
+			}
+			m = lfPress(t, m, "f", "g", "r")
+			if m.listFilter.query != "fefgr" {
+				t.Fatalf("query = %q, want fefgr — the letters are filter text", m.listFilter.query)
+			}
+			if m.agentWT.notice != "" || len(m.agentWT.entries) != 3 {
+				t.Errorf("a typed letter acted on the list (notice %q, %d entries)", m.agentWT.notice, len(m.agentWT.entries))
+			}
+		})
+	}
+}
+
+// A reload under a kept filter must leave the cursor on a row that is shown.
+func TestHistoryFilter_ReloadUnderFilterKeepsCursorOnAShownRow(t *testing.T) {
+	m := lfPress(t, lfType(t, lfHistoryModel(), "retry"), "shift+enter")
+	m.history.cursor = 0
+	m = m.applyHistoryList(ipc.PaneHistoryRespPayload{PaneID: m.history.paneID, Entries: []ipc.HistoryEntryMeta{
+		{TsMs: 1, Preview: "unrelated"},
+		{TsMs: 2, Preview: "retry once more"},
+	}})
+	if got := m.history.entries[m.history.cursor].TsMs; got != 2 {
+		t.Errorf("cursor entry ts = %d, want 2 — the only row the filter shows", got)
+	}
+}
+
+// A changed query selects the first card it leaves, like every other list.
+func TestNotifFilter_ChangedQuerySelectsTheFirstMatch(t *testing.T) {
+	m := lfUpdate(t, lfSidebarModel(t), "down", "down")
+	if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e1" {
+		t.Fatalf("selected = %+v, want e1", e)
+	}
+	m = lfUpdate(t, m, "/", "a", "g", "e", "n", "t")
+	if e := m.notifications.SelectedEvent(); e == nil || e.ID != "e3" {
+		t.Errorf("selected = %+v, want the first match e3", e)
+	}
+}

@@ -237,7 +237,11 @@ func (m Model) handleAgentWTKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// The list filter gets the key first: its Esc clears the filter, and only
 	// an Esc with no filter closes the view. The cursor indexes the filtered
 	// rows, so a cleared filter returns to the same entry by id.
-	if !m.agentWT.loading && m.agentWT.err == "" {
+	//
+	// A filter being typed keeps its keys even while the list is reloading or
+	// in error: a typed letter must never reach the keys below, where f
+	// forgets a record with no confirm.
+	if m.listFilter.typing || (!m.agentWT.loading && m.agentWT.err == "") {
 		keep := m.agentWTCursorID()
 		if m.filterKey(msg, func(mm *Model, changed bool) {
 			if changed {

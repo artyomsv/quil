@@ -194,6 +194,8 @@ func (m Model) applyHistoryList(resp ipc.PaneHistoryRespPayload) Model {
 	if m.history.cursor < 0 {
 		m.history.cursor = 0
 	}
+	// Under a kept filter, a row the new list hides cannot hold the cursor.
+	m.snapHistoryCursor(false)
 	m.syncHistoryScroll()
 	return m
 }

@@ -31,7 +31,7 @@ Quil makes these network connections itself:
 | GitHub: download a new Quil release | After that check finds one, on by default | `[update] auto = false` |
 | GitHub, through your own `gh` login: the pull request of a pane's branch | While a pane is in a GitHub checkout and `gh` is installed, on by default | `[daemon] pr_status = false` |
 | GitHub: download Quil again, or download it for a remote machine | When you agree to repair a missing `quild`, or set up a remote host | Do not agree to it |
-| GitHub: the newest release of a pane's tool, and its download | When that tool reports a problem that an update can fix; the download only when you ask for it | Remove `[update]` from the [plugin's file](plugin-reference.md) |
+| GitHub: the newest release of a pane's tool, and its download | When that tool reports a problem that an update can fix; the download only when you ask for it | Set `offer_update = false` in the [plugin's file](plugin-reference.md) |
 | Hosts that you configure (`--remote`, `--connect`, `[[destinations]]`) | When you add or use them | Remove them |
 
 The release checks and downloads are plain, unauthenticated requests. They carry no identifier and no workspace data. GitHub sees your IP address, as it does for any visitor: see the [GitHub privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). The settings are in [`config.toml`](configuration.md).

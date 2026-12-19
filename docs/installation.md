@@ -142,7 +142,7 @@ Once installed, see [Quick start](quick-start.md) for the first-launch walkthrou
 
 ## Uninstall
 
-Close every open `quil` window first.
+First close every open `quil` window, `quil web`, and every AI client that uses Quil over MCP. Each of them keeps `quil` running, and Windows cannot delete a running program.
 
 ### Uninstall on Windows
 

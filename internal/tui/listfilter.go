@@ -305,3 +305,11 @@ func (m *Model) filterKey(msg tea.KeyPressMsg, reposition func(m *Model, changed
 	}
 	return false
 }
+
+// filterHides reports whether a query is set and src is not among the rows it
+// left. Enter and the action keys refuse in that case: the cursor is then on a
+// row that is not on screen. With no query it is always false, so a list
+// behaves exactly as it did before the filter existed.
+func (m Model) filterHides(view []int, src int) bool {
+	return m.listFilter.query != "" && posInView(view, src) < 0
+}

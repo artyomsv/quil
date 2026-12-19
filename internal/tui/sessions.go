@@ -348,18 +348,20 @@ func (m *Model) commitSessionSelection() bool {
 func (m *Model) adjustSessionScroll() {
 	visible := m.sessionVisibleRows()
 	view := m.sessionView()
-	pos := posInView(view, m.sessionCursor)
-	if pos < 0 {
-		pos = 0
+	// Unfiltered, the view is the identity (row 0 is "New session"), so the
+	// cursor is its own position — also for a cursor the rows do not hold yet.
+	pos := m.sessionCursor
+	if m.filterQueryFor(scopeSetupSession) != "" {
+		pos = max(posInView(view, m.sessionCursor), 0)
+		if maxScroll := len(view) - visible; m.sessionScroll > maxScroll {
+			m.sessionScroll = maxScroll
+		}
 	}
 	if pos < m.sessionScroll {
 		m.sessionScroll = pos
 	}
 	if pos >= m.sessionScroll+visible {
 		m.sessionScroll = pos - visible + 1
-	}
-	if maxScroll := len(view) - visible; m.sessionScroll > maxScroll {
-		m.sessionScroll = maxScroll
 	}
 	if m.sessionScroll < 0 {
 		m.sessionScroll = 0

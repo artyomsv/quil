@@ -1025,7 +1025,7 @@ func (m Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// The rows as the filter leaves them; dialogCursor stays a source index.
-	view := m.dialogListView()
+	view := m.settingsView()
 
 	switch key {
 	case "esc":
@@ -1038,7 +1038,7 @@ func (m Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter", " ":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not act on it.
-		if posInView(view, m.dialogCursor) < 0 {
+		if m.filterHides(view, m.dialogCursor) {
 			return m, nil
 		}
 		// The pick is made: back to the whole list, cursor on the chosen row.
@@ -1544,7 +1544,7 @@ func (m Model) handleGitRepoPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	// The repos as the filter leaves them; dialogCursor stays a source index.
-	view := m.dialogListView()
+	view := m.repoPickView()
 	key := msg.String()
 	switch key {
 	case "esc":
@@ -1560,7 +1560,7 @@ func (m Model) handleGitRepoPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		// posInView also refuses a filter that matches nothing.
-		if m.dialogCursor >= len(m.repoPickCandidates) || posInView(view, m.dialogCursor) < 0 {
+		if m.dialogCursor >= len(m.repoPickCandidates) || m.filterHides(view, m.dialogCursor) {
 			return m, nil
 		}
 		repo := m.repoPickCandidates[m.dialogCursor]
@@ -1788,12 +1788,11 @@ func (m Model) renderSettingsDialog() string {
 
 	fields := settingsFields()
 	// The rows as the list filter leaves them; dialogCursor is a source index.
-	view := m.dialogListView()
+	view := m.settingsView()
 	filtering := m.filterActiveFor(scopeSettings)
 	visible := max(1, m.height-13)
 	start, end := historyWindow(len(view), viewPos(view, m.dialogCursor), 0, visible)
-	for pos := start; pos < end; pos++ {
-		i := view[pos]
+	row := func(i int) string {
 		f := fields[i]
 		cursor := "  "
 		labelStyle := dialogLabelStyle
@@ -1810,12 +1809,27 @@ func (m Model) renderSettingsDialog() string {
 			valRendered = dialogValStyle.Render(val)
 		}
 
-		b.WriteString(cursor + labelStyle.Render(f.label) + valRendered + "\n")
+		return cursor + labelStyle.Render(f.label) + valRendered + "\n"
+	}
+	shownLines := 0
+	for pos := start; pos < end; pos++ {
+		r := row(view[pos])
+		shownLines += strings.Count(r, "\n")
+		b.WriteString(r)
 	}
 	// Rows a filter hid are padded back, so narrowing the list does not
-	// resize the box.
+	// resize the box. Counted in LINES, not rows: a long value wraps, so a
+	// row can be taller than one line.
 	settingsInner := dialogInnerWidth(m.width, dialogWidth)
-	writeFilterPad(&b, end-start, min(len(fields), visible), m.listFilter, filtering, "  ", settingsInner-2)
+	fullLines := shownLines
+	if filtering {
+		fullLines = 0
+		fs, fe := historyWindow(len(fields), m.dialogCursor, 0, visible)
+		for i := fs; i < fe; i++ {
+			fullLines += strings.Count(row(i), "\n")
+		}
+	}
+	writeFilterPad(&b, shownLines, fullLines, m.listFilter, filtering && end == start, "  ", settingsInner-2)
 
 	b.WriteByte('\n')
 	b.WriteString(dialogSubtle.Render("  Update check/auto-download apply on next daemon restart"))
@@ -2384,7 +2398,7 @@ func (m Model) renderGitRepoPickDialog() string {
 
 	// gitRepoPickWidth - 4: 2 for cursor marker, 2 for dialog border padding.
 	const pickMaxWidth = gitRepoPickWidth - 4
-	view := m.dialogListView()
+	view := m.repoPickView()
 	for _, i := range view {
 		repo := m.repoPickCandidates[i]
 		cursor := "  "
@@ -2529,7 +2543,7 @@ func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	// The step's rows as the filter leaves them. dialogCursor stays a source
 	// index, so handleCreatePaneSelect reads it exactly as it did.
-	view := m.dialogListView()
+	view := m.createPaneView()
 
 	switch key {
 	case "esc":
@@ -2573,7 +2587,7 @@ func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not select it.
-		if posInView(view, m.dialogCursor) < 0 {
+		if m.filterHides(view, m.dialogCursor) {
 			return m, nil
 		}
 		// The pick is made. Dropped here rather than left to the scope check:
@@ -3290,7 +3304,7 @@ func (m Model) renderCreatePaneDialog() string {
 	cats := m.createPaneCategories()
 	// The step's rows as the list filter leaves them (source indices), and
 	// the text budget of the box they are drawn in.
-	view := m.dialogListView()
+	view := m.createPaneView()
 	filterScope := m.listFilterScope()
 	filtering := filterScope != "" && m.filterActiveFor(filterScope)
 	inner := dialogInnerWidth(m.width, dialogWidth)
@@ -3643,7 +3657,7 @@ func (m Model) handlePluginsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// The plugins plus the two buttons (Reload, Reset) as the filter leaves
 	// them; dialogCursor stays a source index, so the button arithmetic below
 	// is unchanged.
-	view := m.dialogListView()
+	view := m.pluginsView()
 
 	switch msg.String() {
 	case "esc":
@@ -3662,7 +3676,7 @@ func (m Model) handlePluginsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not act on it.
-		if posInView(view, m.dialogCursor) < 0 {
+		if m.filterHides(view, m.dialogCursor) {
 			return m, nil
 		}
 		if m.dialogCursor < len(allPlugins) {
@@ -3762,7 +3776,7 @@ func (m Model) renderPluginsDialog() string {
 
 	// Plugin list (selectable — Enter opens editor), as the list filter leaves
 	// it. The view also holds the two button rows, which are drawn below.
-	view := m.dialogListView()
+	view := m.pluginsView()
 	filtering := m.filterActiveFor(scopePlugins)
 	pluginsInner := dialogInnerWidth(m.width, dialogWidth)
 	shown := 0
@@ -3802,7 +3816,7 @@ func (m Model) renderPluginsDialog() string {
 	btnLabels := []string{"Reload Plugins", "Restore Missing Defaults"}
 	for i, label := range btnLabels {
 		btnIdx := len(allPlugins) + i
-		if posInView(view, btnIdx) < 0 {
+		if m.filterHides(view, btnIdx) {
 			b.WriteByte('\n')
 			continue
 		}
@@ -4959,7 +4973,7 @@ func (m Model) handleSetupSessionKey(p *plugin.PanePlugin, key string) (tea.Mode
 		}
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; there is nothing to show details of.
-		if posInView(view, m.sessionCursor) < 0 {
+		if m.filterHides(view, m.sessionCursor) {
 			return m, nil
 		}
 		m.sessionDetail.open = true
@@ -4984,7 +4998,7 @@ func (m Model) handleSetupSessionKey(p *plugin.PanePlugin, key string) (tea.Mode
 		return move(edgeInView(view, m.sessionCursor, true))
 
 	case "enter":
-		if posInView(view, m.sessionCursor) < 0 {
+		if m.filterHides(view, m.sessionCursor) {
 			return m, nil
 		}
 		if !m.commitSessionSelection() {
@@ -5055,7 +5069,7 @@ func (m Model) handleSetupPickKey(p *plugin.PanePlugin, key string) (tea.Model, 
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not open it.
-		if posInView(view, m.cwdBrowseCursor) < 0 {
+		if m.filterHides(view, m.cwdBrowseCursor) {
 			return m, nil
 		}
 		if m.cwdBrowseCursor == len(pick) {
@@ -5097,7 +5111,7 @@ func (m Model) handleSetupKubeKey(p *plugin.PanePlugin, key string) (tea.Model, 
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a context that is
 		// not on screen; submitting would launch with it unseen.
-		if posInView(view, m.kubeCursor) < 0 {
+		if m.filterHides(view, m.kubeCursor) {
 			return m, nil
 		}
 		return m.submitSetupDialog(p)

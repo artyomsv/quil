@@ -256,6 +256,11 @@ func TestPaste_WhileFilterTyping_NeverReachesPane(t *testing.T) {
 	m.dialog = dialogCommandHistory
 	m.history = historyModel(3, 100, 40).history
 	m.width, m.height = 100, 40
+	// What Update records once the modal has the keyboard.
+	m.listFilterOwner = m.listFilterScope()
+	if m.listFilterOwner != scopeHistory {
+		t.Fatalf("fixture: the history list does not have the keyboard (scope %q)", m.listFilterOwner)
+	}
 
 	next, _ := m.Update(lfKey(t, "/"))
 	m = next.(Model)

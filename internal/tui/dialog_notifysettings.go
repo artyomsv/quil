@@ -163,7 +163,7 @@ func settingsSubmenuIndex() int {
 func (m *Model) syncNotifyScroll(total int) {
 	cursor := m.dialogCursor
 	if m.filterQueryFor(scopeNotifySettings) != "" {
-		view := m.dialogListView()
+		view := m.notifyRowsView()
 		total, cursor = len(view), viewPos(view, m.dialogCursor)
 	}
 	start, _ := historyWindow(total, cursor, m.notifyScroll, m.notifyVisibleRows())
@@ -181,7 +181,7 @@ func (m Model) handleNotifySettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 	// The toggles as the filter leaves them. Unfiltered this is every
 	// non-heading row, so the cursor steps over the headings as it always
 	// did; dialogCursor stays a source index.
-	view := m.dialogListView()
+	view := m.notifyRowsView()
 	switch msg.String() {
 	case "esc":
 		m.dialog = dialogSettings
@@ -244,7 +244,7 @@ func (m Model) renderNotifySettingsDialog() string {
 	// match — the headings are hidden, since they would head nothing.
 	var draw []int
 	if m.filterQueryFor(scopeNotifySettings) != "" {
-		view := m.dialogListView()
+		view := m.notifyRowsView()
 		start, end := historyWindow(len(view), viewPos(view, m.dialogCursor), m.notifyScroll, visible)
 		draw = view[start:end]
 	} else {

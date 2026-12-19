@@ -408,7 +408,7 @@ func (m Model) renderAgentWTDialog() string {
 	}
 	b.WriteString("\n\n")
 	b.WriteString(dialogSubtle.Render(m.filterFooter(scopeAgentWT,
-		"Enter clean up  f forget  g gone  r refresh  / filter  Esc close", inner)))
+		"⏎ clean up  f forget  g gone  r refresh  /  Esc close", inner)))
 	return b.String()
 }
 

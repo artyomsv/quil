@@ -306,7 +306,10 @@ func lfSessionModel(t *testing.T) Model {
 			{ID: "33333333-3333-4333-8333-333333333333", Title: "release checklist"},
 		},
 	}
-	return lfSetupField(t, m, "session")
+	m = lfSetupField(t, m, "session")
+	// What Update records once the field has the keyboard.
+	m.listFilterOwner = m.listFilterScope()
+	return m
 }
 
 func TestSessionFilter_CursorIsTheFilteredSession(t *testing.T) {
@@ -638,7 +641,7 @@ func TestNotifySettingsFilter_HeadingsHiddenAndHeightStable(t *testing.T) {
 	}
 	base := lipgloss.Height(m.renderNotifySettingsDialog())
 	m = lfType(t, m, strings.ToLower(rows[last].label))
-	for _, i := range m.dialogListView() {
+	for _, i := range m.notifyRowsView() {
 		if rows[i].heading {
 			t.Errorf("heading %q is shown under a filter", rows[i].label)
 		}
@@ -828,6 +831,11 @@ func lfSidebarModel(t *testing.T) Model {
 	m.notifications.AddEvent(ipc.PaneEventPayload{ID: "e1", PaneID: "pane-1", PaneName: "builder", Title: "Command completed", Message: "make test"})
 	m.notifications.AddEvent(ipc.PaneEventPayload{ID: "e2", PaneID: "pane-1", PaneName: "agent", Title: "Needs input", Message: "approve the plan"})
 	m.notifications.AddEvent(ipc.PaneEventPayload{ID: "e3", PaneID: "pane-1", PaneName: "agent", Title: "Process exited", Message: "exit 1"})
+	// What Update records once the sidebar has the keyboard.
+	m.listFilterOwner = m.listFilterScope()
+	if m.listFilterOwner != scopeSidebar {
+		t.Fatalf("fixture: the sidebar does not have the keyboard (scope %q)", m.listFilterOwner)
+	}
 	return m
 }
 

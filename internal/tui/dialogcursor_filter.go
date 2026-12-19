@@ -15,80 +15,97 @@ import (
 // dialogCursor-len(plugins) for a button, settingsSubmenuIndex().
 
 // dialogListView is the rows of the open dialogCursor list, as source indices.
-// Rows that are not things to search for — "+ New Connection", the Plugins
-// buttons, the Notifications headings — are hidden while a query is set.
+// Each list has its own view function, which the renders and handlers call
+// directly: a render must not depend on m.dialog naming it.
 func (m Model) dialogListView() []int {
 	switch m.dialog {
 	case dialogCreatePane:
-		q := m.filterQueryFor(scopeCreatePane + strconv.Itoa(m.createPaneStep))
-		cats := m.createPaneCategories()
-		switch m.createPaneStep {
-		case 0:
-			return filterIndices(len(cats), q, func(i int) string { return cats[i].label })
-		case 1:
-			if m.selectedCategory >= len(cats) {
-				return nil
-			}
-			plugins := cats[m.selectedCategory].plugins
-			return filterIndices(len(plugins), q, func(i int) string {
-				return plugins[i].DisplayName + " " + plugins[i].Description
-			})
-		case 2:
-			instances := m.instanceStore[m.selectedPlugin]
-			return filterIndices(len(instances)+1, q, func(i int) string {
-				if i == 0 {
-					return ""
-				}
-				inst := instances[i-1]
-				return inst.Name + " " + inst.DisplayAddr() + " " + inst.Description
-			})
-		}
-		return filterIndices(m.createPaneItemCount(), "", nil)
-
+		return m.createPaneView()
 	case dialogPlugins:
-		q := m.filterQueryFor(scopePlugins)
-		all := m.sortedPlugins()
-		return filterIndices(len(all)+pluginsButtonRows, q, func(i int) string {
-			if i >= len(all) {
-				return ""
-			}
-			return all[i].DisplayName + " " + all[i].Category
-		})
-
+		return m.pluginsView()
 	case dialogGitRepoPick:
-		repos := m.repoPickCandidates
-		return filterIndices(len(repos), m.filterQueryFor(scopeGitRepoPick), func(i int) string {
-			return repos[i]
-		})
-
+		return m.repoPickView()
 	case dialogSettings:
-		fields := settingsFields()
-		return filterIndices(len(fields), m.filterQueryFor(scopeSettings), func(i int) string {
-			return fields[i].label
-		})
-
+		return m.settingsView()
 	case dialogNotifySettings:
-		rows := notifySettingsRows()
-		q := m.filterQueryFor(scopeNotifySettings)
-		view := filterIndices(len(rows), q, func(i int) string {
-			if rows[i].heading {
-				return ""
-			}
-			return rows[i].label
-		})
-		if q != "" {
-			return view
-		}
-		// Unfiltered, the cursor still steps over the headings.
-		out := view[:0]
-		for _, i := range view {
-			if !rows[i].heading {
-				out = append(out, i)
-			}
-		}
-		return out
+		return m.notifyRowsView()
 	}
 	return nil
+}
+
+// createPaneView is the rows of the current Ctrl+N step. "+ New Connection"
+// is hidden while a query is set; steps past the lists are never narrowed.
+func (m Model) createPaneView() []int {
+	q := m.filterQueryFor(scopeCreatePane + strconv.Itoa(m.createPaneStep))
+	cats := m.createPaneCategories()
+	switch m.createPaneStep {
+	case 0:
+		return filterIndices(len(cats), q, func(i int) string { return cats[i].label })
+	case 1:
+		if m.selectedCategory < 0 || m.selectedCategory >= len(cats) {
+			return nil
+		}
+		plugins := cats[m.selectedCategory].plugins
+		return filterIndices(len(plugins), q, func(i int) string {
+			return plugins[i].DisplayName + " " + plugins[i].Description
+		})
+	case 2:
+		instances := m.instanceStore[m.selectedPlugin]
+		return filterIndices(len(instances)+1, q, func(i int) string {
+			if i == 0 {
+				return ""
+			}
+			inst := instances[i-1]
+			return inst.Name + " " + inst.DisplayAddr() + " " + inst.Description
+		})
+	}
+	return filterIndices(m.createPaneItemCount(), "", nil)
+}
+
+// pluginsView is the F1 → Plugins rows: the plugins, then the two buttons,
+// which are hidden while a query is set.
+func (m Model) pluginsView() []int {
+	all := m.sortedPlugins()
+	return filterIndices(len(all)+pluginsButtonRows, m.filterQueryFor(scopePlugins), func(i int) string {
+		if i >= len(all) {
+			return ""
+		}
+		return all[i].DisplayName + " " + all[i].Category
+	})
+}
+
+// repoPickView is the git repo picker rows.
+func (m Model) repoPickView() []int {
+	repos := m.repoPickCandidates
+	return filterIndices(len(repos), m.filterQueryFor(scopeGitRepoPick), func(i int) string {
+		return repos[i]
+	})
+}
+
+// settingsView is the F1 → Settings rows.
+func (m Model) settingsView() []int {
+	fields := settingsFields()
+	return filterIndices(len(fields), m.filterQueryFor(scopeSettings), func(i int) string {
+		return fields[i].label
+	})
+}
+
+// notifyRowsView is the Notifications page rows the cursor can rest on: never
+// a heading, filtered or not.
+func (m Model) notifyRowsView() []int {
+	rows := notifySettingsRows()
+	var out []int
+	for _, i := range filterIndices(len(rows), m.filterQueryFor(scopeNotifySettings), func(i int) string {
+		if rows[i].heading {
+			return ""
+		}
+		return rows[i].label
+	}) {
+		if !rows[i].heading {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // pluginsButtonRows is the number of action rows under the F1 → Plugins list

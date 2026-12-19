@@ -227,7 +227,7 @@ func (m Model) handleDirBrowseKey(key string, ops dirBrowseOps) (tea.Model, tea.
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen. Acting on it would descend into a folder the user
 		// cannot see.
-		if posInView(view, m.cwdBrowseCursor) < 0 {
+		if m.filterHides(view, m.cwdBrowseCursor) || m.cwdBrowseCursor < 0 || m.cwdBrowseCursor >= len(m.cwdBrowseEntries) {
 			return m, nil
 		}
 		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]

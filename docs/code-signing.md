@@ -27,8 +27,9 @@ Quil makes these network connections itself:
 
 | Connection | When | How to turn it off |
 |---|---|---|
-| `api.github.com`: what is the newest Quil release? | Once a day, on by default | `[update] check = false` |
+| `api.github.com`: what is the newest Quil release? | Once a day, on by default, and when you ask for it in the F1 menu | `[update] check = false` stops the daily one |
 | GitHub: download a new Quil release | After that check finds one, on by default | `[update] auto = false` |
+| GitHub: the Linux `quild` that runs the hooks inside a sandbox | When a sandbox pane needs it and this Quil version has no copy yet | Do not use [sandbox panes](sandbox-panes.md), or set `QUIL_SANDBOX_QUILD` to a Linux `quild` you have |
 | GitHub, through your own `gh` login: the pull request of a pane's branch | While a pane is in a GitHub checkout and `gh` is installed, on by default | `[daemon] pr_status = false` |
 | GitHub: download Quil again, or download it for a remote machine | When you agree to repair a missing `quild`, or set up a remote host | Do not agree to it |
 | GitHub: the newest release of a pane's tool, and its download | When that tool reports a problem that an update can fix; the download only when you ask for it | Set `offer_update = false` in the [plugin's file](plugin-reference.md) |

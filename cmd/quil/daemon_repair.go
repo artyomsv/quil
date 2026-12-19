@@ -240,6 +240,11 @@ func (r daemonRepair) install(fetched string) error {
 	if !daemonBinaryMissing(r.Target) {
 		return nil // another quil put it back while this one asked
 	}
+	// Again, under the lock: another quil may have installed it AND lost it to
+	// the antivirus during this one's download.
+	if r.recentlyTried() {
+		return errRepairRecentlyTried
+	}
 
 	// The marker goes first: an antivirus can act, or this process can die,
 	// at any point after the copy.
@@ -263,9 +268,9 @@ func (r daemonRepair) install(fetched string) error {
 
 // fetchRunningDaemon downloads the release of version and extracts its quild.
 // One attempt, no retry: a person is watching and can run quil again.
-func fetchRunningDaemon(version string) func(context.Context, string) (string, error) {
+func fetchRunningDaemon(checker *update.Checker, version string) func(context.Context, string) (string, error) {
 	return func(ctx context.Context, dir string) (string, error) {
-		rel, err := (&update.Checker{}).Release(ctx, version)
+		rel, err := checker.Release(ctx, version)
 		if err != nil {
 			return "", err
 		}
@@ -312,7 +317,7 @@ var newDaemonRepairFn = func(exe string) daemonRepair {
 		Target:    target,
 		UpdateDir: config.UpdateDir(),
 		GOOS:      runtime.GOOS,
-		Fetch:     fetchRunningDaemon(version),
+		Fetch:     fetchRunningDaemon(&update.Checker{}, version),
 		Confirm: func() bool {
 			return stdinIsTerminal() && promptDaemonRepair(version, target, os.Stdin, os.Stderr)
 		},

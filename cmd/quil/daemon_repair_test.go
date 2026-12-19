@@ -1,13 +1,20 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artyomsv/quil/internal/update"
 	versionpkg "github.com/artyomsv/quil/internal/version"
 	"github.com/artyomsv/quil/internal/winjob"
 )
@@ -429,5 +437,119 @@ func TestRepairOffer_OnlyInteractiveCallers(t *testing.T) {
 		if got := strings.Count(string(src), "offerDaemonRepair()"); got != want {
 			t.Errorf("%s calls offerDaemonRepair %d times, want %d", file, got, want)
 		}
+	}
+}
+
+// Two launches can both be downloading when the antivirus takes the first
+// one's file: the second must see that attempt and not repeat it.
+func TestDaemonRepair_OtherQuilTriedMeanwhile_DoesNotInstall(t *testing.T) {
+	fx := newRepairFixture(t)
+	fetch := fx.Fetch
+	fx.Fetch = func(ctx context.Context, dir string) (string, error) {
+		fx.writeMarker(t, fx.Version, time.Second)
+		return fetch(ctx, dir)
+	}
+	if err := fx.Run(); !errors.Is(err, errRepairRecentlyTried) {
+		t.Fatalf("Run = %v, want errRepairRecentlyTried", err)
+	}
+	assertAbsent(t, fx.Target)
+}
+
+// releaseArchive packs one quild the way this platform's release does.
+func releaseArchive(t *testing.T, content string) []byte {
+	t.Helper()
+	name := update.BinaryNames(runtime.GOOS)[1]
+	var buf bytes.Buffer
+	var w io.Writer
+	var closers []io.Closer
+	if runtime.GOOS == "windows" {
+		zw := zip.NewWriter(&buf)
+		entry, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, closers = entry, []io.Closer{zw}
+	} else {
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o755, Size: int64(len(content)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		w, closers = tw, []io.Closer{tw, gz}
+	}
+	if _, err := io.WriteString(w, content); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range closers {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return buf.Bytes()
+}
+
+func TestFetchRunningDaemon(t *testing.T) {
+	archive := releaseArchive(t, "released-quild")
+	name := update.AssetName("1.2.3", runtime.GOOS, runtime.GOARCH)
+	good := fmt.Sprintf("%x", sha256.Sum256(archive))
+	tests := []struct {
+		name, sum string
+		wantErr   error
+	}{
+		{"checksum matches", good, nil},
+		{"checksum differs", strings.Repeat("0", 64), update.ErrChecksumMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			// Only the running version's tag is served: asking for latest is a 404.
+			mux.HandleFunc("/repos/artyomsv/quil/releases/tags/v1.2.3", func(w http.ResponseWriter, _ *http.Request) {
+				json.NewEncoder(w).Encode(update.Release{TagName: "v1.2.3", Assets: []update.Asset{
+					{Name: name, DownloadURL: srv.URL + "/archive"},
+					{Name: update.ChecksumsName, DownloadURL: srv.URL + "/sums"},
+				}})
+			})
+			mux.HandleFunc("/archive", func(w http.ResponseWriter, _ *http.Request) { w.Write(archive) })
+			mux.HandleFunc("/sums", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintf(w, "%s  %s\n", tt.sum, name) })
+
+			path, err := fetchRunningDaemon(&update.Checker{BaseURL: srv.URL}, "1.2.3")(context.Background(), t.TempDir())
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == nil {
+				assertContent(t, path, "released-quild")
+			}
+		})
+	}
+}
+
+// The generic restart advice is "quil daemon stop", which here would end every
+// pane and still leave nothing to start.
+func TestGateVersionCheck_MissingBinary_SaysKeepTheOldDaemon(t *testing.T) {
+	quilHome(t)
+	asReleaseBuild(t, "2.0.0")
+	t.Setenv("QUIL_UPDATE_RESTART", "1") // consent already given: no prompt
+	stubStopSpawn(t,
+		func(bool) (bool, error) { t.Error("stopped the old daemon"); return true, nil },
+		func() (int, error) { t.Error("spawned"); return 0, errors.New("no") },
+	)
+	noDaemonBinary(t)
+	prevExit, prevFn := exitFn, newDaemonRepairFn
+	t.Cleanup(func() { exitFn, newDaemonRepairFn = prevExit, prevFn })
+	var codes []int
+	exitFn = func(c int) { codes = append(codes, c) }
+	fx := newRepairFixture(t)
+	fx.Confirm = func() bool { return false }
+	newDaemonRepairFn = func(string) daemonRepair { return fx.daemonRepair }
+
+	out := captureStderr(t, func() { gateVersionCheck(fakeDaemonAnswering(t, "1.0.0")) })
+
+	if len(codes) != 1 || codes[0] != 1 {
+		t.Errorf("exit codes = %v, want [1]", codes)
+	}
+	if !strings.Contains(out, "Do not stop it") || strings.Contains(out, "quil daemon stop") {
+		t.Errorf("stderr gives the wrong advice:\n%s", out)
 	}
 }

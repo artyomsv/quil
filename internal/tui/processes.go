@@ -272,25 +272,118 @@ func (m Model) applyResourceReport(resp ipc.ResourceReportRespPayload) Model {
 		if !stored.WithTrees && m.proc.resp != nil {
 			return m
 		}
+		// The row under the cursor, by identity, before the rows are rebuilt:
+		// a report can add or drop rows above it, and a cursor kept by index
+		// then names a different process — under a filter, where every row is
+		// a process someone searched for, that is the one K would stop.
+		key := m.procCursorKey()
 		m.proc.resp = &stored
 		m.proc.loading = false
 		m.proc.inFlight = false
 		// Walk the process trees HERE, once per response, rather than in
 		// procRows — which runs on every render.
 		m.proc.paneCPU = computePaneCPU(stored.Panes)
-		rows := m.procRows()
-		if m.proc.cursor >= len(rows) {
-			m.proc.cursor = len(rows) - 1
-		}
-		if m.proc.cursor < 0 {
-			m.proc.cursor = 0
-		}
+		m.procSeekKey(key)
 	}
 	return m
 }
 
 // procRows flattens the report into visible rows.
+//
+// With a list filter set (listfilter.go) the rows are the quil, tab, pane and
+// process rows whose name matches — searched across the WHOLE tree, expanded
+// or not, since the process someone is looking for is usually under a pane
+// they have not opened. Section headers and totals are dropped, and prefix
+// matches come first. The cursor indexes whatever this returns, so a filter
+// change moves it; the callers re-find their row by identity (procRowKey).
 func (m Model) procRows() []procRow {
+	q := m.filterQueryFor(scopeProcesses)
+	if q == "" {
+		return m.procRowsWith(false)
+	}
+	all := m.procRowsWith(true)
+	idx := filterIndices(len(all), q, func(i int) string {
+		switch all[i].kind {
+		case procRowQuil, procRowTab, procRowPane, procRowProc:
+			return all[i].label
+		}
+		return ""
+	})
+	rows := make([]procRow, 0, len(idx))
+	for _, i := range idx {
+		rows = append(rows, all[i])
+	}
+	return rows
+}
+
+// procRowKey identifies a row across rebuilds of the row list: a report
+// landing, a filter changing, a tree expanding. An index cannot — each of
+// those moves every row below the change.
+func procRowKey(r procRow) string {
+	return fmt.Sprintf("%d|%s|%s|%d", r.kind, r.tabID, r.paneID, r.pid)
+}
+
+// procCursorKey is the identity of the row under the cursor, "" when there is
+// none.
+func (m Model) procCursorKey() string {
+	rows := m.procRows()
+	if m.proc.cursor < 0 || m.proc.cursor >= len(rows) {
+		return ""
+	}
+	return procRowKey(rows[m.proc.cursor])
+}
+
+// procSeekKey puts the cursor on the row identified by key, or clamps it into
+// the list when that row is gone, and re-derives the scroll.
+func (m *Model) procSeekKey(key string) {
+	rows := m.procRows()
+	if key != "" {
+		for i := range rows {
+			if procRowKey(rows[i]) == key {
+				m.proc.cursor = i
+				break
+			}
+		}
+	}
+	if m.proc.cursor > len(rows)-1 {
+		m.proc.cursor = len(rows) - 1
+	}
+	if m.proc.cursor < 0 {
+		m.proc.cursor = 0
+	}
+	m.proc.scroll, _ = procWindow(len(rows), m.proc.cursor, m.proc.scroll, m.procVisibleRows())
+}
+
+// snapProcCursor is the filter's "rows changed" step with no row to return
+// to: the best match is the first row.
+func (m *Model) snapProcCursor(changed bool) {
+	if changed {
+		m.proc.cursor, m.proc.scroll = 0, 0
+	}
+	m.procSeekKey("")
+}
+
+// revealProcRow drops the filter and opens the tree far enough to show row,
+// leaving the cursor on it. A row found by searching is usually inside a tab
+// or a pane the user never expanded; acting on it and then showing a list it
+// is not in would lose the thing they just found.
+func (m Model) revealProcRow(row procRow) Model {
+	m = m.ensureExpandMaps()
+	switch row.kind {
+	case procRowPane:
+		m.proc.expandedTabs[row.tabID] = true
+	case procRowProc:
+		m.proc.expandedTabs[row.tabID] = true
+		m.proc.expandedPanes[row.paneID] = true
+	}
+	m.listFilter.reset()
+	m.procSeekKey(procRowKey(row))
+	return m
+}
+
+// procRowsWith builds the rows. expandAll opens every tab and pane without
+// touching the user's own expand state, for the filter's whole-tree search.
+func (m Model) procRowsWith(expandAll bool) []procRow {
 	var rows []procRow
 	if m.proc.resp == nil {
 		return rows
@@ -427,7 +520,7 @@ func (m Model) procRows() []procRow {
 			expandable: true,
 			expanded:   m.proc.expandedTabs[tabID],
 		})
-		if !m.proc.expandedTabs[tabID] {
+		if !expandAll && !m.proc.expandedTabs[tabID] {
 			continue
 		}
 
@@ -453,7 +546,7 @@ func (m Model) procRows() []procRow {
 				expandable:  p.Tree != nil,
 				expanded:    expanded,
 			})
-			if !expanded || p.Tree == nil {
+			if (!expanded && !expandAll) || p.Tree == nil {
 				continue
 			}
 			rows = appendProcNodeRows(rows, p.Tree, p.PaneID, tabID)
@@ -679,7 +772,39 @@ func (m Model) procTreesStale(now time.Time) bool {
 
 // handleProcessesDialogKey handles a key press while the dialog is open.
 func (m Model) handleProcessesDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list filter gets the key first: its Esc clears the filter, and only
+	// an Esc with no filter closes the dialog. The cursor indexes the filtered
+	// rows here, so the row it was on is carried across by identity — a query
+	// change goes to the best match, a cleared filter returns to the same row.
+	if m.proc.resp != nil {
+		key := m.procCursorKey()
+		// The row under the cursor while a query is set. Clearing the search
+		// opens the tree to it first: a row found inside a collapsed tab is
+		// not in the unfiltered rows, and seeking it there would leave the
+		// highlight on an unrelated row.
+		var found *procRow
+		if rows := m.procRows(); m.listFilter.query != "" && m.proc.cursor >= 0 && m.proc.cursor < len(rows) {
+			found = &rows[m.proc.cursor]
+		}
+		if m.filterKey(msg, func(mm *Model, changed bool) {
+			if changed {
+				mm.snapProcCursor(true)
+				return
+			}
+			if found != nil && mm.listFilter.query == "" {
+				*mm = mm.revealProcRow(*found)
+				return
+			}
+			mm.procSeekKey(key)
+		}) {
+			return m, nil
+		}
+	}
 	rows := m.procRows()
+	// A key that ACTS on a row found by the filter first shows that row in
+	// the tree and drops the filter, so the action and what the user sees
+	// afterwards are about the same row.
+	filtered := m.listFilter.query != "" && m.proc.cursor >= 0 && m.proc.cursor < len(rows)
 
 	switch msg.String() {
 	case "esc":
@@ -731,10 +856,18 @@ func (m Model) handleProcessesDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		return m.syncProcScroll(len(rows)), nil
 
 	case "enter", "right", "l":
+		if filtered {
+			m = m.revealProcRow(rows[m.proc.cursor])
+			rows = m.procRows()
+		}
 		m = m.toggleProcRow(rows, true)
 		return m.syncProcScroll(len(m.procRows())), nil
 
 	case "left", "h":
+		if filtered {
+			m = m.revealProcRow(rows[m.proc.cursor])
+			rows = m.procRows()
+		}
 		m = m.toggleProcRow(rows, false)
 		return m.syncProcScroll(len(m.procRows())), nil
 
@@ -742,6 +875,15 @@ func (m Model) handleProcessesDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		// Uppercase K only. Lowercase k is the vim-style cursor-up binding
 		// three cases above, and binding a destructive action to a navigation
 		// key is how a user kills a process while scrolling.
+		//
+		// A filter that matches nothing leaves no row to act on: rows is then
+		// empty and confirmKillProcess refuses on its own bounds check.
+		if filtered {
+			// The confirm dialog takes the keyboard, which drops the filter;
+			// revealing first keeps the cursor on this process for the return.
+			m = m.revealProcRow(rows[m.proc.cursor])
+			rows = m.procRows()
+		}
 		return m.confirmKillProcess(rows)
 	}
 	return m, nil
@@ -902,9 +1044,14 @@ func (m Model) renderProcessesDialog() string {
 	}
 
 	rows := m.procRows()
+	filtering := m.filterActiveFor(scopeProcesses)
 	start, end := procWindow(len(rows), m.proc.cursor, m.proc.scroll, m.procVisibleRows())
 	for i := start; i < end; i++ {
 		b.WriteString(renderProcRow(rows[i], i == m.proc.cursor, inner))
+		b.WriteByte('\n')
+	}
+	if len(rows) == 0 && filtering && m.listFilter.query != "" {
+		b.WriteString(dialogSubtle.Render("  " + filterNotFound(m.listFilter.query, inner-2)))
 		b.WriteByte('\n')
 	}
 	// Say what is off-screen rather than letting the list end silently — a
@@ -925,7 +1072,8 @@ func (m Model) renderProcessesDialog() string {
 	}
 
 	b.WriteByte('\n')
-	b.WriteString(dialogSubtle.Render("r refresh · enter/←→ expand · K stop process · esc close"))
+	b.WriteString(dialogSubtle.Render(m.filterFooter(scopeProcesses,
+		"r refresh · enter/←→ expand · / filter · K stop process · esc close", inner)))
 	if m.proc.resp != nil && m.proc.resp.CPUSupported && !m.proc.resp.CPUSampled {
 		b.WriteByte('\n')
 		b.WriteString(dialogSubtle.Render(truncateToWidth(

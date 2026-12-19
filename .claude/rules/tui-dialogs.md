@@ -495,3 +495,17 @@ with no confirm — it touches only the record. Requests capture `m.client`
 and the dest on the Update goroutine (the `requestWorktreeStatus` rule). The
 list's height is a line budget (terminal minus chrome and seven fixed lines),
 because each row can bring a repository header.
+
+## List filter (`listfilter.go`, `listfilter_scope.go`, `dirbrowse.go`)
+
+`/` narrows every long list (artyomsv/quil#300). Three things a change here must keep.
+
+- **ONE `listFilter` on `Model`, owned by a scope computed live** (`listFilterScope()`). Only one list has the keyboard, so there is one filter, not one per dialog. Nothing resets it by hand: `Update`'s deferred choke point calls `syncListFilterScope()`, which drops the filter whenever the scope string changed — a closed dialog, Tab to another field, a create-pane step. A new list is a new scope constant plus an arm in `listFilterScope`; never a reset call at each exit. Renders and handlers ask `filterQueryFor(scope)` / `filterActiveFor(scope)`, which compare against the LIVE scope, so two lists in one dialog are never both narrowed and a handler-level test (which does not run the defer) still reads the right answer.
+- **A flat list keeps its cursor as a SOURCE index.** The filter produces a view (`filterIndices` → `[]int` of source rows, prefix matches first) and navigation goes through `moveInView` / `edgeInView` / `snapToView`. Commit code is therefore unchanged — `entries[cursor]` is still the row on screen — and the one new guard is "refuse when `posInView(view, cursor) < 0`" (nothing matched). Converting a cursor to a view position and back at each use is the off-by-one this shape exists to avoid. Lists whose rows are DERIVED (Processes, agent worktrees, the notification sidebar) instead push the query into the row builder and re-find the cursor by identity (`procRowKey`, entry id, event id).
+- **A filtered render pads back to the unfiltered height** (`writeFilterPad`, or the inline pad loops) and puts the filter line on an existing hint or footer row. `renderDialog` centres the box and does not clip, so a box that changes height leaves the old frame's rows painted. Processes is the exception: it already resizes on expand.
+
+While typing, every printable key is text — which is the safety property, not a convenience: `K` (kill), `f` (forget, no confirm), `d` (dismiss) cannot fire from a typed query. `Shift+Enter` leaves typing with the list still narrowed; a terminal that reports it as `Enter` loses only that. Destructive keys that reach rows the filter hides are refused while a query is set (`D` in the sidebar). Synthetic rows (`..`, `Browse…`, `Default context`, `New session`, the Plugins buttons) are hidden while the query is non-empty. A paste goes into the query through `pasteIntoListFilter`, at the top of `Update`'s `tea.PasteMsg` arm — before this it fell through to `sendClipboardToPane` and was typed into the pane behind the dialog.
+
+The directory browser's three dialogs (setup, project form, template) share `handleDirBrowseKey` and `renderDirBrowseListing`, parameterised by `dirBrowseOps`. A separator typed after some text descends into the highlighted match and keeps typing; the daemon's `Child` stays a single segment, so `a/b/c` is three requests, each waiting for its listing. `/` is a fixed key like `j`/`k`, not a `keymap` action.
+
+Tests: `listfilter_test.go` (the core, the scope reset through `Update`, the paste), `listfilter_lists_test.go` (one section per list).

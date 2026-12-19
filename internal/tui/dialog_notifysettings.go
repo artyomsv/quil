@@ -157,14 +157,31 @@ func settingsSubmenuIndex() int {
 // A pointer receiver, and the scroll is stored on the Model rather than
 // recomputed: historyWindow re-derives the origin from the cursor on every
 // render, so this only has to carry the user's position between frames.
+//
+// With a filter set the window is over the rows the filter shows, so total
+// and the cursor's position are taken from that view instead.
 func (m *Model) syncNotifyScroll(total int) {
-	start, _ := historyWindow(total, m.dialogCursor, m.notifyScroll, m.notifyVisibleRows())
+	cursor := m.dialogCursor
+	if m.filterQueryFor(scopeNotifySettings) != "" {
+		view := m.notifyRowsView()
+		total, cursor = len(view), viewPos(view, m.dialogCursor)
+	}
+	start, _ := historyWindow(total, cursor, m.notifyScroll, m.notifyVisibleRows())
 	m.notifyScroll = start
 }
 
 // handleNotifySettingsKey drives the screen.
 func (m Model) handleNotifySettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The filter gets the key first: its Esc clears the filter, and only an
+	// Esc with no filter goes back to Settings.
+	if m.filterKey(msg, (*Model).snapDialogCursor) {
+		return m, nil
+	}
 	rows := notifySettingsRows()
+	// The toggles as the filter leaves them. Unfiltered this is every
+	// non-heading row, so the cursor steps over the headings as it always
+	// did; dialogCursor stays a source index.
+	view := m.notifyRowsView()
 	switch msg.String() {
 	case "esc":
 		m.dialog = dialogSettings
@@ -178,24 +195,33 @@ func (m Model) handleNotifySettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 		// forces a full frame. Same reason handleShortcutsKey clears.
 		return m, tea.ClearScreen
 	case "up", "k":
-		for i := m.dialogCursor - 1; i >= 0; i-- {
-			if !rows[i].heading {
-				m.dialogCursor = i
-				break
-			}
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, -1)
 		m.syncNotifyScroll(len(rows))
 	case "down", "j":
-		for i := m.dialogCursor + 1; i < len(rows); i++ {
-			if !rows[i].heading {
-				m.dialogCursor = i
-				break
-			}
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
+		m.syncNotifyScroll(len(rows))
+	case "pgup":
+		m.dialogCursor = moveInView(view, m.dialogCursor, -max(1, m.notifyVisibleRows()-1))
+		m.syncNotifyScroll(len(rows))
+	case "pgdown":
+		m.dialogCursor = moveInView(view, m.dialogCursor, max(1, m.notifyVisibleRows()-1))
+		m.syncNotifyScroll(len(rows))
+	case "home":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, false)
+		m.syncNotifyScroll(len(rows))
+	case "end":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, true)
 		m.syncNotifyScroll(len(rows))
 	case "enter", " ":
-		if m.dialogCursor >= 0 && m.dialogCursor < len(rows) && !rows[m.dialogCursor].heading {
+		// posInView also refuses a filter that matches nothing: the cursor is
+		// then on a toggle that is not on screen.
+		if m.dialogCursor >= 0 && m.dialogCursor < len(rows) && !rows[m.dialogCursor].heading &&
+			posInView(view, m.dialogCursor) >= 0 {
 			rows[m.dialogCursor].set(&m)
+			// The pick is made: back to the whole list, cursor on the row
+			// that was toggled.
+			m.listFilter.reset()
+			m.syncNotifyScroll(len(rows))
 		}
 	}
 	return m, nil
@@ -223,8 +249,23 @@ func (m Model) renderNotifySettingsDialog() string {
 	// change the row budget between them.
 	inner := dialogInnerWidth(m.width, dialogWidth)
 	rows := notifySettingsRows()
-	start, end := historyWindow(len(rows), m.dialogCursor, m.notifyScroll, m.notifyVisibleRows())
-	for i := start; i < end; i++ {
+	visible := m.notifyVisibleRows()
+	filtering := m.filterActiveFor(scopeNotifySettings)
+	// The source rows to draw. Unfiltered that is one window of every row,
+	// headings included. With a query it is one window of the toggles that
+	// match — the headings are hidden, since they would head nothing.
+	var draw []int
+	if m.filterQueryFor(scopeNotifySettings) != "" {
+		view := m.notifyRowsView()
+		start, end := historyWindow(len(view), viewPos(view, m.dialogCursor), m.notifyScroll, visible)
+		draw = view[start:end]
+	} else {
+		start, end := historyWindow(len(rows), m.dialogCursor, m.notifyScroll, visible)
+		for i := start; i < end; i++ {
+			draw = append(draw, i)
+		}
+	}
+	for _, i := range draw {
 		r := rows[i]
 		if r.heading {
 			// No leading blank inside a window: it is a row of the budget like
@@ -250,10 +291,18 @@ func (m Model) renderNotifySettingsDialog() string {
 		}
 		b.WriteString(row + "\n")
 	}
+	// Rows a filter hid are padded back: this screen's row budget is exact
+	// (see the comment above), and a box that changed height with the query
+	// would leave the taller one's rows painted.
+	total := len(rows)
+	if total > visible {
+		total = visible
+	}
+	writeFilterPad(&b, len(draw), total, m.listFilter, filtering, "    ", inner-4)
 
 	b.WriteByte('\n')
 	b.WriteString(dialogSubtle.Render("  Hidden events still reach MCP agents"))
 	b.WriteByte('\n')
-	b.WriteString(dialogSubtle.Render("  ↑↓ navigate  Enter toggle  Esc back"))
+	b.WriteString(dialogSubtle.Render("  " + m.filterFooter(scopeNotifySettings, "↑↓ navigate  Enter toggle  / filter  Esc back", inner-2)))
 	return b.String()
 }

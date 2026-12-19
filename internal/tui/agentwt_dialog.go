@@ -165,13 +165,25 @@ func (m *Model) applyAgentWTAct(msg agentWTActMsg) tea.Cmd {
 // visibleAgentWT is the list the cursor walks: gone entries only when asked
 // for, the active project's repository first, newest first inside.
 func (m Model) visibleAgentWT() []ipc.AgentWorktreeInfo {
+	return m.agentWTRows(m.filterQueryFor(scopeAgentWT))
+}
+
+// agentWTRows is visibleAgentWT for a given query; "" is the whole list.
+func (m Model) agentWTRows(q string) []ipc.AgentWorktreeInfo {
 	root := ""
 	if p := m.cur(); p != nil {
 		root = filepath.Clean(p.RootDir)
 	}
+	// The list filter (listfilter.go) narrows by branch, path, pane name or
+	// repository. It only DROPS rows: the order stays repository by
+	// repository, because the rows are drawn under repository headers and a
+	// best-match-first order would repeat a header for every row.
 	var out []ipc.AgentWorktreeInfo
 	for _, e := range m.agentWT.entries {
 		if e.Gone && !m.agentWT.showGone {
+			continue
+		}
+		if q != "" && filterRank(q, e.Branch+" "+e.Path+" "+e.PaneName+" "+e.Repo) == 0 {
 			continue
 		}
 		out = append(out, e)
@@ -194,7 +206,57 @@ func agentWTLabel(e ipc.AgentWorktreeInfo) string {
 	return e.Path
 }
 
+// agentWTCursorID is the id of the entry under the cursor, "" when there is
+// none.
+func (m Model) agentWTCursorID() string {
+	if rows := m.visibleAgentWT(); m.agentWT.cursor >= 0 && m.agentWT.cursor < len(rows) {
+		return rows[m.agentWT.cursor].ID
+	}
+	return ""
+}
+
+// agentWTSeek puts the cursor on the entry with this id, or clamps it into
+// the list when that entry is not shown.
+func (m *Model) agentWTSeek(id string) {
+	rows := m.visibleAgentWT()
+	m.agentWT.cursor = max(0, min(m.agentWT.cursor, len(rows)-1))
+	for i, e := range rows {
+		if id != "" && e.ID == id {
+			m.agentWT.cursor = i
+			return
+		}
+	}
+}
+
+// snapAgentWTCursor is the filter's "rows changed" step with no entry to
+// return to: the first row.
+func (m *Model) snapAgentWTCursor(changed bool) {
+	if changed {
+		m.agentWT.cursor = 0
+	}
+	m.agentWTSeek("")
+}
+
 func (m Model) handleAgentWTKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list filter gets the key first: its Esc clears the filter, and only
+	// an Esc with no filter closes the view. The cursor indexes the filtered
+	// rows, so a cleared filter returns to the same entry by id.
+	//
+	// A filter being typed keeps its keys even while the list is reloading or
+	// in error: a typed letter must never reach the keys below, where f
+	// forgets a record with no confirm.
+	if m.listFilter.typing || (!m.agentWT.loading && m.agentWT.err == "") {
+		keep := m.agentWTCursorID()
+		if m.filterKey(msg, func(mm *Model, changed bool) {
+			if changed {
+				mm.snapAgentWTCursor(true)
+				return
+			}
+			mm.agentWTSeek(keep)
+		}) {
+			return m, nil
+		}
+	}
 	rows := m.visibleAgentWT()
 	switch msg.String() {
 	case "esc":
@@ -224,6 +286,12 @@ func (m Model) handleAgentWTKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if len(rows) > 0 {
 			e := rows[m.agentWT.cursor]
+			// The pick is made: back to the whole list with the cursor on
+			// this entry. The confirm takes the keyboard next, which drops
+			// the filter anyway — and an index into the filtered rows would
+			// then name a different entry when the list comes back.
+			m.listFilter.reset()
+			m.agentWTSeek(e.ID)
 			if e.Gone {
 				m.agentWT.notice = "That one is already gone; f forgets it."
 				return m, nil
@@ -305,23 +373,52 @@ func (m Model) renderAgentWTDialog() string {
 	b.WriteString("\n\n")
 
 	rows := m.visibleAgentWT()
+	// Lines left for rows and repository headers: the terminal minus the
+	// box chrome and the seven fixed lines (title, subtitle, blank,
+	// blank + notice, blank, footer).
+	budget := 24
+	if m.height > 0 {
+		budget = max(2, m.height-dialogVChrome-7-extra)
+	}
+	// listLines is how many lines a list takes inside the budget: one per
+	// row, plus one per repository header.
+	listLines := func(list []ipc.AgentWorktreeInfo, cursor int) int {
+		start, _ := historyWindow(len(list), cursor, 0, max(1, budget/2))
+		used, lastRepo := 0, ""
+		for i := start; i < len(list); i++ {
+			need := 1
+			if list[i].Repo != lastRepo {
+				need = 2
+			}
+			if used+need > budget {
+				break
+			}
+			lastRepo = list[i].Repo
+			used += need
+		}
+		return used
+	}
+	// Under a filter the list is padded back to the height of the whole
+	// list, so narrowing it does not move the centred box.
+	filterQuery := m.filterQueryFor(scopeAgentWT)
+	padTo := 0
+	if filterQuery != "" && !m.agentWT.loading && m.agentWT.err == "" {
+		padTo = max(1, listLines(m.agentWTRows(""), 0))
+	}
+	drawn := 1
 	switch {
 	case m.agentWT.loading:
 		b.WriteString("  " + dialogSubtle.Render("Loading…"))
 	case m.agentWT.err != "":
 		b.WriteString("  " + dialogWarn.Render(truncateToWidth("⚠ "+sanitizeRemoteText(m.agentWT.err), inner-2)))
+	case len(rows) == 0 && m.filterQueryFor(scopeAgentWT) != "":
+		b.WriteString("  " + dialogSubtle.Render(filterNotFound(m.listFilter.query, inner-2)))
 	case len(rows) == 0:
 		b.WriteString("  " + dialogSubtle.Render("Nothing recorded."))
 	default:
-		// Lines left for rows and repository headers: the terminal minus the
-		// box chrome and the seven fixed lines (title, subtitle, blank,
-		// blank + notice, blank, footer). Each row may bring a header, so the
-		// window is half the budget — which keeps the cursor row on screen —
-		// and rows are drawn until the budget is spent.
-		budget := 24
-		if m.height > 0 {
-			budget = max(2, m.height-dialogVChrome-7-extra)
-		}
+		// Each row may bring a header, so the window is half the budget —
+		// which keeps the cursor row on screen — and rows are drawn until
+		// the budget is spent.
 		start, _ := historyWindow(len(rows), m.agentWT.cursor, 0, max(1, budget/2))
 		used, lastRepo := 0, ""
 		for i := start; i < len(rows); i++ {
@@ -340,12 +437,19 @@ func (m Model) renderAgentWTDialog() string {
 			b.WriteString(m.agentWTRow(e, i == m.agentWT.cursor, inner) + "\n")
 			used += need
 		}
+		// Every row line ends in a line break, so the block is one line
+		// taller than the single-line states above.
+		drawn = used + 1
+	}
+	for ; drawn < padTo+1; drawn++ {
+		b.WriteByte('\n')
 	}
 	if m.agentWT.notice != "" {
 		b.WriteString("\n" + dialogSubtle.Render(truncateToWidth(sanitizeRemoteText(m.agentWT.notice), inner)))
 	}
 	b.WriteString("\n\n")
-	b.WriteString(dialogSubtle.Render(truncateToWidth("Enter clean up  f forget  g gone  r refresh  Esc close", inner)))
+	b.WriteString(dialogSubtle.Render(m.filterFooter(scopeAgentWT,
+		"⏎ clean up  f forget  g gone  r refresh  /  Esc close", inner)))
 	return b.String()
 }
 

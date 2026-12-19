@@ -16,6 +16,7 @@ Quil's full keymap. Every binding is configurable in `~/.quil/bindings.toml`, ei
 - [Scrolling](#scrolling)
 - [Multi-client](#multi-client)
 - [Dialogs (F1 menus)](#dialogs-f1-menus)
+- [Filtering a list](#filtering-a-list)
 - [Keys that pass through to the PTY](#keys-that-pass-through-to-the-pty)
 
 ---
@@ -333,11 +334,34 @@ editor is open.
 | `↑` / `↓` (or `k` / `j`) | Move cursor |
 | `Enter` | Activate / open child |
 | `Esc` | Back / close |
+| `/` | Filter the list — see [Filtering a list](#filtering-a-list) |
 | `PgUp` / `PgDn`, `Home` / `End`, `g` / `G` | Scroll the **Shortcuts** list |
 | `y` | Confirm shutdown on **Stop daemon** confirm (deliberately not `Enter`) |
 | `n` / `Esc` | Cancel confirm |
 
 **F1 → Shortcuts** lists every binding, including the project keys, and scrolls: the footer shows your position (`12-30 of 62`) so a clipped list is never mistaken for the whole one.
+
+## Filtering a list
+
+Every long list takes a filter: the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, **F1 → Shortcuts**, **Processes**, **Settings** and its Notifications page, **Plugins**, the `Ctrl+N` category / plugin / instance lists, *Worktrees from agents*, and the notification sidebar.
+
+| Key | Action |
+|---|---|
+| `/` | Start filtering. The list narrows as you type |
+| any printable key | Add to the filter — including `j` `k` `h` `l` and every other letter the list normally acts on |
+| `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Move through the rows that are left |
+| `Backspace` | Delete a character; on an empty filter, leave filter mode |
+| `Enter` | Act on the highlighted row as usual, then clear the filter |
+| `Shift+Enter` | Stop typing but keep the narrowed list, so the list's letter keys (`K`, `i`, `f`, `d`, …) work on it. `/` goes back to typing |
+| `Esc` | Clear the filter. With no filter, `Esc` does what it always did (back or close) |
+
+A row matches when it contains what you typed, ignoring case; rows that **start** with it come first. When nothing matches the list says `"<text>" not found`, and `Enter` and the list's action keys do nothing. A paste goes into the filter.
+
+In the **directory browser**, typing `/` (or `\`) after some text goes into the highlighted folder and keeps filtering there, so `rep/qu` walks into `repos` and then narrows to `quil`. Pasting a whole path jumps to it.
+
+`Shift+Enter` needs a terminal that tells it apart from `Enter`. In one that does not, it acts as `Enter` — the filter is fully usable with the arrow keys and `Enter` alone.
+
+`/` is fixed, like `j` and `k` in these lists; it is not an action in `bindings.toml`. The worktree field of the pane setup dialog keeps its own search (just type), and the command palette and the project / tab pickers were searches already.
 
 ## Keys that pass through to the PTY
 

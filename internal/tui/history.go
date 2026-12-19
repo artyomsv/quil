@@ -194,6 +194,8 @@ func (m Model) applyHistoryList(resp ipc.PaneHistoryRespPayload) Model {
 	if m.history.cursor < 0 {
 		m.history.cursor = 0
 	}
+	// Under a kept filter, a row the new list hides cannot hold the cursor.
+	m.snapHistoryCursor(false)
 	m.syncHistoryScroll()
 	return m
 }
@@ -254,9 +256,38 @@ func historyWindow(total, cursor, scroll, visible int) (start, end int) {
 
 // syncHistoryScroll stores the window origin historyWindow would pick. Called
 // after every cursor move and whenever the list is replaced.
+//
+// The window is over the VIEW (historyView): a filtered list scrolls over the
+// rows it shows, with the cursor's position among them.
 func (m *Model) syncHistoryScroll() {
+	view := m.historyView()
 	m.history.scroll, _ = historyWindow(
-		len(m.history.entries), m.history.cursor, m.history.scroll, m.historyVisibleRows())
+		len(view), viewPos(view, m.history.cursor), m.history.scroll, m.historyVisibleRows())
+}
+
+// historyListShown reports whether the modal is showing its list, as opposed
+// to one of the one-line states (loading, timed out, unsupported, empty).
+// Only then is there anything for the filter to narrow.
+func (m Model) historyListShown() bool {
+	return !m.history.loading && !m.history.timedOut && m.history.supported && len(m.history.entries) > 0
+}
+
+// historyView is the entries that match the shared filter (listfilter.go), as
+// source indices into history.entries. A prompt is matched on its preview.
+func (m Model) historyView() []int {
+	entries := m.history.entries
+	return filterIndices(len(entries), m.filterQueryFor(scopeHistory), func(i int) string {
+		return entries[i].Preview
+	})
+}
+
+// snapHistoryCursor puts the cursor on a row the filter still shows.
+func (m *Model) snapHistoryCursor(changed bool) {
+	m.history.cursor = snapToView(m.historyView(), m.history.cursor, changed)
+	if changed {
+		m.history.scroll = 0
+	}
+	m.syncHistoryScroll()
 }
 
 // scrollHistoryList moves the cursor by one wheel step. The cursor moves rather
@@ -268,19 +299,14 @@ func (m *Model) scrollHistoryList(button tea.MouseButton) {
 	if lines < 1 {
 		lines = 3
 	}
+	view := m.historyView()
 	switch button {
 	case tea.MouseWheelUp:
-		m.history.cursor -= lines
+		m.history.cursor = moveInView(view, m.history.cursor, -lines)
 	case tea.MouseWheelDown:
-		m.history.cursor += lines
+		m.history.cursor = moveInView(view, m.history.cursor, lines)
 	default:
 		return // horizontal wheel
-	}
-	if last := len(m.history.entries) - 1; m.history.cursor > last {
-		m.history.cursor = last
-	}
-	if m.history.cursor < 0 {
-		m.history.cursor = 0
 	}
 	m.syncHistoryScroll()
 }
@@ -325,10 +351,19 @@ func (m Model) renderCommandHistory() string {
 	}
 
 	visible := m.historyVisibleRows()
-	start, end := historyWindow(len(m.history.entries), m.history.cursor, m.history.scroll, visible)
+	view := m.historyView()
+	filtering := m.filterActiveFor(scopeHistory)
+	start, end := historyWindow(len(view), viewPos(view, m.history.cursor), m.history.scroll, visible)
 	textW := inner - historyRowPrefix
+	// The rows the unfiltered list takes. Rows a filter hid are padded back
+	// below, so narrowing the list does not resize the box.
+	height := len(m.history.entries)
+	if height > visible {
+		height = visible
+	}
 
-	for i := start; i < end; i++ {
+	for pos := start; pos < end; pos++ {
+		i := view[pos]
 		prefix := "  "
 		style := dialogNormal
 		if i == m.history.cursor {
@@ -339,7 +374,21 @@ func (m Model) renderCommandHistory() string {
 		b.WriteByte('\n')
 	}
 
-	hint := "↑↓ nav · Enter open · Esc close"
+	for n := end - start; n < height; n++ {
+		if n == 0 && filtering && m.listFilter.query != "" {
+			b.WriteString(dialogSubtle.Render("  " + filterNotFound(m.listFilter.query, textW)))
+		}
+		b.WriteByte('\n')
+	}
+
+	if filtering {
+		hint := m.listFilter.line(inner)
+		if len(view) > 0 {
+			hint += fmt.Sprintf(" · %d/%d", viewPos(view, m.history.cursor)+1, len(view))
+		}
+		return footer(hint)
+	}
+	hint := "↑↓ nav · Enter open · / filter · Esc close"
 	// Only claim a position when there is something off-screen — on a list that
 	// fits entirely, a counter is noise.
 	if end-start < len(m.history.entries) {

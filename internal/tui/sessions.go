@@ -189,6 +189,9 @@ func (m Model) applyClaudeSessions(resp ipc.ClaudeSessionsRespPayload) Model {
 	m.sessionError = ""
 	m.sessionCursor = 0
 	m.sessionScroll = 0
+	// A filter can already be set when the listing lands (a rescan after a
+	// timeout): the cursor must be on a row the filter shows.
+	m.snapSessionCursor(false)
 	return m
 }
 
@@ -339,13 +342,29 @@ func (m *Model) commitSessionSelection() bool {
 
 // adjustSessionScroll keeps the cursor inside the visible window. Mirrors
 // adjustBrowseScroll.
+//
+// The scroll offset counts VIEW rows (sessionView), so a filtered list scrolls
+// over what is shown.
 func (m *Model) adjustSessionScroll() {
 	visible := m.sessionVisibleRows()
-	if m.sessionCursor < m.sessionScroll {
-		m.sessionScroll = m.sessionCursor
+	view := m.sessionView()
+	// Unfiltered, the view is the identity (row 0 is "New session"), so the
+	// cursor is its own position — also for a cursor the rows do not hold yet.
+	pos := m.sessionCursor
+	if m.filterQueryFor(scopeSetupSession) != "" {
+		pos = max(posInView(view, m.sessionCursor), 0)
+		if maxScroll := len(view) - visible; m.sessionScroll > maxScroll {
+			m.sessionScroll = maxScroll
+		}
 	}
-	if m.sessionCursor >= m.sessionScroll+visible {
-		m.sessionScroll = m.sessionCursor - visible + 1
+	if pos < m.sessionScroll {
+		m.sessionScroll = pos
+	}
+	if pos >= m.sessionScroll+visible {
+		m.sessionScroll = pos - visible + 1
+	}
+	if m.sessionScroll < 0 {
+		m.sessionScroll = 0
 	}
 }
 

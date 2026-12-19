@@ -117,11 +117,37 @@ func promptApplyUpdate(ver string) bool {
 // second swap fails, the first is rolled back so the pair never splits
 // versions.
 func swapBinaries(exe, stagedDir string, man *update.Manifest) error {
-	quildTarget := findDaemonBinaryForUpgrade()
-	if !filepath.IsAbs(quildTarget) {
-		return fmt.Errorf("cannot locate installed quild (got %q)", quildTarget)
+	return swapPair(exe, quildInstallTarget(exe, runtime.GOOS), stagedDir, man, runtime.GOOS)
+}
+
+// quildInstallTarget is the path the update writes quild to: the installed
+// daemon when there is one, else beside quil. The second case is a quild that
+// an antivirus quarantined. Refusing there left the verified, staged copy — the
+// only good one on the machine — impossible to install (2026-12-19).
+func quildInstallTarget(exe, goos string) string {
+	if found := findDaemonBinaryForUpgrade(); filepath.IsAbs(found) {
+		return found
 	}
-	return swapPair(exe, quildTarget, stagedDir, man, runtime.GOOS)
+	return daemonSibling(exe, goos)
+}
+
+// installQuild puts the staged quild at target: a swap when an installed one
+// (or the backup an interrupted swap left) is there to displace, a plain copy
+// when nothing is. Only fs.ErrNotExist selects the copy, for the reason
+// installOptional gives.
+func installQuild(target, staged string) error {
+	if _, err := binswap.RestoreMissing(target); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) {
+		log.Printf("update: quild was missing at %s, installing it", target)
+		if err := binswap.CopyFile(staged, target); err != nil {
+			return fmt.Errorf("install %s: %w", target, err)
+		}
+		return nil
+	}
+	_, err := binswap.SwapOne(target, staged)
+	return err
 }
 
 // swapPair swaps both REQUIRED binaries as a unit: if the second swap fails,
@@ -139,7 +165,7 @@ func swapPair(quilTarget, quildTarget, stagedDir string, man *update.Manifest, g
 	if err != nil {
 		return err
 	}
-	if _, err := binswap.SwapOne(quildTarget, filepath.Join(stagedDir, quildName)); err != nil {
+	if err := installQuild(quildTarget, filepath.Join(stagedDir, quildName)); err != nil {
 		// Roll the first swap back so quil/quild stay version-matched, from
 		// the path SwapOne actually used — it is not always "<target>.old"
 		// (see binswap.freeBackupPath). os.Rename replaces an existing destination

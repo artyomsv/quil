@@ -4,6 +4,7 @@ paths:
   - "**/internal/update/**"
   - "**/internal/binswap/**"
   - "**/cmd/quil/update_apply.go"
+  - "**/cmd/quil/daemon_repair.go"
   - "**/internal/daemon/update.go"
   - "**/internal/tui/update.go"
 ---
@@ -119,3 +120,14 @@ helper came to be missing. `cleanupAppliedUpdate` sweeps the helper's backups un
 than behind the `sameDir` guard the daemon sweep uses: the helper is installed beside `exe` by
 construction (`filepath.Dir(quilTarget)`, which is where `notify.ActivateHelperName` is resolved), so
 there is no foreign directory to guard against.
+
+### A missing `quild` (2026-12)
+
+Defender quarantined a running `quild.exe`, and the staged release could not be applied because `swapBinaries` demanded an installed one. Now `quildInstallTarget` falls back to the folder of `quil`, and `installQuild` copies instead of swapping when nothing is at the target.
+
+With no stage on disk (the normal case: `cleanupAppliedUpdate` deletes it), `offerDaemonRepair` (`cmd/quil/daemon_repair.go`) asks, then downloads the RUNNING version, never latest, through `FetchVerified`. Rules that must hold:
+
+- **Interactive callers only** (TUI launch, `daemon start`, `restart`). `mcp`, `--stdio` and `web` get `requireDaemonBinary`'s text and no prompt.
+- **The marker `update/daemon-repair.json` is written before the copy** and refuses the same version for 24 h. Without it quil and the antivirus would undo each other on every launch. A failed download or a full disk leaves no marker.
+- **The check runs before any stop.** `restartDaemonCmd` and `restartDaemonForUpgrade` refuse while the old daemon still runs.
+- The download happens outside the apply lock, which counts as abandoned after 2 minutes.

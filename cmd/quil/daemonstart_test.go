@@ -34,6 +34,7 @@ func TestNewStartDeps_EveryEffectIsWired(t *testing.T) {
 
 func TestStartDaemon_UsesDecision_NormalPathReturnsItsPID(t *testing.T) {
 	t.Setenv("QUIL_HOME", shortHome(t))
+	stubDaemonBinary(t)
 	prev := startDepsFn
 	t.Cleanup(func() { startDepsFn = prev })
 	var got []string
@@ -53,6 +54,7 @@ func TestStartDaemon_UsesDecision_NormalPathReturnsItsPID(t *testing.T) {
 
 func TestStartDaemon_NoBreakaway_ExitsWithMessage(t *testing.T) {
 	t.Setenv("QUIL_HOME", shortHome(t))
+	stubDaemonBinary(t)
 	prev, prevExit := startDepsFn, exitFn
 	t.Cleanup(func() { startDepsFn, exitFn = prev, prevExit })
 	startDepsFn = func(string, string, string) winjob.StartDeps {

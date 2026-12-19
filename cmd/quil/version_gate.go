@@ -344,6 +344,11 @@ func restartDaemonForUpgrade() (*ipc.Client, error) {
 	if remoteMode() {
 		return nil, errRemoteMode
 	}
+	// Before the stop: with no binary to start, stopping would cost the user
+	// a daemon that still runs.
+	if err := requireDaemonBinary(findDaemonBinaryForUpgrade()); err != nil {
+		return nil, err
+	}
 	sockPath := config.SocketPath()
 	// verbose=true: this runs in the foreground before tea.NewProgram takes
 	// the terminal, and the escalation can spend 5+3+2 s across its tiers.

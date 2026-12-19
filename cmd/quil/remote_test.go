@@ -195,10 +195,11 @@ func TestStartDaemon_RemoteMode_ExitFnReturns_DoesNotProceed(t *testing.T) {
 // return added alongside it, a returning exitFn double falls through to
 // `pid := cmd.Process.Pid` two lines later — cmd.Process is nil after a
 // failed Start, so that fall-through is a nil-pointer panic, not merely a
-// misbehaviour. The daemon binary ("quild") is not present in the test
-// environment (no PATH entry, not alongside the test binary), so cmd.Start()
-// fails on its own without needing a fake binary or mocked exec.Command.
+// misbehaviour. The daemon binary on PATH is a file that is not a program
+// (stubDaemonBinary), so cmd.Start() fails on its own — a binary that is absent
+// altogether is refused earlier, by requireDaemonBinary.
 func TestStartDaemon_SpawnFailure_ExitFnReturns_DoesNotProceed(t *testing.T) {
+	stubDaemonBinary(t)
 	// Isolated data dir: real os.MkdirAll/os.OpenFile calls in the spawn path
 	// land here, never under the developer's real ~/.quil/.
 	quilDir := filepath.Join(t.TempDir(), "quilhome")

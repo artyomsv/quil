@@ -238,6 +238,7 @@ func handleDaemon() {
 
 	switch os.Args[2] {
 	case "start":
+		offerDaemonRepair()
 		pid := startDaemon(false)
 		if pid != 0 && !waitForDaemonReady(config.SocketPath(), pid) {
 			fmt.Fprintln(os.Stderr, "daemon did not come up — check the daemon log (see 'quil daemon status')")
@@ -332,7 +333,13 @@ func startDaemon(quiet bool) int {
 		os.Remove(sockPath)
 	}
 
-	quild := findDaemonBinary()
+	quild := findDaemonBinaryFn()
+	if err := requireDaemonBinary(quild); err != nil {
+		log.Printf("start daemon: no daemon binary (looked for %s)", quild)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		exitFn(1)
+		return -1 // unreachable in production; see the guard above for why
+	}
 	// Pin the daemon's CWD to its data dir so newly-spawned panes don't
 	// inherit the launcher's directory (which can vanish under the daemon).
 	// Pre-create the directory because exec.Cmd.Start chdir's *before* the
@@ -351,7 +358,7 @@ func startDaemon(quiet bool) int {
 		exitFn(1)
 		return -1 // unreachable in production; see the guard above for why
 	case err != nil:
-		fmt.Fprintf(os.Stderr, "failed to start daemon: %v\n", err)
+		fmt.Fprintf(os.Stderr, "failed to start daemon: %s\n", describeSpawnError(err, quild, runtime.GOOS))
 		exitFn(1)
 		return -1 // unreachable in production; see the guard above for why
 	}
@@ -499,6 +506,7 @@ func launchTUI() {
 		client, err = ipc.NewClient(sockPath)
 		if err != nil && cfg.Daemon.AutoStart {
 			log.Printf("daemon not reachable, auto-starting...")
+			offerDaemonRepair()
 			pid := startDaemon(true) // quiet — no stdout during TUI launch
 			if waitForDaemonReady(sockPath, pid) {
 				client, err = ipc.NewClient(sockPath)

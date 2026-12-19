@@ -5,6 +5,7 @@ When things go sideways, this is the first place to look.
 ## Table of contents
 
 - [The daemon won't start](#the-daemon-wont-start)
+- [Windows: the antivirus removed `quild.exe`](#windows-the-antivirus-removed-quildexe)
 - [Quil hangs, or tabs don't reopen after a restart](#quil-hangs-or-tabs-dont-reopen-after-a-restart)
 - [macOS: `zsh: killed quil` after upgrading](#macos-zsh-killed-quil-after-upgrading)
 - [macOS Terminal.app: the mouse does nothing in Quil](#macos-terminalapp-the-mouse-does-nothing-in-quil)
@@ -47,6 +48,26 @@ Symptoms: `quil` prints `cannot connect to daemon` and exits, or the TUI hangs o
    tail -100 ~/.quil/quild.log
    ```
    Common errors: socket binding failed (permission), workspace.json deserialize error (corrupted state).
+
+## Windows: the antivirus removed `quild.exe`
+
+Symptoms: all panes close at once, and `quil` then prints `quild.exe is missing`. Versions before this section was written print `exec: "quild": executable file not found in %PATH%` instead.
+
+An antivirus can flag `quild.exe` by mistake and move it to quarantine. Your tabs are safe: they are stored in `%USERPROFILE%\.quil`, not in the program file.
+
+1. **See what was removed.** Open Windows Security → Virus & threat protection → Protection history and look for `quild.exe`.
+
+2. **Run `quil`.** If an update is waiting, accept it: it brings a new `quild.exe`. Otherwise Quil offers to download the version you already run. Answer `y`. Both files are checked against the official release before they are installed.
+
+3. **If the file disappears again,** Quil stops offering for 24 hours, so that it does not fight your antivirus. Report the false alarm to Microsoft at <https://www.microsoft.com/wdsi/filesubmission>.
+
+To check a file yourself, download the Windows zip and `checksums.txt` from the [releases page](https://github.com/artyomsv/quil/releases) and compare the zip's hash with its line in that file:
+
+```powershell
+Get-FileHash .\quil_<version>_windows_amd64.zip -Algorithm SHA256
+```
+
+If the hashes differ, do not run the file.
 
 ## macOS: `zsh: killed quil` after upgrading
 

@@ -716,6 +716,8 @@ type Model struct {
 	pendingOverlayAsk  map[string]overlayAsk  // tabID → the tool + folder createOverlay asked for; becomes tab.overlayAskedCWD only when that overlay arrives
 	dialog             dialogScreen           // active dialog screen
 	dialogCursor       int                    // highlighted item in dialog
+	listFilter         listFilter             // the one "/" filter every long list shares (listfilter.go)
+	listFilterOwner    string                 // the scope (listFilterScope) the filter was last seen under
 	shortcutsCursor    int                    // scroll position in the Shortcuts list
 	shortcutsScroll    int                    // window origin for the Shortcuts list
 	notifyScroll       int                    // window origin for the F1 → Settings → Notifications list
@@ -1909,6 +1911,14 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 			return
 		}
 		changed := mm.normalizeTabScrollAnchor()
+		// The list filter shares the choke point too: it belongs to whichever
+		// list has the keyboard, and a dialog closing, Tab moving to another
+		// field or one dialog replacing another each take the keyboard away
+		// without passing through any one handler. One string compare when
+		// nothing moved.
+		if mm.syncListFilterScope() {
+			changed = true
+		}
 		if mm.openHeldPluginDialog() {
 			changed = true
 			retCmd = tea.Batch(retCmd, tea.ClearScreen)
@@ -3263,6 +3273,12 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
+		// A list filter being typed owns the paste, ahead of every other
+		// route: it is only ever "typing" while its list has the keyboard.
+		if spent, cmd := m.pasteIntoListFilter(msg.Content); spent {
+			m.cancelSequence()
+			return m, cmd
+		}
 		if m.templatePaste(msg.Content) {
 			m.cancelSequence()
 			return m, nil
@@ -6503,6 +6519,27 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Sidebar focused: route keys to notification center
 	if seqAction == "" && m.sidebarFocused && m.notifications.visible {
+		// The list filter gets the key first: its Esc clears the filter, and
+		// only an Esc with no filter unfocuses the sidebar. The centre is told
+		// after every key, since "/" alone changes what its hints row shows.
+		spent := m.filterKey(msg, (*Model).snapNotificationFilter)
+		m.syncNotificationFilter()
+		if spent {
+			return m, nil
+		}
+		if m.listFilter.query != "" {
+			switch key {
+			case "D":
+				// Dismiss-all reaches every card, including the ones the
+				// filter is hiding. Not while the user is looking at a part.
+				return m, nil
+			case "d", "enter":
+				// Nothing matched: there is no card on screen to act on.
+				if m.notifications.SelectedEvent() == nil {
+					return m, nil
+				}
+			}
+		}
 		return m.handleNotificationKey(key)
 	}
 

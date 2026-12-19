@@ -773,7 +773,16 @@ func (m Model) dispatchDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // window of ~30 rows, so navigation that does not move the window can only walk
 // off-screen.
 func (m Model) handleCommandHistoryKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The filter gets the key first, and only while there is a list to
+	// narrow: its Esc clears the filter, and only an Esc with no filter closes
+	// the modal.
+	if m.historyListShown() && m.filterKey(msg, (*Model).snapHistoryCursor) {
+		return m, nil
+	}
 	last := len(m.history.entries) - 1
+	// The entries as the filter leaves them. The cursor stays a source index,
+	// so Enter reads entries[cursor] exactly as it did.
+	view := m.historyView()
 	// A page is the visible window minus one row of overlap, so the row the
 	// user was reading stays on screen and gives them their bearings.
 	page := m.historyVisibleRows() - 1
@@ -794,32 +803,27 @@ func (m Model) handleCommandHistoryKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 		}
 		return m, nil
 	case "up", "k":
-		m.history.cursor--
+		m.history.cursor = moveInView(view, m.history.cursor, -1)
 	case "down", "j":
-		m.history.cursor++
+		m.history.cursor = moveInView(view, m.history.cursor, 1)
 	case "pgup":
-		m.history.cursor -= page
+		m.history.cursor = moveInView(view, m.history.cursor, -page)
 	case "pgdown":
-		m.history.cursor += page
+		m.history.cursor = moveInView(view, m.history.cursor, page)
 	case "home":
-		m.history.cursor = 0
+		m.history.cursor = edgeInView(view, m.history.cursor, false)
 	case "end":
-		m.history.cursor = last
+		m.history.cursor = edgeInView(view, m.history.cursor, true)
 	case "enter":
-		if m.history.supported && m.history.cursor >= 0 && m.history.cursor <= last {
+		// posInView also refuses a filter that matches nothing: the cursor is
+		// then on an entry that is not on screen.
+		if m.history.supported && m.history.cursor >= 0 && m.history.cursor <= last &&
+			posInView(view, m.history.cursor) >= 0 {
 			return m, m.requestHistoryEntry(m.history.paneID, m.history.entries[m.history.cursor].TsMs)
 		}
 		return m, nil
 	default:
 		return m, nil
-	}
-	// Clamp once, here, rather than per branch — a page jump near either end
-	// lands past the list by design and is expected to stop at it.
-	if m.history.cursor > last {
-		m.history.cursor = last
-	}
-	if m.history.cursor < 0 {
-		m.history.cursor = 0
 	}
 	m.syncHistoryScroll()
 	return m, nil
@@ -1014,19 +1018,31 @@ func (m Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// The list filter gets the key first (never in edit mode, which returned
+	// above: there "/" is ordinary input). Its Esc clears the filter, and
+	// only an Esc with no filter goes back to About.
+	if m.filterKey(msg, (*Model).snapDialogCursor) {
+		return m, nil
+	}
+	// The rows as the filter leaves them; dialogCursor stays a source index.
+	view := m.dialogListView()
+
 	switch key {
 	case "esc":
 		m.dialog = dialogAbout
 		m.dialogCursor = 0
 	case "up", "k":
-		if m.dialogCursor > 0 {
-			m.dialogCursor--
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, -1)
 	case "down", "j":
-		if m.dialogCursor < len(fields)-1 {
-			m.dialogCursor++
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 	case "enter", " ":
+		// A filter that matches nothing leaves the cursor on a row that is
+		// not on screen; Enter must not act on it.
+		if posInView(view, m.dialogCursor) < 0 {
+			return m, nil
+		}
+		// The pick is made: back to the whole list, cursor on the chosen row.
+		m.listFilter.reset()
 		f := fields[m.dialogCursor]
 		switch {
 		case f.templateSettings:
@@ -1062,7 +1078,13 @@ func (m Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleShortcutsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	total := len(shortcutsList(&m))
+	// The filter gets the key first: its Esc clears the filter, and only an
+	// Esc with no filter goes back to About.
+	if m.filterKey(msg, (*Model).snapShortcutsCursor) {
+		return m, nil
+	}
+	// The rows as the filter leaves them; the cursor stays a source index.
+	view := m.shortcutsView()
 	page := m.shortcutsVisibleRows()
 	switch msg.String() {
 	case "esc":
@@ -1076,35 +1098,45 @@ func (m Model) handleShortcutsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// are outside the narrow one entirely, so nothing repaints them.
 		return m, tea.ClearScreen
 	case "up", "k", "ctrl+p":
-		if m.shortcutsCursor > 0 {
-			m.shortcutsCursor--
-		}
+		m.shortcutsCursor = moveInView(view, m.shortcutsCursor, -1)
 		m.syncShortcutsScroll()
 	case "down", "j", "ctrl+n":
-		if m.shortcutsCursor < total-1 {
-			m.shortcutsCursor++
-		}
+		m.shortcutsCursor = moveInView(view, m.shortcutsCursor, 1)
 		m.syncShortcutsScroll()
 	case "pgup":
-		m.shortcutsCursor -= page
-		if m.shortcutsCursor < 0 {
-			m.shortcutsCursor = 0
-		}
+		m.shortcutsCursor = moveInView(view, m.shortcutsCursor, -page)
 		m.syncShortcutsScroll()
 	case "pgdown":
-		m.shortcutsCursor += page
-		if m.shortcutsCursor > total-1 {
-			m.shortcutsCursor = total - 1
-		}
+		m.shortcutsCursor = moveInView(view, m.shortcutsCursor, page)
 		m.syncShortcutsScroll()
 	case "home", "g":
-		m.shortcutsCursor = 0
+		m.shortcutsCursor = edgeInView(view, m.shortcutsCursor, false)
 		m.syncShortcutsScroll()
 	case "end", "G":
-		m.shortcutsCursor = total - 1
+		m.shortcutsCursor = edgeInView(view, m.shortcutsCursor, true)
 		m.syncShortcutsScroll()
 	}
 	return m, nil
+}
+
+// shortcutsView is the shortcut rows that match the shared filter
+// (listfilter.go), as source indices into shortcutsList. A row is matched on
+// its description first and its chord second, so typing what a key DOES ranks
+// ahead of typing a letter that happens to be in a chord.
+func (m Model) shortcutsView() []int {
+	list := shortcutsList(&m)
+	return filterIndices(len(list), m.filterQueryFor(scopeShortcuts), func(i int) string {
+		return list[i].desc + " " + list[i].key
+	})
+}
+
+// snapShortcutsCursor puts the cursor on a row the filter still shows.
+func (m *Model) snapShortcutsCursor(changed bool) {
+	m.shortcutsCursor = snapToView(m.shortcutsView(), m.shortcutsCursor, changed)
+	if changed {
+		m.shortcutsScroll = 0
+	}
+	m.syncShortcutsScroll()
 }
 
 func (m Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1506,6 +1538,13 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // for the highlighted repo, running whichever tool opened the picker
 // (m.repoPickPlugin); Esc cancels.
 func (m Model) handleGitRepoPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list filter gets the key first: its Esc clears the filter, and only
+	// an Esc with no filter cancels the picker.
+	if m.filterKey(msg, (*Model).snapDialogCursor) {
+		return m, nil
+	}
+	// The repos as the filter leaves them; dialogCursor stays a source index.
+	view := m.dialogListView()
 	key := msg.String()
 	switch key {
 	case "esc":
@@ -1514,17 +1553,14 @@ func (m Model) handleGitRepoPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.repoPickPlugin = ""
 		return m, tea.ClearScreen
 	case "up", "k":
-		if m.dialogCursor > 0 {
-			m.dialogCursor--
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, -1)
 		return m, nil
 	case "down", "j":
-		if m.dialogCursor < len(m.repoPickCandidates)-1 {
-			m.dialogCursor++
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		return m, nil
 	case "enter":
-		if m.dialogCursor >= len(m.repoPickCandidates) {
+		// posInView also refuses a filter that matches nothing.
+		if m.dialogCursor >= len(m.repoPickCandidates) || posInView(view, m.dialogCursor) < 0 {
 			return m, nil
 		}
 		repo := m.repoPickCandidates[m.dialogCursor]
@@ -1751,8 +1787,13 @@ func (m Model) renderSettingsDialog() string {
 	b.WriteString("\n\n")
 
 	fields := settingsFields()
-	start, end := historyWindow(len(fields), m.dialogCursor, 0, max(1, m.height-13))
-	for i := start; i < end; i++ {
+	// The rows as the list filter leaves them; dialogCursor is a source index.
+	view := m.dialogListView()
+	filtering := m.filterActiveFor(scopeSettings)
+	visible := max(1, m.height-13)
+	start, end := historyWindow(len(view), viewPos(view, m.dialogCursor), 0, visible)
+	for pos := start; pos < end; pos++ {
+		i := view[pos]
 		f := fields[i]
 		cursor := "  "
 		labelStyle := dialogLabelStyle
@@ -1771,6 +1812,10 @@ func (m Model) renderSettingsDialog() string {
 
 		b.WriteString(cursor + labelStyle.Render(f.label) + valRendered + "\n")
 	}
+	// Rows a filter hid are padded back, so narrowing the list does not
+	// resize the box.
+	settingsInner := dialogInnerWidth(m.width, dialogWidth)
+	writeFilterPad(&b, end-start, min(len(fields), visible), m.listFilter, filtering, "  ", settingsInner-2)
 
 	b.WriteByte('\n')
 	b.WriteString(dialogSubtle.Render("  Update check/auto-download apply on next daemon restart"))
@@ -1781,7 +1826,7 @@ func (m Model) renderSettingsDialog() string {
 	// dialog does not have.
 	b.WriteString(dialogSubtle.Render("  Scrollback depth applies on next launch"))
 	b.WriteByte('\n')
-	hint := "↑↓ navigate  Enter edit  Esc back"
+	hint := m.filterFooter(scopeSettings, "↑↓ navigate  Enter edit  / filter  Esc back", settingsInner)
 	b.WriteString(dialogSubtle.Render(hint))
 
 	return b.String()
@@ -1862,9 +1907,13 @@ func (m Model) shortcutsVisibleRows() int {
 
 // syncShortcutsScroll stores the origin shortcutsWindow would pick. Called
 // after every cursor move.
+//
+// The window is over the VIEW (shortcutsView): a filtered list scrolls over
+// the rows it shows.
 func (m *Model) syncShortcutsScroll() {
+	view := m.shortcutsView()
 	m.shortcutsScroll, _ = historyWindow(
-		len(shortcutsList(m)), m.shortcutsCursor, m.shortcutsScroll, m.shortcutsVisibleRows())
+		len(view), viewPos(view, m.shortcutsCursor), m.shortcutsScroll, m.shortcutsVisibleRows())
 }
 
 // renderShortcutsDialog draws one window of the shortcut list.
@@ -1884,7 +1933,9 @@ func (m Model) renderShortcutsDialog() string {
 	// the origin from the cursor and clamps to the end of a shrunken list, in
 	// that order, and render must not depend on Update having run — a
 	// WindowSizeMsg can change the row budget between them.
-	start, end := historyWindow(len(list), m.shortcutsCursor, m.shortcutsScroll, visible)
+	view := m.shortcutsView()
+	filtering := m.filterActiveFor(scopeShortcuts)
+	start, end := historyWindow(len(view), viewPos(view, m.shortcutsCursor), m.shortcutsScroll, visible)
 
 	b.WriteString(dialogTitle.Render("Shortcuts"))
 	b.WriteString("\n\n")
@@ -1892,7 +1943,9 @@ func (m Model) renderShortcutsDialog() string {
 	desc := m.shortcutsDescWidth()
 	full := m.shortcutsFullRowWidth()
 	indent := strings.Repeat(" ", shortcutsRowIndent)
-	for i, s := range list[start:end] {
+	for pos := start; pos < end; pos++ {
+		src := view[pos]
+		s := list[src]
 		// The cursor row is marked "> ", the way the About menu, the palette
 		// and every other list in Quil mark theirs. Without it the arrow keys
 		// had no visible effect at all until the cursor reached the window's
@@ -1904,7 +1957,7 @@ func (m Model) renderShortcutsDialog() string {
 		// would push the cursor row's key column out of line with every other
 		// row's and overflow the width budget the truncations below spend.
 		lead := indent
-		if start+i == m.shortcutsCursor {
+		if src == m.shortcutsCursor {
 			// padOrTrunc, not truncateToWidth: that helper cuts but never PADS,
 			// so it holds the key column in line only because "> " happens to
 			// be exactly shortcutsRowIndent cells wide today. Raise the
@@ -1940,7 +1993,7 @@ func (m Model) renderShortcutsDialog() string {
 		// and the marker already says which row it is. Same pairing the About
 		// menu uses (marker + dialogSelected).
 		valStyle := dialogValStyle
-		if start+i == m.shortcutsCursor {
+		if src == m.shortcutsCursor {
 			valStyle = dialogSelected
 		}
 		b.WriteString(fmt.Sprintf("%s%s%s\n",
@@ -1948,15 +2001,35 @@ func (m Model) renderShortcutsDialog() string {
 			dialogKeyStyle.Render(truncateToWidth(s.key, dialogKeyColWidth)),
 			valStyle.Render(truncateToWidth(s.desc, desc))))
 	}
+	// Rows a filter hid are padded back, so narrowing the list does not resize
+	// the box; the first of them says so when the query matched nothing.
+	height := len(list)
+	if height > visible {
+		height = visible
+	}
+	for n := end - start; n < height; n++ {
+		if n == 0 && filtering && m.listFilter.query != "" {
+			b.WriteString(indent + dialogSubtle.Render(filterNotFound(m.listFilter.query, full)))
+		}
+		b.WriteByte('\n')
+	}
 
 	b.WriteByte('\n')
 	inner := dialogInnerWidth(m.width, shortcutsDialogWidth)
-	footer := "Esc back"
+	if filtering {
+		footer := m.listFilter.line(inner)
+		if len(view) > 0 {
+			footer += fmt.Sprintf(" · %d/%d", viewPos(view, m.shortcutsCursor)+1, len(view))
+		}
+		b.WriteString(dialogSubtle.Render(truncateToWidth(footer, inner)))
+		return b.String()
+	}
+	footer := "/ filter · Esc back"
 	// Say so when there is more, and where you are — otherwise a clipped list
 	// is indistinguishable from a complete one, which is the state this dialog
 	// was already in.
 	if len(list) > visible {
-		footer = fmt.Sprintf("↑↓ scroll · %d-%d of %d · Esc back", start+1, end, len(list))
+		footer = fmt.Sprintf("↑↓ scroll · / filter · %d-%d of %d · Esc back", start+1, end, len(list))
 		if lipgloss.Width(footer) > inner {
 			// A shorter FORM rather than a cut, because the tail is the half
 			// that says how to leave. At minTermWidth the full one is a cell
@@ -2311,7 +2384,9 @@ func (m Model) renderGitRepoPickDialog() string {
 
 	// gitRepoPickWidth - 4: 2 for cursor marker, 2 for dialog border padding.
 	const pickMaxWidth = gitRepoPickWidth - 4
-	for i, repo := range m.repoPickCandidates {
+	view := m.dialogListView()
+	for _, i := range view {
+		repo := m.repoPickCandidates[i]
 		cursor := "  "
 		style := dialogNormal
 		if i == m.dialogCursor {
@@ -2320,9 +2395,11 @@ func (m Model) renderGitRepoPickDialog() string {
 		}
 		b.WriteString(cursor + style.Render(leftTruncPath(repo, pickMaxWidth)) + "\n")
 	}
+	writeFilterPad(&b, len(view), len(m.repoPickCandidates), m.listFilter,
+		m.filterActiveFor(scopeGitRepoPick), "  ", pickMaxWidth)
 
 	b.WriteByte('\n')
-	b.WriteString(dialogSubtle.Render("Enter open · Esc cancel"))
+	b.WriteString(dialogSubtle.Render(m.filterFooter(scopeGitRepoPick, "Enter open · / filter · Esc cancel", pickMaxWidth)))
 
 	return b.String()
 }
@@ -2444,6 +2521,16 @@ func sortPluginsAvailableFirst(plugins []*plugin.PanePlugin, avail func(*plugin.
 func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	// The list filter gets the key first on the three list steps (the
+	// placement step has three fixed rows and no scope). Its Esc clears the
+	// filter, and only an Esc with no filter steps back.
+	if m.listFilterScope() != "" && m.filterKey(msg, (*Model).snapDialogCursor) {
+		return m, nil
+	}
+	// The step's rows as the filter leaves them. dialogCursor stays a source
+	// index, so handleCreatePaneSelect reads it exactly as it did.
+	view := m.dialogListView()
+
 	switch key {
 	case "esc":
 		if m.createPaneStep > 0 {
@@ -2476,24 +2563,28 @@ func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "up", "k":
-		if m.dialogCursor > 0 {
-			m.dialogCursor--
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, -1)
 		return m, nil
 
 	case "down", "j":
-		items := m.createPaneItemCount()
-		if m.dialogCursor < items-1 {
-			m.dialogCursor++
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		return m, nil
 
 	case "enter":
+		// A filter that matches nothing leaves the cursor on a row that is
+		// not on screen; Enter must not select it.
+		if posInView(view, m.dialogCursor) < 0 {
+			return m, nil
+		}
+		// The pick is made. Dropped here rather than left to the scope check:
+		// the next step is a different list and must open unfiltered.
+		m.listFilter.reset()
 		return m.handleCreatePaneSelect()
 
 	case "delete", "backspace":
-		// Delete saved instance from the list (step 2, cursor > 0)
-		if m.createPaneStep == 2 && m.dialogCursor > 0 {
+		// Delete saved instance from the list (step 2, cursor > 0). Never for
+		// a row the filter is not showing.
+		if m.createPaneStep == 2 && m.dialogCursor > 0 && posInView(view, m.dialogCursor) >= 0 {
 			instances := m.instanceStore[m.selectedPlugin]
 			idx := m.dialogCursor - 1
 			if idx < len(instances) {
@@ -3197,6 +3288,12 @@ func (m Model) renderCreatePaneDialog() string {
 	var b strings.Builder
 
 	cats := m.createPaneCategories()
+	// The step's rows as the list filter leaves them (source indices), and
+	// the text budget of the box they are drawn in.
+	view := m.dialogListView()
+	filterScope := m.listFilterScope()
+	filtering := filterScope != "" && m.filterActiveFor(filterScope)
+	inner := dialogInnerWidth(m.width, dialogWidth)
 
 	switch m.createPaneStep {
 	case 0:
@@ -3204,7 +3301,8 @@ func (m Model) renderCreatePaneDialog() string {
 		b.WriteString(dialogTitle.Render("New Pane"))
 		b.WriteString("\n\n")
 
-		for i, cat := range cats {
+		for _, i := range view {
+			cat := cats[i]
 			cursor := "  "
 			style := dialogNormal
 			if i == m.dialogCursor {
@@ -3213,13 +3311,14 @@ func (m Model) renderCreatePaneDialog() string {
 			}
 			b.WriteString(cursor + style.Render(cat.label) + "\n")
 		}
+		writeFilterPad(&b, len(view), len(cats), m.listFilter, filtering, "  ", inner-2)
 
 		if len(cats) == 0 {
 			b.WriteString("  " + dialogSubtle.Render("No plugins available") + "\n")
 		}
 
 		b.WriteByte('\n')
-		b.WriteString(dialogSubtle.Render("Esc cancel"))
+		b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "/ filter  Esc cancel", inner)))
 
 	case 1:
 		// Step 1: Select plugin within category
@@ -3230,7 +3329,8 @@ func (m Model) renderCreatePaneDialog() string {
 
 			cursorOnUnavailable := false
 			availDest := m.createPaneDialogDest()
-			for i, p := range cat.plugins {
+			for _, i := range view {
+				p := cat.plugins[i]
 				cursor := "  "
 				selected := i == m.dialogCursor
 				var line string
@@ -3259,12 +3359,13 @@ func (m Model) renderCreatePaneDialog() string {
 				}
 				b.WriteString(cursor + line + "\n")
 			}
+			writeFilterPad(&b, len(view), len(cat.plugins), m.listFilter, filtering, "  ", inner-2)
 
 			b.WriteByte('\n')
 			if cursorOnUnavailable {
 				b.WriteString(dialogErrorStyle.Render("Not installed — install it (link above), then restart") + "\n")
 			}
-			b.WriteString(dialogSubtle.Render("Esc back"))
+			b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "/ filter  Esc back", inner)))
 		}
 
 	case 2:
@@ -3279,19 +3380,25 @@ func (m Model) renderCreatePaneDialog() string {
 
 		instances := m.instanceStore[m.selectedPlugin]
 
-		// First item: "+ New"
-		cursor := "  "
-		style := dialogNormal
-		if m.dialogCursor == 0 {
-			cursor = "> "
-			style = dialogSelected
-		}
-		b.WriteString(cursor + style.Render("+ New Connection") + "\n")
-
-		// Saved instances
-		for i, inst := range instances {
-			cursor = "  "
-			style = dialogNormal
+		// Rows in the filter's order: source index 0 is "+ New" (hidden while
+		// a query is set), index i+1 is saved instance i.
+		for _, row := range view {
+			cursor := "  "
+			style := dialogNormal
+			if row == 0 {
+				// First item: "+ New"
+				if m.dialogCursor == 0 {
+					cursor = "> "
+					style = dialogSelected
+				}
+				b.WriteString(cursor + style.Render("+ New Connection") + "\n")
+				continue
+			}
+			i := row - 1
+			if i >= len(instances) {
+				continue
+			}
+			inst := instances[i]
 			if i+1 == m.dialogCursor {
 				cursor = "> "
 				style = dialogSelected
@@ -3305,9 +3412,10 @@ func (m Model) renderCreatePaneDialog() string {
 			}
 			b.WriteString(cursor + line + "\n")
 		}
+		writeFilterPad(&b, len(view), len(instances)+1, m.listFilter, filtering, "  ", inner-2)
 
 		b.WriteByte('\n')
-		b.WriteString(dialogSubtle.Render("Enter select  Del remove  Esc back"))
+		b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "Enter select  Del remove  / filter  Esc back", inner)))
 
 	case 3:
 		// Step 3: Select split direction
@@ -3526,8 +3634,16 @@ func (m Model) renderInstanceFormDialog() string {
 // --- Plugins management dialog ---
 
 func (m Model) handlePluginsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list filter gets the key first: its Esc clears the filter, and only
+	// an Esc with no filter goes back to About.
+	if m.filterKey(msg, (*Model).snapDialogCursor) {
+		return m, nil
+	}
 	allPlugins := m.sortedPlugins()
-	totalItems := len(allPlugins) + 2 // plugins + Reload + Reset
+	// The plugins plus the two buttons (Reload, Reset) as the filter leaves
+	// them; dialogCursor stays a source index, so the button arithmetic below
+	// is unchanged.
+	view := m.dialogListView()
 
 	switch msg.String() {
 	case "esc":
@@ -3536,18 +3652,19 @@ func (m Model) handlePluginsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "up", "k":
-		if m.dialogCursor > 0 {
-			m.dialogCursor--
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, -1)
 		return m, nil
 
 	case "down", "j":
-		if m.dialogCursor < totalItems-1 {
-			m.dialogCursor++
-		}
+		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		return m, nil
 
 	case "enter":
+		// A filter that matches nothing leaves the cursor on a row that is
+		// not on screen; Enter must not act on it.
+		if posInView(view, m.dialogCursor) < 0 {
+			return m, nil
+		}
 		if m.dialogCursor < len(allPlugins) {
 			// Open TOML editor for selected plugin
 			p := allPlugins[m.dialogCursor]
@@ -3643,8 +3760,18 @@ func (m Model) renderPluginsDialog() string {
 	// with every test still green.
 	availDest := m.activeDest()
 
-	// Plugin list (selectable — Enter opens editor)
-	for i, p := range allPlugins {
+	// Plugin list (selectable — Enter opens editor), as the list filter leaves
+	// it. The view also holds the two button rows, which are drawn below.
+	view := m.dialogListView()
+	filtering := m.filterActiveFor(scopePlugins)
+	pluginsInner := dialogInnerWidth(m.width, dialogWidth)
+	shown := 0
+	for _, i := range view {
+		if i >= len(allPlugins) {
+			continue
+		}
+		shown++
+		p := allPlugins[i]
 		cursor := "  "
 		style := dialogNormal
 		if i == m.dialogCursor {
@@ -3665,12 +3792,20 @@ func (m Model) renderPluginsDialog() string {
 		}
 		b.WriteString(fmt.Sprintf("%s%s  %s  %s%s\n", cursor, name, cat, avail, label))
 	}
+	// Rows a filter hid are padded back, so narrowing the list does not
+	// resize the box.
+	writeFilterPad(&b, shown, len(allPlugins), m.listFilter, filtering, "  ", pluginsInner-2)
 
-	// Action buttons
+	// Action buttons. Hidden while a query is set — a button is not a plugin
+	// to search for — with their two rows kept, for the same height reason.
 	b.WriteByte('\n')
 	btnLabels := []string{"Reload Plugins", "Restore Missing Defaults"}
 	for i, label := range btnLabels {
 		btnIdx := len(allPlugins) + i
+		if posInView(view, btnIdx) < 0 {
+			b.WriteByte('\n')
+			continue
+		}
 		cursor := "  "
 		style := dialogNormal
 		if btnIdx == m.dialogCursor {
@@ -3681,7 +3816,7 @@ func (m Model) renderPluginsDialog() string {
 	}
 
 	b.WriteByte('\n')
-	b.WriteString(dialogSubtle.Render("Enter edit/action  Esc back"))
+	b.WriteString(dialogSubtle.Render(m.filterFooter(scopePlugins, "Enter edit/action  / filter  Esc back", pluginsInner)))
 
 	return b.String()
 }
@@ -4358,11 +4493,14 @@ func (m *Model) applyBrowseListing(resolved string, entries []ipc.BrowseEntry, s
 		for i, name := range listing {
 			if name == selectName {
 				m.cwdBrowseCursor = i
-				m.adjustBrowseScroll()
 				break
 			}
 		}
 	}
+	// A filter can still be set when a listing lands (a pre-fill answer, or
+	// the level a typed separator just descended into): the cursor must be on
+	// a row the filter shows, and the scroll counts those rows.
+	m.snapBrowseCursor(false)
 }
 
 // browserVisibleRows is the height of the directory browser viewport.
@@ -4387,19 +4525,6 @@ const maxRepoCandidates = 10
 // the repo list it has no scroll machinery; "Default context" is always
 // available, so an overflowing kubeconfig still spawns a usable pane.
 const maxKubeContexts = 50
-
-// adjustBrowseScroll keeps the cursor inside the visible window.
-func (m *Model) adjustBrowseScroll() {
-	if m.cwdBrowseCursor < m.cwdBrowseScroll {
-		m.cwdBrowseScroll = m.cwdBrowseCursor
-	}
-	if m.cwdBrowseCursor >= m.cwdBrowseScroll+browserVisibleRows {
-		m.cwdBrowseScroll = m.cwdBrowseCursor - browserVisibleRows + 1
-	}
-	if m.cwdBrowseScroll < 0 {
-		m.cwdBrowseScroll = 0
-	}
-}
 
 // enforceToggleGroups applies the mutual-exclusion invariant to `states`:
 // within each non-empty Group, at most one member may be true. When a
@@ -4605,6 +4730,31 @@ func (m Model) handleCreatePaneSetupKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		return m.handleSetupWorktreeKey(p, key)
 	}
 
+	// The list filter gets first refusal on the three list fields, after the
+	// pre-checks above (the detail panel's Esc is its own) and BEFORE the
+	// shared Esc branch below, which returns unconditionally: the first Esc
+	// clears a filter, and only an Esc with no filter backs out of the dialog.
+	// The sub-handlers take the key as a string, so this is the last point
+	// that still holds the typed text.
+	switch kind {
+	case "cwd":
+		if pick, _ := m.activeCWDPick(); len(pick) > 0 {
+			if m.filterKey(msg, (*Model).snapPickCursor) {
+				return m, nil
+			}
+		} else if spent, cmd := m.dirBrowseFilterKey(msg, setupBrowseOps(p)); spent {
+			return m, cmd
+		}
+	case "kube":
+		if m.filterKey(msg, (*Model).snapKubeCursor) {
+			return m, nil
+		}
+	case "session":
+		if !m.sessionDetail.open && m.filterKey(msg, (*Model).snapSessionCursor) {
+			return m, nil
+		}
+	}
+
 	// Esc and Tab/Shift+Tab work the same regardless of which field is focused.
 	switch key {
 	case "esc":
@@ -4780,7 +4930,9 @@ func (m *Model) onSetupFieldFocused(p *plugin.PanePlugin) tea.Cmd {
 // kube field. Enter on a row another live pane already holds is refused — the
 // cursor still lands there so the footer can explain why.
 func (m Model) handleSetupSessionKey(p *plugin.PanePlugin, key string) (tea.Model, tea.Cmd) {
-	last := m.sessionRowCount() - 1
+	// The rows as the filter leaves them. The cursor stays a source index, so
+	// commitSessionSelection and the detail panel read it unchanged.
+	view := m.sessionView()
 	// Paging matters more here than in the directory browser: a long-lived
 	// project can hold 200 sessions, and arrow-only navigation would cost 200
 	// keypresses to reach the oldest.
@@ -4791,12 +4943,6 @@ func (m Model) handleSetupSessionKey(p *plugin.PanePlugin, key string) (tea.Mode
 	// session. ensureSessionDetail is a no-op when the row has not changed, so
 	// a clamped move at either end costs nothing.
 	move := func(to int) (tea.Model, tea.Cmd) {
-		if to < 0 {
-			to = 0
-		}
-		if to > last {
-			to = last
-		}
 		m.sessionCursor = to
 		m.adjustSessionScroll()
 		if m.sessionDetail.open {
@@ -4811,28 +4957,36 @@ func (m Model) handleSetupSessionKey(p *plugin.PanePlugin, key string) (tea.Mode
 			m.closeSessionDetail()
 			return m, nil
 		}
+		// A filter that matches nothing leaves the cursor on a row that is
+		// not on screen; there is nothing to show details of.
+		if posInView(view, m.sessionCursor) < 0 {
+			return m, nil
+		}
 		m.sessionDetail.open = true
 		return m, m.ensureSessionDetail()
 
 	case "up", "k":
-		return move(m.sessionCursor - 1)
+		return move(moveInView(view, m.sessionCursor, -1))
 
 	case "down", "j":
-		return move(m.sessionCursor + 1)
+		return move(moveInView(view, m.sessionCursor, 1))
 
 	case "pgup":
-		return move(m.sessionCursor - page)
+		return move(moveInView(view, m.sessionCursor, -page))
 
 	case "pgdown":
-		return move(m.sessionCursor + page)
+		return move(moveInView(view, m.sessionCursor, page))
 
 	case "home":
-		return move(0)
+		return move(edgeInView(view, m.sessionCursor, false))
 
 	case "end":
-		return move(last)
+		return move(edgeInView(view, m.sessionCursor, true))
 
 	case "enter":
+		if posInView(view, m.sessionCursor) < 0 {
+			return m, nil
+		}
 		if !m.commitSessionSelection() {
 			return m, nil
 		}
@@ -4848,105 +5002,7 @@ func (m Model) handleSetupCWDKey(p *plugin.PanePlugin, key string) (tea.Model, t
 	if pick, _ := m.activeCWDPick(); len(pick) > 0 {
 		return m.handleSetupPickKey(p, key)
 	}
-	if len(m.cwdBrowseEntries) == 0 {
-		switch key {
-		case "enter":
-			// Browser failed to load — Enter still submits using empty
-			// selectedCWD.
-			return m.submitSetupDialog(p)
-		case "ctrl+v":
-			// Falls through to the paste branch below. There is nothing to
-			// navigate, but a pasted path can still get the browser somewhere —
-			// and after a pre-fill chain that failed on every candidate it is
-			// the only way out of an empty listing.
-		default:
-			return m, nil
-		}
-	}
-
-	switch key {
-	case "up", "k":
-		if m.cwdBrowseCursor > 0 {
-			m.cwdBrowseCursor--
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "down", "j":
-		if m.cwdBrowseCursor < len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor++
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "pgup":
-		m.cwdBrowseCursor -= browserVisibleRows
-		if m.cwdBrowseCursor < 0 {
-			m.cwdBrowseCursor = 0
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "pgdown":
-		m.cwdBrowseCursor += browserVisibleRows
-		if m.cwdBrowseCursor > len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "home":
-		m.cwdBrowseCursor = 0
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "end":
-		m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "enter", "right", "l":
-		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
-		switch {
-		case entry == "..":
-			return m, m.browseUp()
-		case m.cwdBrowseDir == "":
-			// Root list: every row is already a full root path, so it is asked
-			// about directly rather than joined onto anything.
-			return m, m.browseTo(entry, "", "")
-		default:
-			// Child, not a join. The daemon joins with its own separator — see
-			// BrowseDirReqPayload — so a Windows TUI against a Linux daemon
-			// cannot ask for a path shaped like its own filesystem.
-			return m, m.browseTo(m.cwdBrowseDir, entry, "")
-		}
-
-	case "backspace", "left", "h":
-		return m, m.browseUp()
-
-	case "ctrl+v":
-		// Through the clipboardReadText seam, like the pane paste path: the
-		// real reader touches the OS clipboard, which no test can rely on.
-		text, err := clipboardReadText()
-		if err != nil {
-			log.Printf("setup dialog: clipboard read: %v", err)
-			m.cwdInputError = fmt.Sprintf("clipboard: %v", err)
-			return m, nil
-		}
-		// sanitizePastedPath is the whole of the client-side cleaning: trim,
-		// unquote (Windows "Copy as path" wraps in double quotes), and strip
-		// control bytes so a clipboard payload cannot inject escapes into the
-		// error line. Everything else the old path did here — ~ expansion, Abs,
-		// and the existence check — is the DAEMON's answer to give: statting
-		// locally is what made a perfectly valid remote path unpasteable, and
-		// the response's Error reports a bad path honestly.
-		path := sanitizePastedPath(text)
-		if path == "" {
-			return m, nil
-		}
-		return m, m.browseTo(path, "", "")
-	}
-	return m, nil
+	return m.handleDirBrowseKey(key, setupBrowseOps(p))
 }
 
 // activeCWDPick returns the pick list currently offered by the CWD field and
@@ -4968,35 +5024,40 @@ func (m Model) activeCWDPick() (pick []string, isRecent bool) {
 // cwdBrowseDir, unless a worktree is also chosen — see setupSpawnDir).
 func (m Model) handleSetupPickKey(p *plugin.PanePlugin, key string) (tea.Model, tea.Cmd) {
 	pick, _ := m.activeCWDPick()
-	rows := len(pick) + 1 // +1 for Browse…
+	// Rows are the candidates plus one trailing "Browse…" (index len(pick)),
+	// as the filter leaves them. The cursor stays a source index.
+	view := m.pickView()
 
-	// syncSelection keeps cwdBrowseDir aligned with the highlighted candidate
-	// row. Not called when the cursor is on the "Browse…" row. Routed through
+	// move keeps cwdBrowseDir aligned with the highlighted candidate row. Not
+	// synced when the cursor is on the "Browse…" row. Routed through
 	// onSetupCWDChanged, not a bare assignment: previewing a different
 	// candidate is exactly "the browsed directory moved", and a worktree
 	// chosen for the PREVIOUS highlight must not survive onto this one.
-	syncSelection := func() {
-		if m.cwdBrowseCursor < len(pick) {
-			m.onSetupCWDChanged(pick[m.cwdBrowseCursor])
+	move := func(to int) {
+		if to == m.cwdBrowseCursor {
+			return
+		}
+		m.cwdBrowseCursor = to
+		if to < len(pick) {
+			m.onSetupCWDChanged(pick[to])
 		}
 	}
 
 	switch key {
 	case "up", "k":
-		if m.cwdBrowseCursor > 0 {
-			m.cwdBrowseCursor--
-			syncSelection()
-		}
+		move(moveInView(view, m.cwdBrowseCursor, -1))
 		return m, nil
 
 	case "down", "j":
-		if m.cwdBrowseCursor < rows-1 {
-			m.cwdBrowseCursor++
-			syncSelection()
-		}
+		move(moveInView(view, m.cwdBrowseCursor, 1))
 		return m, nil
 
 	case "enter":
+		// A filter that matches nothing leaves the cursor on a row that is
+		// not on screen; Enter must not open it.
+		if posInView(view, m.cwdBrowseCursor) < 0 {
+			return m, nil
+		}
 		if m.cwdBrowseCursor == len(pick) {
 			// Browse… — drop pick mode, fall back to the directory browser
 			// with its normal pre-fill chain.
@@ -5021,21 +5082,24 @@ func (m Model) handleSetupPickKey(p *plugin.PanePlugin, key string) (tea.Model, 
 // discovered contexts. kubeCursor is the row index; submitSetupDialog reads it
 // to inject --context.
 func (m Model) handleSetupKubeKey(p *plugin.PanePlugin, key string) (tea.Model, tea.Cmd) {
-	rows := len(m.kubeContexts) + 1 // +1 for the Default context row
+	// Rows as the filter leaves them. kubeCursor stays a source index — it IS
+	// the committed value submitSetupDialog reads.
+	view := m.kubeView()
 	switch key {
 	case "up", "k":
-		if m.kubeCursor > 0 {
-			m.kubeCursor--
-		}
+		m.kubeCursor = moveInView(view, m.kubeCursor, -1)
 		return m, nil
 
 	case "down", "j":
-		if m.kubeCursor < rows-1 {
-			m.kubeCursor++
-		}
+		m.kubeCursor = moveInView(view, m.kubeCursor, 1)
 		return m, nil
 
 	case "enter":
+		// A filter that matches nothing leaves the cursor on a context that is
+		// not on screen; submitting would launch with it unseen.
+		if posInView(view, m.kubeCursor) < 0 {
+			return m, nil
+		}
 		return m.submitSetupDialog(p)
 	}
 	return m, nil
@@ -5363,13 +5427,25 @@ func (m Model) renderSetupSessionField(focused bool) string {
 	maxWidth := m.setupTextWidth() - setupRowIndent
 	rows := m.sessionRowCount()
 	visible := m.sessionVisibleRows()
+	view := m.sessionView()
+	filtering := m.filterActiveFor(scopeSetupSession)
 	start := m.sessionScroll
+	if start > len(view) {
+		start = len(view)
+	}
 	end := start + visible
-	if end > rows {
-		end = rows
+	if end > len(view) {
+		end = len(view)
+	}
+	// The height the unfiltered list takes. Rows a filter hid are padded back
+	// below, so narrowing the list does not move [Continue].
+	height := rows
+	if height > visible {
+		height = visible
 	}
 
-	for i := start; i < end; i++ {
+	for pos := start; pos < end; pos++ {
+		i := view[pos]
 		text := "New session"
 		blocked := false
 		if s := m.sessionRowAt(i); s != nil {
@@ -5401,22 +5477,37 @@ func (m Model) renderSetupSessionField(focused bool) string {
 			b.WriteString("    " + dialogNormal.Render(text) + "\n")
 		}
 	}
+	for n := end - start; n < height; n++ {
+		if n == 0 && filtering && m.listFilter.query != "" {
+			b.WriteString("    " + dialogSubtle.Render(filterNotFound(m.listFilter.query, maxWidth)))
+		}
+		b.WriteString("\n")
+	}
 
-	// Footer: explain a blocked row when the cursor is on it, otherwise show
-	// position and keys.
+	// Footer: the filter while one is set; otherwise explain a blocked row
+	// when the cursor is on it, or show position and keys.
 	switch {
+	case filtering:
+		line := "    " + m.listFilter.line(maxWidth)
+		if pos := posInView(view, m.sessionCursor); pos >= 0 {
+			line += fmt.Sprintf("  %d/%d", pos+1, len(view))
+			if !m.sessionRowSelectable(m.sessionCursor) {
+				line += "  already open in another pane"
+			}
+		}
+		b.WriteString(m.renderSetupHint(line) + "\n")
 	case !m.sessionRowSelectable(m.sessionCursor):
 		b.WriteString(m.renderSetupHint("    Already open in another pane — close it first, or pick another") + "\n")
 	case len(m.sessionRows) == 0:
 		b.WriteString(dialogSubtle.Render("    (no earlier sessions for this folder)") + "\n")
 	case rows > visible:
-		hint := fmt.Sprintf("    %d/%d  ↑↓ PgUp/PgDn move  Enter select  i details", m.sessionCursor+1, rows)
+		hint := fmt.Sprintf("    %d/%d  ↑↓ PgUp/PgDn move  Enter select  i details  / filter", m.sessionCursor+1, rows)
 		if m.sessionTruncated {
 			hint += "  (older sessions not listed)"
 		}
 		b.WriteString(m.renderSetupHint(hint) + "\n")
 	default:
-		b.WriteString(m.renderSetupHint("    ↑↓ move  Enter select  i details") + "\n")
+		b.WriteString(m.renderSetupHint("    ↑↓ move  Enter select  i details  / filter") + "\n")
 	}
 	b.WriteString("\n")
 	return b.String()
@@ -6187,7 +6278,9 @@ func (m Model) renderCreatePaneSetupDialog() string {
 			// text area minus the 4-cell "  > " row prefix.
 			setupPickMaxWidth := m.setupTextWidth() - setupRowIndent
 			rows := len(pick) + 1 // +1 for Browse…
-			for i := 0; i < rows; i++ {
+			view := m.pickView()
+			filtering := focused && m.filterActiveFor(scopeSetupPick)
+			for _, i := range view {
 				var displayName string
 				if i < len(pick) {
 					displayName = leftTruncPath(pick[i], setupPickMaxWidth)
@@ -6222,96 +6315,29 @@ func (m Model) renderCreatePaneSetupDialog() string {
 					b.WriteString("    " + dialogNormal.Render(displayName) + "\n")
 				}
 			}
-			hint := "    ↑↓ move  Enter select  Browse… to type a path"
+			// Rows the filter hid are padded back, so narrowing the list never
+			// changes the dialog's height. The first of them says so when the
+			// query matched nothing.
+			for i := len(view); i < rows; i++ {
+				if i == 0 && filtering && m.listFilter.query != "" {
+					b.WriteString("    " + dialogSubtle.Render(filterNotFound(m.listFilter.query, setupPickMaxWidth)))
+				}
+				b.WriteString("\n")
+			}
+			hint := "    ↑↓ move  Enter select  / filter  Browse… to type a path"
 			if pickIsRecent {
-				hint = "    ↑↓ move  Enter open  Browse… for another folder"
+				hint = "    ↑↓ move  Enter open  / filter  Browse… for another folder"
+			}
+			if filtering {
+				hint = "    " + m.listFilter.line(setupPickMaxWidth)
 			}
 			b.WriteString(m.renderSetupHint(hint) + "\n")
 		} else {
-			// Listing window — always allocate `browserVisibleRows` lines so the
-			// dialog height stays stable across navigation.
-			entries := m.cwdBrowseEntries
-			visible := browserVisibleRows
-			start := m.cwdBrowseScroll
-			end := start + visible
-			if end > len(entries) {
-				end = len(entries)
-			}
-
-			for i := 0; i < visible; i++ {
-				idx := start + i
-				if idx >= len(entries) {
-					b.WriteString("\n")
-					continue
-				}
-				name := entries[idx]
-				displayName := name
-				if name != ".." && !strings.HasSuffix(name, `\`) {
-					displayName = name + "/"
-				}
-				// name is BrowseEntry.Name off the wire and may be remote —
-				// sanitized here, at render, on the DISPLAY copy only. The
-				// ".." / trailing-"\" checks above run against the raw value on
-				// purpose: they compare against the synthetic ".." marker this
-				// package adds itself, not the daemon's bytes.
-				// Truncated as well as sanitized. sanitizeRemoteText preserves
-				// printable non-ASCII byte-for-byte and imposes no budget, and
-				// renderDialog's lipgloss.Place does not clip — so one very long
-				// remote filename soft-wraps into as many rows as it needs and
-				// breaks the box out of its own height.
-				displayName = truncateToWidth(sanitizeRemoteText(displayName), m.setupTextWidth()-setupRowIndent)
-				if focused && idx == m.cwdBrowseCursor {
-					b.WriteString("  > " + dialogSelected.Render(displayName) + "\n")
-				} else {
-					b.WriteString("    " + dialogNormal.Render(displayName) + "\n")
-				}
-			}
-
-			// One line, whatever the state — the listing window above already
-			// writes browserVisibleRows lines unconditionally, so the dialog's
-			// height must not depend on which of these branches is taken.
-			//
-			// The error comes FIRST because it is the only branch reporting that
-			// something went wrong, and it is reachable with a listing still on
-			// screen: a failed descend deliberately leaves the previous listing
-			// in place (applyBrowseDir), so ordering it behind the scroll hints
-			// would render an ordinary hint and make the keypress look ignored.
-			// Pending outranks the hints for the same reason — it is the only
-			// feedback that the keypress registered at all.
-			//
-			// "(empty directory)" therefore stays reachable only when a listing
-			// genuinely came back with nothing in it.
-			switch {
-			case m.browse.err != "":
-				// browse.err is usually BrowseDirRespPayload.Error, which can
-				// embed a remote path — sanitize on the way out, same as the
-				// other two browse fields.
-				b.WriteString(m.renderSetupHint("    ✗ "+sanitizeRemoteText(m.browse.err)) + "\n")
-			case m.browse.pending:
-				b.WriteString(dialogSubtle.Render("    (loading…)") + "\n")
-			case len(entries) > 0:
-				hint := "↑↓ move  Enter descend  ← up  Ctrl+V paste"
-				if len(entries) > visible {
-					// Scroll indicator — position inside the list.
-					hint = fmt.Sprintf("%d/%d  %s", m.cwdBrowseCursor+1, len(entries), hint)
-				}
-				if m.cwdBrowseTruncated {
-					// LEADING, so the width clamp can only ever eat the
-					// navigation hints — which the user has already read —
-					// rather than the one part of this line that is news. Same
-					// reasoning as the session picker's [open in …] marker,
-					// which is kept while the title truncates around it.
-					hint = truncatedHintPrefix + hint
-				}
-				b.WriteString(m.renderSetupHint("    "+hint) + "\n")
-			case m.cwdBrowseTruncated:
-				// Capped, yet nothing to show: every entry that survived the cap
-				// was a file. There is nothing to navigate, but the answer is
-				// still partial and saying nothing would imply otherwise.
-				b.WriteString(m.renderSetupHint("    "+truncatedHintPrefix) + "\n")
-			default:
-				b.WriteString(dialogSubtle.Render("    (empty directory)") + "\n")
-			}
+			// The listing and its status line, shared with the project form and
+			// the template dialog (dirbrowse.go). It always writes
+			// browserVisibleRows+1 lines, so the dialog height stays stable
+			// across navigation and across the filter.
+			b.WriteString(m.renderDirBrowseListing(focused, m.setupTextWidth()-setupRowIndent, m.renderSetupHint))
 		}
 		b.WriteString("\n")
 		fieldIdx++
@@ -6354,8 +6380,17 @@ func (m Model) renderCreatePaneSetupDialog() string {
 				b.WriteString("    " + line + "\n")
 			}
 		}
-		renderRow(0, "Default context", "")
-		for i, c := range m.kubeContexts {
+		// Rows as the filter leaves them, in the filter's order (prefix matches
+		// first). Rows it hid are padded back below, so narrowing the list
+		// does not change the dialog's height.
+		kubeView := m.kubeView()
+		kubeFiltering := focused && m.filterActiveFor(scopeSetupKube)
+		for _, row := range kubeView {
+			if row == 0 {
+				renderRow(0, "Default context", "")
+				continue
+			}
+			i, c := row-1, m.kubeContexts[row-1]
 			// Budgeted as well as sanitized, for the same reason as the browser
 			// entries above: sanitizeRemoteText imposes no length limit and
 			// lipgloss.Place does not clip, so an over-long remote context name
@@ -6375,9 +6410,17 @@ func (m Model) renderCreatePaneSetupDialog() string {
 			}
 			renderRow(i+1, name, suffix)
 		}
+		for n := len(kubeView); n < len(m.kubeContexts)+1; n++ {
+			if n == 0 && kubeFiltering && m.listFilter.query != "" {
+				b.WriteString("    " + dialogSubtle.Render(filterNotFound(m.listFilter.query, m.setupTextWidth()-setupRowIndent)))
+			}
+			b.WriteString("\n")
+		}
 		switch {
+		case kubeFiltering:
+			b.WriteString(m.renderSetupHint("    "+m.listFilter.line(m.setupTextWidth()-setupRowIndent)) + "\n")
 		case len(m.kubeContexts) > 0:
-			hint := "↑↓ navigate  Enter select"
+			hint := "↑↓ navigate  Enter select  / filter"
 			if m.kubeTruncated {
 				// LEADING, same reasoning as the CWD browser's
 				// truncatedHintPrefix use: the width clamp can only ever eat

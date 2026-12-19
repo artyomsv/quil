@@ -672,6 +672,14 @@ func (m *Model) projectBrowseUp() tea.Cmd {
 func (m Model) handleProjectDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	// The root-directory browser's filter gets the key first: its Esc clears
+	// the filter, and only an Esc with no filter closes the dialog.
+	if m.projectFormRowKind() == projectRowRootDir {
+		if spent, cmd := m.dirBrowseFilterKey(msg, projectBrowseOps()); spent {
+			return m, cmd
+		}
+	}
+
 	switch key {
 	case "esc":
 		m.dialog = dialogNone
@@ -922,92 +930,7 @@ func (m Model) handleProjectNameKey(key string) (tea.Model, tea.Cmd) {
 // rather than browseTo/browseUp, so the request is stamped for
 // m.projectFormDest. Mirrors handleSetupCWDKey.
 func (m Model) handleProjectRootDirKey(key string) (tea.Model, tea.Cmd) {
-	if len(m.cwdBrowseEntries) == 0 {
-		switch key {
-		case "enter":
-			// Browser failed to load — Enter still moves on, submitting
-			// with whatever cwdBrowseDir currently holds (commonly "").
-			return m.submitProjectForm()
-		case "ctrl+v":
-			// Falls through to the paste branch below — there is nothing to
-			// navigate, but a pasted path can still get the browser
-			// somewhere.
-		default:
-			return m, nil
-		}
-	}
-
-	switch key {
-	case "up", "k":
-		if m.cwdBrowseCursor > 0 {
-			m.cwdBrowseCursor--
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "down", "j":
-		if m.cwdBrowseCursor < len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor++
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "pgup":
-		m.cwdBrowseCursor -= browserVisibleRows
-		if m.cwdBrowseCursor < 0 {
-			m.cwdBrowseCursor = 0
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "pgdown":
-		m.cwdBrowseCursor += browserVisibleRows
-		if m.cwdBrowseCursor > len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "home":
-		m.cwdBrowseCursor = 0
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "end":
-		m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "enter", "right", "l":
-		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
-		switch {
-		case entry == "..":
-			return m, m.projectBrowseUp()
-		case m.cwdBrowseDir == "":
-			// Root list: every row is already a full root path.
-			return m, m.projectBrowseTo(entry, "", "")
-		default:
-			// Child, not a join — the daemon joins with its own separator.
-			return m, m.projectBrowseTo(m.cwdBrowseDir, entry, "")
-		}
-
-	case "backspace", "left", "h":
-		return m, m.projectBrowseUp()
-
-	case "ctrl+v":
-		text, err := clipboardReadText()
-		if err != nil {
-			log.Printf("project dialog: clipboard read: %v", err)
-			m.cwdInputError = fmt.Sprintf("clipboard: %v", err)
-			return m, nil
-		}
-		path := sanitizePastedPath(text)
-		if path == "" {
-			return m, nil
-		}
-		return m, m.projectBrowseTo(path, "", "")
-	}
-	return m, nil
+	return m.handleDirBrowseKey(key, projectBrowseOps())
 }
 
 // submitProjectForm validates the Name field and dispatches to
@@ -1212,49 +1135,12 @@ func (m Model) renderProjectDialog() string {
 		b.WriteString("    " + dialogErrorStyle.Render("✗ "+m.cwdInputError) + "\n")
 	}
 
-	// Listing window — always allocated so the dialog height stays stable
-	// whether or not the field is currently focused.
-	entries := m.cwdBrowseEntries
-	visible := browserVisibleRows
-	start := m.cwdBrowseScroll
-	for i := 0; i < visible; i++ {
-		idx := start + i
-		if idx >= len(entries) {
-			b.WriteString("\n")
-			continue
-		}
-		name := entries[idx]
-		displayName := name
-		if name != ".." && !strings.HasSuffix(name, `\`) {
-			displayName = name + "/"
-		}
-		displayName = truncateToWidth(sanitizeRemoteText(displayName), textWidth-setupRowIndent)
-		if rootFocused && idx == m.cwdBrowseCursor {
-			b.WriteString("  > " + dialogSelected.Render(displayName) + "\n")
-		} else {
-			b.WriteString("    " + dialogNormal.Render(displayName) + "\n")
-		}
-	}
-
-	switch {
-	case m.browse.err != "":
-		b.WriteString(dialogSubtle.Render("    ✗ "+sanitizeRemoteText(m.browse.err)) + "\n")
-	case m.browse.pending:
-		b.WriteString(dialogSubtle.Render("    (loading…)") + "\n")
-	case len(entries) > 0:
-		hint := "↑↓ move  Enter descend  ← up  Ctrl+V paste"
-		if len(entries) > visible {
-			hint = fmt.Sprintf("%d/%d  %s", m.cwdBrowseCursor+1, len(entries), hint)
-		}
-		if m.cwdBrowseTruncated {
-			hint = truncatedHintPrefix + hint
-		}
-		b.WriteString(dialogSubtle.Render("    "+hint) + "\n")
-	case m.cwdBrowseTruncated:
-		b.WriteString(dialogSubtle.Render("    "+truncatedHintPrefix) + "\n")
-	default:
-		b.WriteString(dialogSubtle.Render("    (empty directory)") + "\n")
-	}
+	// The listing and its status line, shared with the pane setup dialog and
+	// the template dialog (dirbrowse.go). Always browserVisibleRows+1 lines, so
+	// the dialog height stays stable whether or not the field is focused.
+	b.WriteString(m.renderDirBrowseListing(rootFocused, textWidth-setupRowIndent, func(s string) string {
+		return dialogSubtle.Render(truncateToWidth(s, textWidth))
+	}))
 	b.WriteString("\n")
 
 	if m.projectFormErr != "" {

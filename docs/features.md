@@ -25,6 +25,7 @@ Quil exposes **36 MCP tools**: agents can manage [projects and tabs](mcp.md#proj
 - [Input & clipboard](#input--clipboard)
   - [Mouse & keyboard](#mouse--keyboard)
   - [Command palette](#command-palette)
+  - [Filter any long list](#filter-any-long-list)
   - [Pane context menu](#pane-context-menu)
   - [Text selection & clipboard](#text-selection--clipboard)
   - [Image paste from clipboard](#image-paste-from-clipboard)
@@ -242,6 +243,18 @@ The **Projects** section covers the whole feature: a *Switch to* row per project
   you haven't opened yet this session may not appear in results until you visit it.
 
 The default is `Alt+Shift+P` because `Ctrl+Shift+P` (the VS Code key) is intercepted by many terminals' own command palette — Windows Terminal, VS Code's integrated terminal — before Quil sees it. Add it back via `command_palette = "ctrl+shift+p,alt+shift+p"` if your terminal leaves it free. (Phase 2 will add per-plugin/instance quick-create.)
+
+### Filter any long list
+
+Press `/` in a long list and type: the list narrows to the rows that contain your text, ignoring case, with the rows that start with it first. It works the same everywhere — the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, F1 → Shortcuts, Processes, Settings, Plugins, the `Ctrl+N` lists, *Worktrees from agents* and the notification sidebar.
+
+`Enter` acts on the highlighted row and clears the filter; `Esc` clears it (a second `Esc` backs out as before); `Shift+Enter` keeps the narrowed list and hands the letter keys back to the list. Nothing matching shows `"<text>" not found`.
+
+- **Walk folders by typing.** In the directory browser `/` after some text goes into the highlighted folder and keeps filtering, so from your home directory `rep/qu` reaches `~/repos/quil` without scrolling past everything else in it.
+- **Processes searches the whole tree**, expanded or not. Acting on a found process (`Enter`, `K`) first opens the tree to it, so what you see afterwards is the row you acted on.
+- **The notification sidebar** matches a card's title, message or pane name and keeps the cards in time order. `D` (dismiss all) is off while a filter is set, because it also reaches the cards the filter is hiding.
+
+Full key table: [Filtering a list](keybindings.md#filtering-a-list).
 
 ### Pane context menu
 

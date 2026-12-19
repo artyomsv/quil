@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -125,6 +124,13 @@ func (m *Model) templatePaste(text string) bool {
 func (m Model) handleTemplateDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	f := &m.templateUI
 	key := msg.String()
+	// The directory row's filter gets the key first: its Esc clears the
+	// filter, and only an Esc with no filter closes the dialog.
+	if f.row == templateRowDirectory && !f.pending {
+		if spent, cmd := m.dirBrowseFilterKey(msg, templateBrowseOps()); spent {
+			return m, cmd
+		}
+	}
 	if key == "esc" {
 		f.requestID = ""
 		m.resetDirBrowseState()
@@ -190,94 +196,7 @@ func (m Model) handleTemplateDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd)
 // dialog pinned at open, not for whatever project happens to be active when a
 // key is pressed.
 func (m Model) handleTemplateBrowseKey(key string) (tea.Model, tea.Cmd) {
-	if len(m.cwdBrowseEntries) == 0 {
-		switch key {
-		case "enter":
-			// Nothing to navigate — Enter still creates, using whatever the
-			// browser resolved (commonly the project root; empty means the
-			// daemon's own default).
-			return m.submitTemplateDialog()
-		case "ctrl+v":
-			// Falls through to the paste branch below. After a listing that
-			// failed, a pasted path is the only way out of an empty browser.
-		default:
-			return m, nil
-		}
-	}
-
-	switch key {
-	case "up", "k":
-		if m.cwdBrowseCursor > 0 {
-			m.cwdBrowseCursor--
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "down", "j":
-		if m.cwdBrowseCursor < len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor++
-			m.adjustBrowseScroll()
-		}
-		return m, nil
-
-	case "pgup":
-		m.cwdBrowseCursor -= browserVisibleRows
-		if m.cwdBrowseCursor < 0 {
-			m.cwdBrowseCursor = 0
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "pgdown":
-		m.cwdBrowseCursor += browserVisibleRows
-		if m.cwdBrowseCursor > len(m.cwdBrowseEntries)-1 {
-			m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		}
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "home":
-		m.cwdBrowseCursor = 0
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "end":
-		m.cwdBrowseCursor = len(m.cwdBrowseEntries) - 1
-		m.adjustBrowseScroll()
-		return m, nil
-
-	case "enter", "right", "l":
-		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
-		switch {
-		case entry == "..":
-			return m, m.templateBrowseUp()
-		case m.cwdBrowseDir == "":
-			// Root list: every row is already a full root path.
-			return m, m.templateBrowseTo(entry, "", "")
-		default:
-			// Child, not a join — the daemon joins with its own separator, so
-			// a Windows TUI against a Linux daemon cannot ask for a path
-			// shaped like its own filesystem.
-			return m, m.templateBrowseTo(m.cwdBrowseDir, entry, "")
-		}
-
-	case "backspace", "left", "h":
-		return m, m.templateBrowseUp()
-
-	case "ctrl+v":
-		text, err := clipboardReadText()
-		if err != nil {
-			log.Printf("template dialog: clipboard read: %v", err)
-			m.cwdInputError = fmt.Sprintf("clipboard: %v", err)
-			return m, nil
-		}
-		path := sanitizePastedPath(text)
-		if path == "" {
-			return m, nil
-		}
-		return m, m.templateBrowseTo(path, "", "")
-	}
-	return m, nil
+	return m.handleDirBrowseKey(key, templateBrowseOps())
 }
 
 // templateBrowseTo/templateBrowseUp mirror projectBrowseTo/projectBrowseUp:
@@ -458,43 +377,8 @@ func (m Model) renderTemplateBrowser(textWidth int) string {
 		b.WriteString("    " + dialogErrorStyle.Render("✗ "+m.cwdInputError) + "\n")
 	}
 
-	entries := m.cwdBrowseEntries
-	for i := 0; i < browserVisibleRows; i++ {
-		idx := m.cwdBrowseScroll + i
-		if idx >= len(entries) {
-			b.WriteString("\n")
-			continue
-		}
-		displayName := entries[idx]
-		if displayName != ".." && !strings.HasSuffix(displayName, `\`) {
-			displayName += "/"
-		}
-		displayName = truncateToWidth(sanitizeRemoteText(displayName), textWidth-setupRowIndent)
-		if focused && idx == m.cwdBrowseCursor {
-			b.WriteString("  > " + dialogSelected.Render(displayName) + "\n")
-		} else {
-			b.WriteString("    " + dialogNormal.Render(displayName) + "\n")
-		}
-	}
-
-	switch {
-	case m.browse.err != "":
-		b.WriteString(dialogSubtle.Render("    ✗ "+sanitizeRemoteText(m.browse.err)) + "\n")
-	case m.browse.pending:
-		b.WriteString(dialogSubtle.Render("    (loading…)") + "\n")
-	case len(entries) > 0:
-		hint := "↑↓ move  Enter descend  ← up  Ctrl+V paste"
-		if len(entries) > browserVisibleRows {
-			hint = fmt.Sprintf("%d/%d  %s", m.cwdBrowseCursor+1, len(entries), hint)
-		}
-		if m.cwdBrowseTruncated {
-			hint = truncatedHintPrefix + hint
-		}
-		b.WriteString(dialogSubtle.Render("    "+hint) + "\n")
-	case m.cwdBrowseTruncated:
-		b.WriteString(dialogSubtle.Render("    "+truncatedHintPrefix) + "\n")
-	default:
-		b.WriteString(dialogSubtle.Render("    (empty directory)") + "\n")
-	}
+	b.WriteString(m.renderDirBrowseListing(focused, textWidth-setupRowIndent, func(s string) string {
+		return dialogSubtle.Render(truncateToWidth(s, textWidth))
+	}))
 	return b.String()
 }

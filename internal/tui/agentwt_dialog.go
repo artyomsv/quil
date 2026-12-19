@@ -169,9 +169,17 @@ func (m Model) visibleAgentWT() []ipc.AgentWorktreeInfo {
 	if p := m.cur(); p != nil {
 		root = filepath.Clean(p.RootDir)
 	}
+	// The list filter (listfilter.go) narrows by branch, path, pane name or
+	// repository. It only DROPS rows: the order stays repository by
+	// repository, because the rows are drawn under repository headers and a
+	// best-match-first order would repeat a header for every row.
+	q := m.filterQueryFor(scopeAgentWT)
 	var out []ipc.AgentWorktreeInfo
 	for _, e := range m.agentWT.entries {
 		if e.Gone && !m.agentWT.showGone {
+			continue
+		}
+		if q != "" && filterRank(q, e.Branch+" "+e.Path+" "+e.PaneName+" "+e.Repo) == 0 {
 			continue
 		}
 		out = append(out, e)
@@ -194,7 +202,53 @@ func agentWTLabel(e ipc.AgentWorktreeInfo) string {
 	return e.Path
 }
 
+// agentWTCursorID is the id of the entry under the cursor, "" when there is
+// none.
+func (m Model) agentWTCursorID() string {
+	if rows := m.visibleAgentWT(); m.agentWT.cursor >= 0 && m.agentWT.cursor < len(rows) {
+		return rows[m.agentWT.cursor].ID
+	}
+	return ""
+}
+
+// agentWTSeek puts the cursor on the entry with this id, or clamps it into
+// the list when that entry is not shown.
+func (m *Model) agentWTSeek(id string) {
+	rows := m.visibleAgentWT()
+	m.agentWT.cursor = max(0, min(m.agentWT.cursor, len(rows)-1))
+	for i, e := range rows {
+		if id != "" && e.ID == id {
+			m.agentWT.cursor = i
+			return
+		}
+	}
+}
+
+// snapAgentWTCursor is the filter's "rows changed" step with no entry to
+// return to: the first row.
+func (m *Model) snapAgentWTCursor(changed bool) {
+	if changed {
+		m.agentWT.cursor = 0
+	}
+	m.agentWTSeek("")
+}
+
 func (m Model) handleAgentWTKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list filter gets the key first: its Esc clears the filter, and only
+	// an Esc with no filter closes the view. The cursor indexes the filtered
+	// rows, so a cleared filter returns to the same entry by id.
+	if !m.agentWT.loading && m.agentWT.err == "" {
+		keep := m.agentWTCursorID()
+		if m.filterKey(msg, func(mm *Model, changed bool) {
+			if changed {
+				mm.snapAgentWTCursor(true)
+				return
+			}
+			mm.agentWTSeek(keep)
+		}) {
+			return m, nil
+		}
+	}
 	rows := m.visibleAgentWT()
 	switch msg.String() {
 	case "esc":
@@ -224,6 +278,12 @@ func (m Model) handleAgentWTKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if len(rows) > 0 {
 			e := rows[m.agentWT.cursor]
+			// The pick is made: back to the whole list with the cursor on
+			// this entry. The confirm takes the keyboard next, which drops
+			// the filter anyway — and an index into the filtered rows would
+			// then name a different entry when the list comes back.
+			m.listFilter.reset()
+			m.agentWTSeek(e.ID)
 			if e.Gone {
 				m.agentWT.notice = "That one is already gone; f forgets it."
 				return m, nil
@@ -310,6 +370,8 @@ func (m Model) renderAgentWTDialog() string {
 		b.WriteString("  " + dialogSubtle.Render("Loading…"))
 	case m.agentWT.err != "":
 		b.WriteString("  " + dialogWarn.Render(truncateToWidth("⚠ "+sanitizeRemoteText(m.agentWT.err), inner-2)))
+	case len(rows) == 0 && m.filterQueryFor(scopeAgentWT) != "":
+		b.WriteString("  " + dialogSubtle.Render(filterNotFound(m.listFilter.query, inner-2)))
 	case len(rows) == 0:
 		b.WriteString("  " + dialogSubtle.Render("Nothing recorded."))
 	default:
@@ -345,7 +407,8 @@ func (m Model) renderAgentWTDialog() string {
 		b.WriteString("\n" + dialogSubtle.Render(truncateToWidth(sanitizeRemoteText(m.agentWT.notice), inner)))
 	}
 	b.WriteString("\n\n")
-	b.WriteString(dialogSubtle.Render(truncateToWidth("Enter clean up  f forget  g gone  r refresh  Esc close", inner)))
+	b.WriteString(dialogSubtle.Render(m.filterFooter(scopeAgentWT,
+		"Enter clean up  f forget  g gone  r refresh  / filter  Esc close", inner)))
 	return b.String()
 }
 

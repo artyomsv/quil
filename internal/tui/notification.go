@@ -37,6 +37,11 @@ type NotificationCenter struct {
 	// regardless of the configured groups. Session-only and never persisted —
 	// a debugging affordance, not a setting.
 	showAll bool
+	// query is the list filter's text (listfilter.go), mirrored here by the
+	// Model so visibleEvents can narrow by it; filterLine is what the hints
+	// row shows while that filter is on screen. Both "" when there is none.
+	query      string
+	filterLine string
 }
 
 // NewNotificationCenter creates a notification center with the given sidebar width and max events.
@@ -156,7 +161,29 @@ func (nc *NotificationCenter) restoreViewportAnchor(id string, offset int) {
 // EVERY read path resolves through this — cursor, selection, dismissal, the
 // status-bar badge and the renderer — so none of them can disagree about which
 // event position N is.
+//
+// The list filter's query (SetQuery) narrows it further, by the card's title,
+// message or pane name. It only DROPS cards: they stay in time order, since a
+// best-match-first order would make the sidebar stop reading as a timeline.
 func (nc *NotificationCenter) visibleEvents() []ipc.PaneEventPayload {
+	shown := nc.groupEvents()
+	if nc.query == "" {
+		return shown
+	}
+	out := make([]ipc.PaneEventPayload, 0, len(shown))
+	for _, e := range shown {
+		if filterRank(nc.query, e.Title+" "+e.Message+" "+e.PaneName) > 0 {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// groupEvents is the events the configured groups show, whatever the list
+// filter says. The status-bar badge counts these: a query typed into the
+// sidebar is a way of looking at the list, not a change to how many
+// notifications there are.
+func (nc *NotificationCenter) groupEvents() []ipc.PaneEventPayload {
 	if nc.showAll || nc.groups == nil {
 		return nc.events
 	}
@@ -167,6 +194,23 @@ func (nc *NotificationCenter) visibleEvents() []ipc.PaneEventPayload {
 		}
 	}
 	return out
+}
+
+// SetQuery installs the list filter's query ("" for none). Through
+// preserveSelection like every other change to what is visible, so a cleared
+// filter leaves the cursor on the card it was on.
+func (nc *NotificationCenter) SetQuery(q string) {
+	if q == nc.query {
+		return
+	}
+	nc.preserveSelection(func() { nc.query = q })
+}
+
+// SetFilterLine sets the text drawn on the hints row while the list filter is
+// on screen ("" for the ordinary hints). The Model owns the filter; the centre
+// only draws it.
+func (nc *NotificationCenter) SetFilterLine(s string) {
+	nc.filterLine = s
 }
 
 // clampCursor keeps the cursor inside the visible list after anything that can
@@ -354,7 +398,7 @@ func (nc *NotificationCenter) SelectedEvent() *ipc.PaneEventPayload {
 // existing callers: all of them build a center or a Model without ever calling
 // SetGroups, and a nil filter shows everything.
 func (nc *NotificationCenter) Count() int {
-	return len(nc.visibleEvents())
+	return len(nc.groupEvents())
 }
 
 // HandleKey processes a key press when the sidebar is focused.
@@ -748,6 +792,9 @@ func (nc *NotificationCenter) View(height int, loc paneLocator) string {
 		if !nc.showAll && nc.groups != nil && len(nc.events) > 0 {
 			empty = "None shown (a: show all)"
 		}
+		if nc.query != "" {
+			empty = filterNotFound(nc.query, innerW)
+		}
 		out = append(out, lipgloss.NewStyle().Foreground(lipgloss.Color("243")).
 			Render(truncateCells(empty, innerW)))
 	} else {
@@ -764,10 +811,15 @@ func (nc *NotificationCenter) View(height int, loc paneLocator) string {
 
 	hints := "^!N Focus  Click Go"
 	if nc.focused {
-		hints = "↑↓ ⏎go d/D a:all Esc"
+		hints = "↑↓ ⏎go d/D a:all / Esc"
 	}
 	if nc.showAll {
 		hints = "SHOWING ALL  a:filter"
+	}
+	if nc.filterLine != "" {
+		// The list filter, in place of the hints: the row already exists, so
+		// the card viewport and its hit test keep their geometry.
+		hints = nc.filterLine
 	}
 	out = append(out, lipgloss.NewStyle().Foreground(lipgloss.Color("243")).
 		Render(truncateCells(hints, innerW)))

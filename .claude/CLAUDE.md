@@ -293,7 +293,7 @@ Project docs are now organized as a navigable tree under `docs/` (with the index
 - `docs/plugin-reference.md` — TOML plugin schema (every field, every strategy, examples)
 - `docs/troubleshooting.md` — Daemon won't start, MCP not detected, log file locations, reset
 - `docs/sandbox-panes.md` — Docker sandbox panes: building the image, signing in, what the sandbox does and does not bound; the sbx backend (profile, approval, attach to an existing sandbox)
-- `docs/code-signing.md` — code signing policy (SignPath): roles, and every network connection Quil makes itself — update it when you add one
+- `docs/code-signing.md` — code signing policy (releases are unsigned; SignPath refused the free plan in 2026-12, the release steps for it stay off): how to check a download, and every network connection Quil makes itself — update it when you add one
 - `docs/security.md` — tokens, rights levels, the TCP listener, audit log, Windows ACL status
 - `docs/sharing-a-workspace.md` — user guide in simple words: listener set-up, token examples per level, `--connect` locally and through an ssh tunnel, error messages
 - `docs/web.md` — user guide for `quil web`: start, the login code, ssh access, token mode, size, limits, troubleshooting by banner and close code

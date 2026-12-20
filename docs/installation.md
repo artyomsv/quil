@@ -43,7 +43,7 @@ The installer drops two binaries: `quil` (TUI client) and `quild` (daemon).
 3. Extract `quil.exe`, `quild.exe` and `quil-activate.exe` into one folder on your `PATH` — e.g., `%LOCALAPPDATA%\Programs\Quil\`.
 4. Open Windows Terminal and run `quil`.
 
-[Code signing policy](code-signing.md): who signs the Windows files, and whether signing is active.
+[Code signing policy](code-signing.md): whether the Windows files are signed, and how to check a download.
 
 > **Tip:** Windows Terminal captures `Ctrl+V` for its own paste action before the TUI sees it. Use `F8` to paste inside Quil — see [Keybindings → Clipboard](keybindings.md#clipboard).
 

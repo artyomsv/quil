@@ -1,23 +1,30 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+**Windows releases of Quil are not signed.** Windows may warn you before it runs `quil.exe`, and an antivirus program may report a false alarm.
 
-> **Status: not active yet.** Quil is applying to SignPath Foundation. Windows releases are unsigned until the application is approved. Until then, check a download against the `checksums.txt` file of its [release](https://github.com/artyomsv/quil/releases).
+## Check a download
 
-## What is signed
+Each [release](https://github.com/artyomsv/quil/releases) has a `checksums.txt` file with the SHA-256 hash of every archive. Quil's self-update and `scripts/install.sh` check these hashes themselves. To check a Windows download by hand, in PowerShell:
 
-The three Windows programs that this repository builds: `quil.exe`, `quild.exe` and `quil-activate.exe`.
+```powershell
+Get-FileHash .\quil_<version>_windows_amd64.zip -Algorithm SHA256
+```
 
-They are built from a tagged commit by the [release workflow](https://github.com/artyomsv/quil/blob/master/.github/workflows/release.yml) on GitHub-hosted runners. The Windows build also contains Microsoft's [OpenConsole](../THIRD_PARTY_LICENSES.md), which this project does not sign under its own name.
+The hash must be the same as the line for that file in `checksums.txt`.
 
-## Roles
+All three Windows programs, `quil.exe`, `quild.exe` and `quil-activate.exe`, are built from a tagged commit by the [release workflow](https://github.com/artyomsv/quil/blob/master/.github/workflows/release.yml) on GitHub-hosted runners.
+
+## If your antivirus removes a Quil file
+
+See [the antivirus removed `quild.exe`](troubleshooting.md#windows-the-antivirus-removed-quildexe). Please also report the false alarm to the antivirus vendor. For Microsoft Defender, use the [file submission page](https://www.microsoft.com/wdsi/filesubmission).
+
+## Who changes the code
 
 | Role | Who |
 |---|---|
 | Committers and reviewers | [artyomsv](https://github.com/artyomsv) |
-| Approvers | [artyomsv](https://github.com/artyomsv) |
 
-A change from anyone else arrives as a pull request and is reviewed by a committer before it is merged. An approver approves each signing request by hand.
+A change from anyone else arrives as a pull request and is reviewed by a committer before it is merged.
 
 ## Privacy
 

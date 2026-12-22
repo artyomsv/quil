@@ -19,9 +19,10 @@ You cannot run the build or the tests here: there is no Go toolchain. CI runs th
 - `<type>` is `added`, `changed`, `deprecated`, `removed`, `fixed`, `security`, `internal` or `none`.
   `<slug>` starts with an ASCII letter or digit, then has only ASCII letters, digits, `.`, `_` or `-`.
   Make it from the branch name: drop the `fix/` or `feat/` prefix and replace every other character
-  that is not allowed with `-`. Then remove each leading character that is not a letter or digit. If
-  that file is already there, add a suffix, so that your file is new. Branch
-  `fix/cors-config` gives `changelog.d/fixed-cors-config.md`. A `/` in the slug makes a subdirectory, and CI refuses it.
+  that is not allowed with `-`. Then remove each leading character that is not an ASCII letter or
+  digit. If nothing is left, or the file is already there, choose another slug, for example
+  `cors-config-2`. The name always ends in `.md`. Branch `fix/cors-config` gives
+  `changelog.d/fixed-cors-config.md`. A `/` in the slug makes a subdirectory, and CI refuses it.
 - The six user-facing types start with exactly three lines: `---`, `headline: <text>`, `---`.
   The headline is at most 64 bytes, one sentence about the outcome, with no `"`, no `\` and no control
   character (a tab is one).
@@ -40,8 +41,8 @@ You cannot run the build or the tests here: there is no Go toolchain. CI runs th
     every written count. Run `git grep -nw <old count> -- docs site/src .claude` and change each line
     about the MCP tools (the words differ: "36 tools", "36 total", "36 registered tools"). Leave
     `docs/plans/` and `docs/superpowers/` as they are: they are history. The count is also
-    in a heading of `docs/mcp.md` (`## The N tools`), so update each link to `#the-N-tools` in `docs/mcp.md` and `site/src/data/`. A stale link fails the
-    CI job `site`.
+    in a heading of `docs/mcp.md` (`## The N tools`), so update each link to
+    `#the-N-tools` in `docs/mcp.md` and `site/src/data/`. A stale link fails the CI job `site`.
   - CI runs `go vet`, `go test -race`, the integration tag, and a Windows cross-compile with `go vet`.
     Code behind `//go:build windows` must compile too.
   - `web/`: CI runs `npm run check`, `npm test` and `npm run build`.

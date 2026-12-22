@@ -21,7 +21,7 @@ on push to `master`:
 |--------------|------|---------|
 | `fix:`, `perf:` | Patch | `fix: resolve scroll sync issue` |
 | `feat:` | Minor | `feat: add tab color cycling` |
-| `feat!:`, `fix!:`, or footer `BREAKING CHANGE:` | Major | `feat!: redesign IPC protocol` |
+| `!` before the colon of `feat`, `fix`, `perf` or `refactor`, with or without a scope (`feat!:`, `feat(ipc)!:`), or footer `BREAKING CHANGE:` | Major | `feat!: redesign IPC protocol` |
 | `chore:`, `docs:`, `test:`, `ci:`, `style:`, `refactor:` | No bump | `docs: update README` |
 
 If no bumpable commits are found since the last tag, no release is created.

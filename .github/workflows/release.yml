@@ -227,7 +227,10 @@ jobs:
           #   accidentally matching `feat`.
           # - `[(:/]`: accepts `feat:`, `feat(scope):`, AND `feat/branch-name`
           #   (the last appears when the squash subject came from the branch).
-          if echo "$SUBJECTS" | grep -qiE '\b(feat!|fix!|refactor!)[(:/]?' \
+          # - `^…(\([^)]*\))?!:`: a breaking-change `!` comes AFTER the
+          #   optional scope (`feat(ipc)!:`). Anchored, with the colon, so a
+          #   marker quoted in the description cannot cut a major release.
+          if echo "$SUBJECTS" | grep -qiE '^(feat|fix|perf|refactor)(\([^)]*\))?!:' \
              || echo "$BODIES" | grep -qE '^BREAKING[ -]CHANGE:'; then
             BUMP="major"
           elif echo "$SUBJECTS" | grep -qiE '\bfeat[(:/]'; then

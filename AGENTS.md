@@ -19,8 +19,9 @@ You cannot run the build or the tests here: there is no Go toolchain. CI runs th
 - `<type>` is `added`, `changed`, `deprecated`, `removed`, `fixed`, `security`, `internal` or `none`.
   `<slug>` starts with an ASCII letter or digit, then has only ASCII letters, digits, `.`, `_` or `-`.
   Make it from the branch name: drop the `fix/` or `feat/` prefix and replace every other character
-  that is not allowed with `-`. Branch `fix/cors-config` gives `changelog.d/fixed-cors-config.md`.
-  A `/` in the slug makes a subdirectory, and CI refuses it.
+  that is not allowed with `-`. Then remove each leading character that is not a letter or digit. If
+  that file is already there, add a suffix, so that your file is new. Branch
+  `fix/cors-config` gives `changelog.d/fixed-cors-config.md`. A `/` in the slug makes a subdirectory, and CI refuses it.
 - The six user-facing types start with exactly three lines: `---`, `headline: <text>`, `---`.
   The headline is at most 64 bytes, one sentence about the outcome, with no `"`, no `\` and no control
   character (a tab is one).
@@ -36,9 +37,10 @@ You cannot run the build or the tests here: there is no Go toolchain. CI runs th
   update the existing tests whose expectation your change alters.
 - Guards that a new change often breaks:
   - `cmd/quil/mcp_tools_router_test.go` counts the MCP tools. A new tool changes that number and
-    every written count: search `docs/`, `site/src/` and `.claude/` for `<old count> tools` and
-    `<old count> MCP tools`. The count is also in a heading of `docs/mcp.md` (`## The N tools`), so
-    update each link to `#the-N-tools` in `docs/mcp.md` and `site/src/data/`. A stale link fails the
+    every written count. Run `git grep -nw <old count> -- docs site/src .claude` and change each line
+    about the MCP tools (the words differ: "36 tools", "36 total", "36 registered tools"). Leave
+    `docs/plans/` and `docs/superpowers/` as they are: they are history. The count is also
+    in a heading of `docs/mcp.md` (`## The N tools`), so update each link to `#the-N-tools` in `docs/mcp.md` and `site/src/data/`. A stale link fails the
     CI job `site`.
   - CI runs `go vet`, `go test -race`, the integration tag, and a Windows cross-compile with `go vet`.
     Code behind `//go:build windows` must compile too.
@@ -53,6 +55,10 @@ You cannot run the build or the tests here: there is no Go toolchain. CI runs th
   (minor), `fix` and `perf` (patch) or a breaking change (major) start a release. With `refactor`,
   `chore`, `docs`, `test`, `ci` or no type, the change waits for a later release. So use `feat` for a
   new feature and `fix` for a bug fix. The rules are in `docs/versioning.md`.
+- A breaking change (CLI, IPC protocol, config format) puts `!` before the colon of a `feat`, `fix`,
+  `perf` or `refactor` title: `feat(ipc)!: …`. Also start a line of the pull request description with
+  `BREAKING CHANGE: <what breaks>`; the description becomes the squash commit body. The release reads
+  either one as a major version, so never start a line with those words for another reason.
 - Name an issue or pull request as `owner/repo#N` (`artyomsv/quil#123`), never a bare `#N`.
 - Never put `close`, `closes`, `fix`, `fixes`, `resolve` or `resolves` before an issue number.
 - Do not mention AI, an agent or a model as an author in commits or pull requests.

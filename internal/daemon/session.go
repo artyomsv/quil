@@ -557,6 +557,22 @@ type Pane struct {
 	// PTY reads is not lost (see scanMouseModes). Guarded by PluginMu; cleared
 	// on restart/respawn like MouseModes.
 	modeScanTail []byte
+	// The terminal-query answerer's state (queries.go). queryTracker follows
+	// the cursor so a "where is the cursor?" query can be answered; it is nil
+	// until the child first asks one. queryTail carries the end of the child's
+	// last chunk until then, so a query split across PTY reads still creates
+	// the tracker. queryGen is the PTY generation they belong to, and
+	// queryGenBytes how much output that generation has produced so far, which
+	// is how much of OutputBuf a new tracker is primed from: a restart in place
+	// leaves the previous run's bytes in OutputBuf, and the clients start the
+	// new run on a reset screen. Output with a newer generation resets all of
+	// it. Guarded by queryMu, which is taken before PluginMu and never while
+	// holding it.
+	queryMu       sync.Mutex
+	queryTracker  *queryTracker
+	queryTail     []byte
+	queryGen      uint64
+	queryGenBytes int
 	// Pending is true between restore and first spawn for a deferred pane: the
 	// model + ghost buffer exist but no PTY has been created yet. Runtime-only,
 	// never persisted. Cleared by ensurePaneSpawned.

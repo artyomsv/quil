@@ -4987,7 +4987,7 @@ func (d *Daemon) streamPTYOutput(paneID string, pty apty.Session, generation uin
 				resizeKick(pty, cols, rows)
 			}
 		},
-		func(b []byte) { d.flushPaneOutputGeneration(paneID, b, generation) },
+		func(b []byte) { d.flushChildOutput(paneID, b, generation) },
 	)
 
 	// dataCh closed: PTY EOF. Capture process exit code (protected by
@@ -5114,7 +5114,21 @@ func (d *Daemon) flushPaneOutput(paneID string, data []byte) {
 	d.flushPaneOutputGeneration(paneID, data, 0)
 }
 
+// flushPaneOutputGeneration publishes text the daemon itself writes into a
+// pane (a plugin notice, the sandbox sign-in). It is shown and recorded like
+// the child's output, but a terminal query inside it is never answered: only
+// flushChildOutput's bytes are (answerQueries).
 func (d *Daemon) flushPaneOutputGeneration(paneID string, data []byte, generation uint64) {
+	d.flushOutput(paneID, data, generation, false)
+}
+
+// flushChildOutput publishes a chunk the pane's own program wrote to its PTY
+// (streamPTYOutput), and answers the terminal queries in it.
+func (d *Daemon) flushChildOutput(paneID string, data []byte, generation uint64) {
+	d.flushOutput(paneID, data, generation, true)
+}
+
+func (d *Daemon) flushOutput(paneID string, data []byte, generation uint64, fromChild bool) {
 	pane := d.session.Pane(paneID)
 	if pane == nil {
 		return
@@ -5234,6 +5248,10 @@ func (d *Daemon) flushPaneOutputGeneration(paneID string, data []byte, generatio
 		logger.Debug("pane %s: mouse-mode change tracking=%v sgr=%v", paneID, newModes.tracking(), newModes.sgr)
 		d.broadcastState()
 	}
+
+	// Ahead of the detectors: detectHandStart can restart the pane, and an
+	// answer meant for this child must not reach its replacement.
+	d.answerQueries(pane, data, generation, fromChild)
 
 	// The detectors read the same bytes the clients were just sent; none of
 	// them changes what this chunk is or which generation it carries.

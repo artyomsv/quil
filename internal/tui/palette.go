@@ -73,6 +73,8 @@ const (
 	palActShortcuts
 	palActPlugins
 	palActAgentWorktrees
+	palActArchivePane
+	palActArchive
 	palActProcesses
 	palActAbout
 	palActClientLog
@@ -144,7 +146,7 @@ var readOnlyGreyedPalette = map[paletteAction]bool{
 	palActCycleTabColor: true, palActMoveTabLeft: true, palActMoveTabRight: true, palActTabLayout: true,
 	palActMoveProjectUp: true, palActMoveProjectDown: true, palActMute: true, palActEager: true,
 	palActHistory: true, palActLazygit: true, palActHunk: true, palActYazi: true, palActRestartPane: true,
-	palActProcesses: true, palActTakeControl: true,
+	palActProcesses: true, palActTakeControl: true, palActArchivePane: true, palActArchive: true,
 }
 
 // greyReadOnlyPalette disables readOnlyGreyedPalette's rows in place.
@@ -599,6 +601,11 @@ func (m *Model) buildPaletteCommands() []paletteCommand {
 		)
 	}
 
+	archiveOK := false
+	if tab := m.activeTabModel(); tab != nil {
+		archiveOK = m.paneArchivable(tab.ActivePaneModel())
+	}
+
 	// --- Pane: actions on the active pane ----------------------------------
 	header("Pane")
 	cmds = append(cmds,
@@ -615,6 +622,7 @@ func (m *Model) buildPaletteCommands() []paletteCommand {
 		paletteCommand{action: palActYazi, enabled: yaziOK, label: "Open yazi", detail: m.keymap.Display("pane.toggle_yazi"), keywords: []string{"yazi", "files", "file manager", "explorer", "browse"}},
 		paletteCommand{action: palActNewPane, enabled: true, label: "New pane…", detail: "ctrl+n", keywords: []string{"create", "plugin", "claude", "terminal"}},
 		paletteCommand{action: palActRestartPane, enabled: true, label: "Restart pane…", detail: m.keymap.Display("pane.restart"), keywords: []string{"restart", "respawn"}},
+		paletteCommand{action: palActArchivePane, enabled: archiveOK, label: "Archive pane…", keywords: []string{"archive", "store", "session", "close"}},
 		paletteCommand{action: palActClosePane, enabled: true, label: "Close pane…", detail: m.keymap.Display("pane.close"), keywords: []string{"close", "kill"}},
 	)
 
@@ -625,6 +633,7 @@ func (m *Model) buildPaletteCommands() []paletteCommand {
 		paletteCommand{action: palActShortcuts, enabled: true, label: "Keyboard shortcuts", keywords: []string{"keys", "bindings", "help"}},
 		paletteCommand{action: palActPlugins, enabled: true, label: "Plugins", keywords: []string{"plugin", "toml"}},
 		paletteCommand{action: palActAgentWorktrees, enabled: true, label: "Worktrees from agents…", keywords: []string{"worktree", "branch", "cleanup", "leftover", "agent"}},
+		paletteCommand{action: palActArchive, enabled: true, label: "Archived sessions…", keywords: []string{"archive", "restore", "session", "reopen"}},
 		paletteCommand{action: palActProcesses, enabled: true, label: "Processes", keywords: []string{"process", "processes", "memory", "mem", "ram", "cpu", "kill"}},
 		paletteCommand{action: palActAbout, enabled: true, label: "About", detail: "f1", keywords: []string{"about", "version"}},
 		paletteCommand{action: palActClientLog, enabled: true, label: "View client log", keywords: []string{"log", "client"}},
@@ -1306,6 +1315,10 @@ func (m Model) executePaletteCommand(c paletteCommand) (tea.Model, tea.Cmd) {
 		return m, tea.ClearScreen
 	case palActAgentWorktrees:
 		return m.openAgentWorktrees()
+	case palActArchivePane:
+		return m.openArchivePaneConfirm()
+	case palActArchive:
+		return m.openArchive()
 	case palActShortcuts:
 		m.dialog = dialogShortcuts
 		m.dialogCursor = 0

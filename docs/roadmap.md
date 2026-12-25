@@ -724,6 +724,12 @@ Event bus connecting panes: build errors notify AI assistants, SSH auto-reconnec
 
 Today a terminal pane's emulator crops on width shrink and ConPTY re-emits only the viewport, so content cut by a squeeze is not restored on growing back (`techdebt/3-5-terminal-vt-resize-reflow.md`). The fix is a reflow engine in Quil's emulator layer: rewrap screen + scrollback from soft-wrap continuation flags on width change (upstream `charmbracelet/x/vt` feature or a wrapper). Gives the native terminal the content preservation of `terminal-wide` without its formatting trade-offs — the endgame that makes both terminal variants converge. Epic-sized: wide-char cells, cursor remapping, alt-screen exclusion.
 
+### Session Archive and Sync — [PRD](roadmap/session-sync.md)
+
+> Archive a Claude or Codex session, restore it on demand, and continue it on another PC.
+
+Archive closes a pane but keeps its session, name, notes and a short summary. Optional sync sends encrypted sessions and unpushed code to the user's own S3-compatible storage, so that work survives a dead PC. Five phases, starting with local archive and restore.
+
 ### Session Sharing — [PRD](roadmap/session-sharing.md)
 
 > `quil serve --share` / `quil attach --host` for pair programming.

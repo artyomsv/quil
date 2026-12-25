@@ -57,6 +57,10 @@ var classes = map[string]Class{
 	ipc.MsgClaudeSessionsReq: ClassAct, ipc.MsgClaudeSessionDetailReq: ClassAct, ipc.MsgPasteImageReq: ClassAct,
 	ipc.MsgPaneHistoryReq: ClassAct, ipc.MsgPaneHistoryEntryReq: ClassAct, ipc.MsgResourceReportReq: ClassAct,
 
+	// act: closes and opens panes, and the listing discloses prompts and paths.
+	ipc.MsgArchivePaneReq: ClassAct, ipc.MsgArchiveListReq: ClassAct,
+	ipc.MsgArchiveRestoreReq: ClassAct, ipc.MsgArchiveDeleteReq: ClassAct,
+
 	// admin
 	ipc.MsgShutdown: ClassAdmin, ipc.MsgReloadPlugins: ClassAdmin, ipc.MsgOverlayPolicy: ClassAdmin,
 	ipc.MsgKillProcessReq: ClassAdmin, ipc.MsgStageUpdateReq: ClassAdmin, ipc.MsgUpdateCheckReq: ClassAdmin,
@@ -96,6 +100,8 @@ var neverAccepted = map[string]bool{
 	ipc.MsgPaneSizes: true, ipc.MsgPluginError: true, ipc.MsgLinkLost: true, ipc.MsgHighlightPane: true,
 	ipc.MsgEventDismissed: true, ipc.MsgPaneSeen: true, ipc.MsgAuthChallenge: true,
 	ipc.MsgPluginFixResp: true, ipc.MsgPluginUpdateResp: true,
+	ipc.MsgArchivePaneResp: true, ipc.MsgArchiveListResp: true,
+	ipc.MsgArchiveRestoreResp: true, ipc.MsgArchiveDeleteResp: true,
 	// auth_proof is client→daemon, but only the login code (daemon/auth.go)
 	// reads it. On a logged-in conn it is refused like any outbound type.
 	ipc.MsgAuthProof: true,

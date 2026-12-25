@@ -25,6 +25,7 @@ Client-daemon model:
 - `internal/config/` — TOML configuration (`Load` reads, `Save` writes atomically through `internal/atomicfile`: a unique `<base>.*.tmp` + rename). `UIConfig.ShowDisclaimer` controls the startup welcome dialog (version + tip; the beta wording was dropped 2026-10). `settings.go` is the one settings table the TUI dialogs and the browser's Settings page both store through; `merge.go` (`MergeChanged`) is the TUI's exit save
 - `internal/daemon/` — Session manager, message routing, event queue (`event.go` — bounded, mutex-protected, watcher pub/sub for MCP)
 - `internal/persist/` — Atomic workspace/buffer persistence (JSON snapshots, binary ghost buffers)
+- `internal/archive/` — the local session archive: one directory per closed agent pane (manifest + session files), every copy read back and compared, published by rename. Knows no panes and no IPC; `internal/daemon/archive.go` decides what is stored and when originals go (`.claude/rules/daemon-lifecycle.md`)
 - `internal/atomicfile/` — the one safe write for every file quil rewrites (config, bindings, templates, instances, plugin files): a unique `<base>.*.tmp` temp + rename + one retry. The temp name keeps the target's stem so `ipc.IsQuilHomeEntry` accepts a crash leftover
 - `internal/logtail/` — reads the end of a log file (`Tail`, link-refusing) and joins the MCP logs (`JoinDir`); the TUI log viewer and the browser's Logs page share it
 - `internal/shellinit/` — Automatic OSC 7 + OSC 133 shell integration (embedded init scripts, `//go:embed`)

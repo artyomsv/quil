@@ -36,6 +36,7 @@ Quil exposes **36 MCP tools**: agents can manage [projects and tabs](mcp.md#proj
   - [Spawn a pane in a worktree](#spawn-a-pane-in-a-worktree)
   - [Run an AI pane in a Docker sandbox](#run-an-ai-pane-in-a-docker-sandbox)
   - [Run an AI pane in a Docker Sandboxes microVM (sbx)](#run-an-ai-pane-in-a-docker-sandboxes-microvm-sbx)
+  - [Archive a session and open it again](#archive-a-session-and-open-it-again)
   - [Resume a past session at pane creation](#resume-a-past-session-at-pane-creation)
   - [Custom plugins via TOML](#custom-plugins-via-toml)
   - [Lazygit integration](#lazygit-integration)
@@ -246,7 +247,7 @@ The default is `Alt+Shift+P` because `Ctrl+Shift+P` (the VS Code key) is interce
 
 ### Filter any long list
 
-Press `/` in a long list and type: the list narrows to the rows that contain your text, ignoring case, with the rows that start with it first. It works the same everywhere — the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, F1 → Shortcuts, Processes, Settings, Plugins, the `Ctrl+N` lists, *Worktrees from agents* and the notification sidebar.
+Press `/` in a long list and type: the list narrows to the rows that contain your text, ignoring case, with the rows that start with it first. It works the same everywhere — the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, F1 → Shortcuts, Processes, Settings, Plugins, the `Ctrl+N` lists, *Worktrees from agents*, *Archived sessions* and the notification sidebar.
 
 `Enter` acts on the highlighted row and clears the filter; `Esc` clears it (a second `Esc` backs out as before); `Shift+Enter` keeps the narrowed list and hands the letter keys back to the list. Nothing matching shows `"<text>" not found`.
 
@@ -258,7 +259,7 @@ Full key table: [Filtering a list](keybindings.md#filtering-a-list).
 
 ### Pane context menu
 
-Right-click a pane (with no text selection active — a selection still copies, unchanged) or press `Alt+A` (`quick_actions`, active pane) to open a popup with 15 actions: Input history, Enter/Exit focus mode, Open notes, Open lazygit, Open hunk, Open yazi, Copy worktree path, Rename pane, Move to tab…, Mute/Unmute notifications, Mark/Unmark for deletion, Mark/Unmark attention, Clear attention, Restart pane… (confirm), Close pane… (confirm). The menu shows the target pane's name as a header, and the target pane gets a blue highlight border while the menu is open. Hovering the mouse highlights the row under the cursor; `↑`/`↓`/`k`/`j` also navigate (disabled rows are skipped), `Enter` or a click executes, `Esc` or a click outside closes, and right-clicking another pane re-targets the menu. Action groups (view actions / pane settings / destructive) are separated by a blank line, keeping Restart/Close visually isolated (the menu falls back to a compact layout on short terminals, and on the shortest it also drops the name header).
+Right-click a pane (with no text selection active — a selection still copies, unchanged) or press `Alt+A` (`quick_actions`, active pane) to open a popup with 15 actions (16 on a Claude Code or Codex pane, which adds [Archive pane…](#archive-a-session-and-open-it-again) above Close pane…): Input history, Enter/Exit focus mode, Open notes, Open lazygit, Open hunk, Open yazi, Copy worktree path, Rename pane, Move to tab…, Mute/Unmute notifications, Mark/Unmark for deletion, Mark/Unmark attention, Clear attention, Restart pane… (confirm), Close pane… (confirm). The menu shows the target pane's name as a header, and the target pane gets a blue highlight border while the menu is open. Hovering the mouse highlights the row under the cursor; `↑`/`↓`/`k`/`j` also navigate (disabled rows are skipped), `Enter` or a click executes, `Esc` or a click outside closes, and right-clicking another pane re-targets the menu. Action groups (view actions / pane settings / destructive) are separated by a blank line, keeping Restart/Close visually isolated (the menu falls back to a compact layout on short terminals, and on the shortest it also drops the name header).
 
 **Copy worktree path** puts the folder Quil created for the pane's worktree on the clipboard, so you can `cd` there from another shell without walking the folders by hand. It copies the worktree root even after the pane's shell has moved deeper into it. A pane with no Quil-made worktree shows **Copy directory path** and copies its current folder. Right-clicking the pane's row in the sidebar opens the same menu.
 
@@ -436,6 +437,14 @@ A second sandbox backend. With the [`sbx`](https://docs.docker.com/ai/sandboxes/
 **Attach to a sandbox another tool owns.** When another tool creates and removes sandboxes (for example one per task), `←`/`→` also reaches every existing sandbox, the ones that mount the pane folder first. Quil then needs no profile, and never creates, changes or removes that sandbox; it checks that the pane folder is a writable folder of the sandbox and runs the agent there. MCP: `sandbox_sbx_name`.
 
 **Not yet:** sbx panes have no notifications, working spinner, input history or session resume, because Quil's hook program is not inside the cage. Full guide: [The sbx backend](sandbox-panes.md#the-sbx-backend-docker-sandboxes).
+
+### Archive a session and open it again
+
+An agent pane you do not need this week still runs its agent and uses memory. **Archive pane…** — in the pane's right-click menu (`Alt+A`) and in the command palette — stops the agent, closes the pane and keeps the session. It works for Claude Code and Codex panes that run on the machine itself, not in a sandbox. Quil refuses while the agent is working or waits for your answer. The menu leaves the row out on other panes and on a terminal under 20 rows; the palette always has it.
+
+**Archived sessions…** in the command palette, or `a` in the first step of the `Ctrl+N` dialog, lists what is kept, newest first: title, agent, folder, branch and age. `Enter` opens a session in a new tab of the active project, with its name, note and input history. If its folder no longer exists, Quil asks for another one. `d` and then `y` deletes a session for good; `/` filters the list; `r` refreshes it.
+
+The files are in `~/.quil/archive/` on the machine the pane ran on. Quil deletes the agent's own session file only after it read the stored copy back and compared it, and it never overwrites a different session file when it puts one back. The archive is the only copy after that, it is not encrypted, and it holds **no code**: your folder and worktree stay where they are, and the confirm warns when the branch has commits you did not push.
 
 ### Resume a past session at pane creation
 

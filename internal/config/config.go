@@ -1230,6 +1230,12 @@ func SessionsDir() string {
 	return filepath.Join(QuilDir(), "sessions")
 }
 
+// ArchiveDir holds the archived agent sessions, one directory per entry
+// (internal/archive). For a session archived there it is the only copy.
+func ArchiveDir() string {
+	return filepath.Join(QuilDir(), "archive")
+}
+
 // UpdateDir returns the root directory of the auto-update pipeline:
 // staged binaries, the daemon-owned state.json, and the TUI-owned
 // notified.json all live under it.

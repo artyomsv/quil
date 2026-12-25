@@ -126,6 +126,22 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	return rec, nil
 }
 
+// WritePersistedSession records a session for a pane, as the hook would. The
+// daemon calls it when it opens an archived session: the restore path resumes
+// what this record names.
+func WritePersistedSession(quilDir, paneID, sessionID, transcriptPath string) error {
+	if quilDir == "" {
+		return errors.New("codexhook: empty quilDir")
+	}
+	if err := validatePaneID(paneID); err != nil {
+		return err
+	}
+	if !IsValidSessionID(sessionID) {
+		return errors.New("codexhook: invalid session id")
+	}
+	return writeSessionFile(HookEnv{QuilDir: quilDir, PaneID: paneID}, sessionID, transcriptPath)
+}
+
 // RemovePersistedSession deletes the record for a pane id, so no later read can
 // return it. A missing file is success — the caller wants the record GONE, and
 // "was never there" satisfies that.

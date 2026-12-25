@@ -1541,7 +1541,10 @@ type VersionRespPayload struct {
 // VersionRespPayload.Requests. Add a type here when it is new enough that an
 // older daemon would drop it silently — or a request FIELD an older daemon
 // would ignore where ignoring it is unsafe (FeatureSandboxClaudeConfig).
-var GatedRequests = []string{MsgCreateFromTemplateReq, MsgListClientsReq, FeatureSandboxClaudeConfig}
+var GatedRequests = []string{
+	MsgCreateFromTemplateReq, MsgListClientsReq, FeatureSandboxClaudeConfig,
+	MsgArchivePaneReq, MsgArchiveListReq, MsgArchiveRestoreReq, MsgArchiveDeleteReq,
+}
 
 // FeatureSandboxClaudeConfig is listed in GatedRequests by a daemon that honours
 // SandboxSpec.ClaudeConfig. A daemon that predates it ignores the field, so an

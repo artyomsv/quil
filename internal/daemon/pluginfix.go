@@ -322,6 +322,11 @@ func (d *Daemon) startFixIf(pane *Pane, argv []string, label, then string, eligi
 		pane.lifecycleMu.Unlock()
 		return fmt.Errorf("pane is still creating worktree %s", branch)
 	}
+	if pane.archiving {
+		pane.PluginMu.Unlock()
+		pane.lifecycleMu.Unlock()
+		return errors.New("the pane is being archived")
+	}
 	if running := pane.FixLabel; running != "" {
 		pane.PluginMu.Unlock()
 		pane.lifecycleMu.Unlock()

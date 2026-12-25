@@ -725,6 +725,8 @@ func (m Model) dispatchDialogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleConfirmKey(msg)
 	case dialogAgentWorktrees:
 		return m.handleAgentWTKey(msg)
+	case dialogArchive:
+		return m.handleArchiveKey(msg)
 	case dialogCreatePane:
 		return m.handleCreatePaneKey(msg)
 	case dialogCreatePaneSetup:
@@ -1275,6 +1277,9 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if kind == confirmKindAgentWT {
 			return m.sendAgentWTAct(removeWorktree, deleteBranch, confirmedBranches)
 		}
+		if kind == confirmKindArchivePane {
+			return m.sendArchivePane(id)
+		}
 
 		// Stop-daemon requires explicit `y` — Enter is the universal
 		// select/commit key across every menu and toggle, so accepting it
@@ -1618,6 +1623,8 @@ func (m Model) renderDialog() string {
 		content = m.renderConfirmDialog()
 	case dialogAgentWorktrees:
 		content = m.renderAgentWTDialog()
+	case dialogArchive:
+		content = m.renderArchiveDialog()
 	case dialogCreatePane:
 		content = m.renderCreatePaneDialog()
 		// Auto-fit so plugin rows never wrap — e.g. a greyed entry that
@@ -2084,6 +2091,8 @@ func (m Model) renderConfirmDialog() string {
 		b.WriteString("  " + dialogSubtle.Render("The process is killed and respawned in place."))
 		b.WriteString("\n")
 		b.WriteString("  " + dialogSubtle.Render("AI panes resume their recorded session."))
+	case confirmKindArchivePane:
+		m.renderArchivePaneConfirm(&b)
 	case confirmKindKillProcess:
 		// The name comes from the daemon's process table, which under --remote
 		// is a machine the user may not control, so it is sanitized and bounded
@@ -2576,6 +2585,12 @@ func (m Model) handleCreatePaneKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// holds two plugins and the plain one wins on a display-name prefix.
 		m.dialog = dialogNone
 		m.createPaneStep = 0
+		return m, nil
+
+	case "a":
+		if m.createPaneStep == 0 {
+			return m.openArchive()
+		}
 		return m, nil
 
 	case "up", "k":
@@ -3350,7 +3365,7 @@ func (m Model) renderCreatePaneDialog() string {
 		}
 
 		b.WriteByte('\n')
-		b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "/ filter  Esc cancel", inner)))
+		b.WriteString(dialogSubtle.Render(m.filterFooter(filterScope, "/ filter  a archived sessions  Esc cancel", inner)))
 
 	case 1:
 		// Step 1: Select plugin within category

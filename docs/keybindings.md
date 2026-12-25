@@ -343,7 +343,7 @@ editor is open.
 
 ## Filtering a list
 
-Every long list takes a filter: the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, **F1 → Shortcuts**, **Processes**, **Settings** and its Notifications page, **Plugins**, the `Ctrl+N` category / plugin / instance lists, *Worktrees from agents*, and the notification sidebar.
+Every long list takes a filter: the directory browser (new pane, new project, new from template), the recent-folder and git-repo pick lists, the session picker, kube contexts, input history, **F1 → Shortcuts**, **Processes**, **Settings** and its Notifications page, **Plugins**, the `Ctrl+N` category / plugin / instance lists, *Worktrees from agents*, *Archived sessions*, and the notification sidebar.
 
 | Key | Action |
 |---|---|

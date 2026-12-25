@@ -570,6 +570,9 @@ func (d *Detail) consume(line []byte, lineNo int, typedMark []byte) {
 	}
 }
 
+// Title is the display title of the transcript at path, "" when it has none.
+func Title(path string) string { return readTitle(path) }
+
 // readTitle returns the first typed human prompt in the head of a transcript,
 // sanitized to a single line. Any failure yields "" — a session with no title
 // still lists, it just displays by ID.

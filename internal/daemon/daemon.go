@@ -4494,6 +4494,9 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 			w.pane.colsSeq = seqs[i]
 		}
 		w.pane.PluginMu.Unlock()
+		// Every size reaches the cursor tracker as it is recorded, so a shrink
+		// that clamped the cursor is not undone by the grow after it.
+		w.pane.resizeQueryTracker(int(w.cols), int(w.rows))
 
 		d.repaintAfterResize(w.pane, w.typ)
 	}

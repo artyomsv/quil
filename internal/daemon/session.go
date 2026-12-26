@@ -467,7 +467,7 @@ type Pane struct {
 	// production wedge). The writer goroutine parks harmlessly instead, and
 	// EnqueueInput never blocks. Channels are created lazily by
 	// EnsureInputWriter; StopInput ends the writer on pane teardown.
-	inputCh       chan []byte
+	inputCh       chan paneInput
 	inputDone     chan struct{}
 	inputOnce     sync.Once
 	inputStopOnce sync.Once
@@ -649,10 +649,19 @@ type SessionManager struct {
 // instead of blocking the daemon.
 const inputQueueSize = 256
 
+// paneInput is one queued stdin write. run, when nonzero, is the ptyGen of the
+// child the bytes were written for, and the writer drops them once that child
+// has been replaced. Zero is input for whichever child is running when the
+// writer gets to it, which is what typed keys want.
+type paneInput struct {
+	data []byte
+	run  uint64
+}
+
 // EnsureInputWriter lazily starts the pane's dedicated PTY input goroutine.
 func (p *Pane) EnsureInputWriter() {
 	p.inputOnce.Do(func() {
-		p.inputCh = make(chan []byte, inputQueueSize)
+		p.inputCh = make(chan paneInput, inputQueueSize)
 		p.inputDone = make(chan struct{})
 		go p.inputWriter()
 	})
@@ -663,6 +672,17 @@ func (p *Pane) EnsureInputWriter() {
 // and the caller decides how to surface the drop.
 func (p *Pane) EnqueueInput(data []byte) bool {
 	_, ok := p.enqueueInputSeq(data)
+	return ok
+}
+
+// EnqueueInputForRun is EnqueueInput for bytes that only the child of PTY
+// generation run may receive: an answer to that child's own question. The
+// queue is the same one, so the bytes keep their place among typed input, but
+// the writer drops them when a restart has replaced that child by the time it
+// drains them. Checked at enqueue instead, a reply queued behind input a busy
+// child had not read yet still reached its replacement.
+func (p *Pane) EnqueueInputForRun(data []byte, run uint64) bool {
+	_, ok := p.enqueue(paneInput{data: data, run: run})
 	return ok
 }
 
@@ -679,9 +699,13 @@ func (p *Pane) EnqueueInput(data []byte) bool {
 // answer, so the degradation is toward the pre-existing behaviour rather than
 // toward a stall.
 func (p *Pane) enqueueInputSeq(data []byte) (uint64, bool) {
+	return p.enqueue(paneInput{data: data})
+}
+
+func (p *Pane) enqueue(in paneInput) (uint64, bool) {
 	p.EnsureInputWriter()
 	select {
-	case p.inputCh <- data:
+	case p.inputCh <- in:
 		return p.inputEnqueued.Add(1), true
 	default:
 		return 0, false
@@ -725,31 +749,33 @@ func (p *Pane) inputWriter() {
 		select {
 		case <-p.inputDone:
 			return
-		case data := <-p.inputCh:
-			p.writeInput(data)
+		case in := <-p.inputCh:
+			p.writeInput(in)
 		}
 	}
 }
 
 // writeInput performs one queued write and then marks the item drained.
 //
-// inputWritten counts items that have LEFT the queue, whatever the outcome — a
-// nil PTY and a failed write both mean this item will never reach the child, so
-// a counter that skipped them would stall forever and leave the redraw throttle
-// treating every later kick as still-queued.
-func (p *Pane) writeInput(data []byte) {
+// inputWritten counts items that have LEFT the queue, whatever the outcome: a
+// nil PTY, a failed write and an item for a replaced child all mean it will
+// never reach the child, so a counter that skipped them would stall forever and
+// leave the redraw throttle treating every later kick as still-queued.
+func (p *Pane) writeInput(in paneInput) {
 	defer p.markInputWritten()
 
+	// The PTY and its generation in one span: a restart swaps both together.
 	p.PluginMu.Lock()
 	pty := p.PTY
+	stale := in.run != 0 && in.run != p.ptyGen
 	p.PluginMu.Unlock()
-	if pty == nil {
+	if pty == nil || stale {
 		return
 	}
 	// May block until the child reads or the PTY is closed — both are fine
 	// here, on the pane's own goroutine. A close while blocked errors the
 	// Write, and the next loop sees inputDone.
-	if _, err := pty.Write(data); err != nil {
+	if _, err := pty.Write(in.data); err != nil {
 		logger.Debug("pane %s: input write: %v", p.ID, err)
 	}
 }

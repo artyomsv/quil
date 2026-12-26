@@ -118,15 +118,37 @@ func (t *queryTracker) handleDSR(params ansi.Params) bool {
 // feed writes output through the tracker, at the pane's current size, and
 // returns the answers to the queries in it when answer is true.
 func (t *queryTracker) feed(data []byte, cols, rows int, answer bool) [][]byte {
-	if cols > 0 && rows > 0 && (cols != t.cols || rows != t.rows) {
-		t.em.Resize(cols, rows)
-		t.cols, t.rows = cols, rows
-	}
+	t.resize(cols, rows)
 	t.answering, t.answers = answer, nil
 	_, _ = t.em.Write(data) // an in-memory grid; it cannot fail short of a closed emulator
 	answers := t.answers
 	t.answering, t.answers = false, nil
 	return answers
+}
+
+// resize gives the tracker's screen a new size. A shrink clamps the cursor
+// into it, as it does on every client, and growing back does not undo that.
+func (t *queryTracker) resize(cols, rows int) {
+	if cols > 0 && rows > 0 && (cols != t.cols || rows != t.rows) {
+		t.em.Resize(cols, rows)
+		t.cols, t.rows = cols, rows
+	}
+}
+
+// resizeQueryTracker applies a size the pane was just given to its tracker,
+// when it has one. applyResizes calls it for every size it records, so a
+// shrink and a grow with no output between them both reach the tracker: feed
+// alone sees only the size at the next chunk, and would answer from a cursor
+// no client clamped. Not called for resizeKick's PTY-only nudge, which no
+// client is told about.
+//
+// Takes queryMu only: the caller must not hold PluginMu.
+func (p *Pane) resizeQueryTracker(cols, rows int) {
+	p.queryMu.Lock()
+	defer p.queryMu.Unlock()
+	if p.queryTracker != nil {
+		p.queryTracker.resize(cols, rows)
+	}
 }
 
 // containsQuery reports whether a query this file answers appears in
@@ -157,9 +179,9 @@ func lastBytes(tail, data []byte, n int) []byte {
 //
 // Called after the chunk is in OutputBuf and outside every other pane lock:
 // queryMu is taken before PluginMu (paneSize, queryPrimer) and never under it.
-// The answers go through EnqueueInput, the pane's one PTY writer, which never
-// blocks; a full queue drops the answer, and the program then times out as it
-// did before this existed.
+// The answers go through EnqueueInputForRun, the pane's one PTY writer, which
+// never blocks; a full queue drops the answer, and the program then times out
+// as it did before this existed.
 func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromChild bool) {
 	pane.queryMu.Lock()
 	if generation != 0 && generation != pane.queryGen {
@@ -194,19 +216,12 @@ func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromC
 	answers := t.feed(data, cols, rows, fromChild)
 	pane.queryMu.Unlock()
 
-	if len(answers) == 0 {
-		return
-	}
-	// A restart can land between this chunk's flush and here; the answer
-	// belongs to the child that asked, never to its replacement.
-	pane.PluginMu.Lock()
-	current := generation == 0 || (generation == pane.ptyGen && pane.PTY != nil)
-	pane.PluginMu.Unlock()
-	if !current {
-		return
-	}
+	// The answer belongs to the child that asked, never to its replacement. A
+	// restart can land after this chunk's flush, or while the answer waits
+	// behind input the child has not read yet, so the writer is what checks:
+	// it drops an answer whose run has been replaced when it gets to it.
 	for _, a := range answers {
-		if !pane.EnqueueInput(a) {
+		if !pane.EnqueueInputForRun(a, generation) {
 			logger.Debug("pane %s: terminal query answer dropped: input queue full", pane.ID)
 		}
 	}

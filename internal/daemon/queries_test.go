@@ -2,8 +2,11 @@ package daemon
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/artyomsv/quil/internal/ipc"
 )
 
 // queryTestPane is a pane with a recording PTY at generation 1, 80x24.
@@ -183,5 +186,67 @@ func TestAnswerQueries_SupersededRunGetsNoAnswer(t *testing.T) {
 	d.answerQueries(pane, []byte("\x1b[6n"), 1, true)
 	if got := inputSoFar(t, pane, rec); got != "" {
 		t.Fatalf("an answer for run 1 reached run 2: pty input = %q", got)
+	}
+}
+
+// The answer can also be current when it is queued and stale by the time the
+// writer reaches it: here it waits behind a write the first child never reads,
+// and a restart replaces that child before the write gives up.
+func TestAnswerQueries_AnswerQueuedAcrossARestartIsDropped(t *testing.T) {
+	d, pane, _ := queryTestPane(t)
+	old := newWedgedSession()
+	var release sync.Once
+	unwedge := func() { release.Do(func() { close(old.release) }) }
+	t.Cleanup(unwedge)
+	pane.PluginMu.Lock()
+	pane.PTY = old
+	pane.PluginMu.Unlock()
+
+	// The writer takes this and stays in the first child's Write.
+	if !pane.EnqueueInput([]byte("typed")) {
+		t.Fatal("input queue full")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for old.writeCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the input writer never reached the first child's Write")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The first child asks; its answer is current now and queues behind the
+	// stuck write.
+	d.flushChildOutput(pane.ID, []byte("$ \x1b[6n"), 1)
+
+	// A restart in place, then the stuck write returns.
+	next := &recordingSession{}
+	pane.PluginMu.Lock()
+	pane.PTY = next
+	pane.ptyGen = 2
+	pane.PluginMu.Unlock()
+	unwedge()
+
+	if got := inputSoFar(t, pane, next); got != "" {
+		t.Fatalf("the first child's answer reached its replacement: pty input = %q", got)
+	}
+}
+
+// A size change with no output after it still reaches the tracker. Every
+// client clamps the cursor into a smaller screen and keeps it there when the
+// screen grows back; a tracker that only resized on output would skip the
+// shrink and answer from where the cursor was before it.
+func TestQueryTracker_FollowsResizesWithNoOutputBetween(t *testing.T) {
+	d, pane, rec := queryTestPane(t)
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
+		t.Fatalf("pty input = %q, want %q", got, "\x1b[1;1R")
+	}
+	d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
+
+	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
+	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 80, Rows: 24}})
+
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[10;40R" {
+		t.Fatalf("pty input = %q, want the cursor where the 40x10 screen left it, %q", got, "\x1b[10;40R")
 	}
 }

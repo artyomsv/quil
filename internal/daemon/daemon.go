@@ -385,10 +385,10 @@ type Daemon struct {
 	afterHoldOutput   func(paneID string)
 	beforeFinishHold  func(c *ipc.Conn)
 	afterFlushPublish func(paneID string)
-	// afterResizeRecord is a test seam too: applyResizes calls it between
-	// recording a pane's new size and handing that size to the pane's cursor
-	// tracker, with the pane's queryMu held. Nil in production.
-	afterResizeRecord func(pane *Pane)
+	// afterPTYResize is a test seam too: applyResizes calls it right after a
+	// pane's PTY resize, before the size is recorded and before the cursor
+	// tracker has it, with the pane's queryMu held. Nil in production.
+	afterPTYResize func(pane *Pane)
 
 	// tokens is tokens.json; audit is audit.log; auth is the TCP login state
 	// and the tokenID → conns index (auth.go). tokens and audit are nil when
@@ -4389,6 +4389,7 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 	type todo struct {
 		pane         *Pane
 		pty          apty.Session
+		gen          uint64 // pty's ptyGen, read with it
 		typ          string
 		cols, rows   uint16
 		prevC, prevR int
@@ -4423,14 +4424,14 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 		// broadcast). Guard fields are PluginMu-protected; the Resize syscall
 		// runs outside the lock.
 		pane.PluginMu.Lock()
-		pty, typ := pane.PTY, pane.Type
+		pty, gen, typ := pane.PTY, pane.ptyGen, pane.Type
 		same := pane.appliedCols == int(it.Cols) && pane.appliedRows == int(it.Rows)
 		prevC, prevR := pane.appliedCols, pane.appliedRows
 		pane.PluginMu.Unlock()
 		if pty == nil || same {
 			continue
 		}
-		w := todo{pane, pty, typ, it.Cols, it.Rows, prevC, prevR}
+		w := todo{pane, pty, gen, typ, it.Cols, it.Rows, prevC, prevR}
 		// A pane named twice in one batch is resized once, to its last size.
 		// Otherwise each copy passes the guard above, which reads the size
 		// applied BEFORE this batch.
@@ -4460,7 +4461,20 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 
 	var failed []ipc.ResizePanePayload
 	for i, w := range work {
-		if err := w.pty.Resize(w.rows, w.cols); err != nil {
+		// queryMu (taken before PluginMu, as answerQueries does) is held from
+		// the PTY resize until the cursor tracker has the size. Output the
+		// child wrote after the resize then waits for it, so the tracker never
+		// reads it at the old size, and two resizes that overlap (from two
+		// conns while control changes hands) reach the tracker in the order the
+		// PTY took them. The resize call does not wait on the pane's output:
+		// streamPTYOutput's reader keeps reading while a flush waits here.
+		w.pane.queryMu.Lock()
+		err := w.pty.Resize(w.rows, w.cols)
+		if d.afterPTYResize != nil {
+			d.afterPTYResize(w.pane)
+		}
+		if err != nil {
+			w.pane.queryMu.Unlock()
 			// Record nothing on failure: a transient Resize error must not make
 			// the guard believe this size was applied, or the TUI's next
 			// identical re-send would be skipped and the failed resize never
@@ -4488,15 +4502,16 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 		// goroutine while handleAttach (another conn), the PTY output goroutine's
 		// resizeKick, and snapshot() all read them concurrently.
 		//
-		// queryMu is held from before the record until the cursor tracker has
-		// the size (taken before PluginMu, as answerQueries does), so sizes
-		// reach the tracker in the order they are recorded. Two resizes can
-		// overlap, from two conns while control changes hands; released
-		// between the two steps, the earlier one's smaller size could reach the
-		// tracker after the later one's, and clamp a cursor the child had moved
-		// at the size every client ends up with.
-		w.pane.queryMu.Lock()
+		// Nothing is recorded when a restart has replaced the PTY since: the
+		// size went to the old child. Recorded, it would tell the same-size
+		// guard the new child has it too, and the client's next re-send of it
+		// would be skipped.
 		w.pane.PluginMu.Lock()
+		if w.pane.ptyGen != w.gen {
+			w.pane.PluginMu.Unlock()
+			w.pane.queryMu.Unlock()
+			continue
+		}
 		w.pane.appliedCols, w.pane.appliedRows = int(w.cols), int(w.rows)
 		w.pane.Cols, w.pane.Rows = int(w.cols), int(w.rows)
 		// Never backwards. Should another batch's newer announcement already
@@ -4507,12 +4522,9 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 			w.pane.colsSeq = seqs[i]
 		}
 		w.pane.PluginMu.Unlock()
-		if d.afterResizeRecord != nil {
-			d.afterResizeRecord(w.pane)
-		}
-		// Every size reaches the cursor tracker as it is recorded, so a shrink
-		// that clamped the cursor is not undone by the grow after it.
-		w.pane.resizeQueryTrackerLocked(int(w.cols), int(w.rows))
+		// Every size reaches the cursor tracker as the PTY takes it, so a
+		// shrink that clamped the cursor is not undone by the grow after it.
+		w.pane.noteQueryResizeLocked(w.gen, int(w.cols), int(w.rows))
 		w.pane.queryMu.Unlock()
 
 		d.repaintAfterResize(w.pane, w.typ)
@@ -7705,6 +7717,7 @@ func (d *Daemon) idleChecker() {
 		case <-ticker.C:
 			d.checkIdlePanes()
 			d.sweepIdleOverlays(time.Now())
+			d.sweepIdleQueryTrackers(time.Now())
 		}
 	}
 }

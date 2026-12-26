@@ -566,13 +566,19 @@ type Pane struct {
 	// is how much of OutputBuf a new tracker is primed from: a restart in place
 	// leaves the previous run's bytes in OutputBuf, and the clients start the
 	// new run on a reset screen. Output with a newer generation resets all of
-	// it. Guarded by queryMu, which is taken before PluginMu and never while
+	// it, and output with an older one is ignored. querySizes is the sizes this
+	// run's output was written at, each with the byte count it took effect at,
+	// kept while no tracker exists so a new one replays that output at its own
+	// sizes. queryAskedAt is when the child last asked, for the idle sweep.
+	// Guarded by queryMu, which is taken before PluginMu and never while
 	// holding it.
 	queryMu       sync.Mutex
 	queryTracker  *queryTracker
 	queryTail     []byte
 	queryGen      uint64
 	queryGenBytes int
+	querySizes    []querySize
+	queryAskedAt  time.Time
 	// Pending is true between restore and first spawn for a deferred pane: the
 	// model + ghost buffer exist but no PTY has been created yet. Runtime-only,
 	// never persisted. Cleared by ensurePaneSpawned.

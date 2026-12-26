@@ -1,9 +1,9 @@
 package daemon
 
 import (
-	"bytes"
 	"io"
 	"log"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
@@ -31,27 +31,66 @@ import (
 //
 // The cursor is followed by a private emulator per pane, created when the
 // child first asks one of these queries and primed from OutputBuf, which holds
-// this child's own stream (flushOutput resets it on the child's
-// first byte). A pane that never asks costs nothing. Only the child's own
-// output is answered: text the daemon writes into a pane (a plugin notice, the
-// sandbox sign-in) moves the tracked cursor like any other output, but a query
-// inside it is not answered, so nothing the daemon shows can type into the
-// pane. The answers are built here from the cursor position alone; the
-// emulator's own replies never reach the pane (see newQueryTracker).
+// this child's own stream (flushOutput resets it on the child's first byte),
+// at the sizes that output was written at (querySizes). A pane that never
+// asks costs nothing, and the idle sweep drops a tracker the child has
+// stopped asking through. Only the child's own output is answered: text the
+// daemon writes into a pane (a plugin notice, the sandbox sign-in) moves the
+// tracked cursor like any other output, but a query inside it is not
+// answered, so nothing the daemon shows can type into the pane. The answers
+// are built here from the cursor position alone; the emulator's own replies
+// never reach the pane (see newQueryTracker).
+//
+// The tracker follows the PTY's size, not the size clients were told: the
+// child reads its size from the PTY, and applyResizes records the size a PTY
+// was actually given as the pane's. applyResizes holds queryMu from the PTY
+// resize until the tracker has the size, so output is read at the size the
+// child wrote it at, and two resizes reach the tracker in the order the PTY
+// took them.
 //
 // Answered by quil itself, so the replies are fixed: DSR 5 is the VT100 reply
 // `CSI 0n` (x/vt's own reply is the DEC private form `CSI ? 0n`, which answers
 // `CSI ? 5n` instead), and DSR 6 is `CSI row;col R`, one-based.
-const (
-	queryCursorPosition = "\x1b[6n"
-	queryStatus         = "\x1b[5n"
-	answerStatusOK      = "\x1b[0n"
-)
+const answerStatusOK = "\x1b[0n"
+
+// maxQueryParamLen bounds the parameter bytes of a query this file finds
+// ("6", "06", "6;1"), so a query split across reads is found from a short
+// tail and a run of digits is never scanned to its end.
+const maxQueryParamLen = 13
 
 // queryTailLen is how much of a chunk's end is kept until a tracker exists:
-// one byte short of a whole query, so a query split across two reads is seen
-// whole in tail+chunk, and a whole one is never counted twice.
-const queryTailLen = len(queryCursorPosition) - 1
+// one byte short of the longest query, so a query split across two reads is
+// seen whole across the boundary.
+const queryTailLen = 2 + maxQueryParamLen // ESC [ and the parameters, not the final n
+
+// maxQueryTrackerCells bounds the screen a tracker follows. Sizes come from
+// clients and reach 65535x65535 on Unix, and an emulator costs about 240
+// bytes a cell on top of a fixed 4.5 MB, so a pane larger than this is not
+// tracked and its queries go unanswered, as they did before this existed.
+// 131072 cells is 640x204: a 4K screen at a 6-pixel font.
+const maxQueryTrackerCells = 1 << 17
+
+// queryTrackerIdle is how long a tracker outlives the child's last query. A
+// tracker keeps about 4.7 MB however small the pane (x/vt allocates a 4 MB
+// parser buffer up front, with no way to ask for less), and the child asks
+// rarely: atuin once per search. sweepIdleQueryTrackers drops it from the
+// idle tick; the next query builds a new one from OutputBuf and querySizes.
+const queryTrackerIdle = time.Minute
+
+// maxQuerySizes bounds a run's size log. A burst of resizes with no output
+// between them takes one entry; past the cap the oldest go, and a tracker
+// primed from before the first left starts at that one's size.
+const maxQuerySizes = 64
+
+// querySize is one size a run's output was written at, from byte at of the
+// run on. minCols and minRows are the smallest it passed through at that
+// same byte count: a shrink and a grow with no output between them leave one
+// entry, and the shrink still clamps the cursor.
+type querySize struct {
+	at               int
+	cols, rows       int
+	minCols, minRows int
+}
 
 // queryTracker follows one pane's cursor through its output and collects the
 // answers to the queries it sees while answering is on.
@@ -62,8 +101,13 @@ type queryTracker struct {
 	answers    [][]byte
 }
 
-// newQueryTracker builds a tracker at the pane's size, or returns nil when the
-// emulator cannot be made safe to write to.
+// trackableSize reports whether a tracker may follow a screen of this size.
+func trackableSize(cols, rows int) bool {
+	return cols > 0 && rows > 0 && int64(cols)*int64(rows) <= maxQueryTrackerCells
+}
+
+// newQueryTracker builds a tracker at a size, or returns nil when the size is
+// too large to follow or the emulator cannot be made safe to write to.
 //
 // An x/vt emulator writes its own replies to queries into an io.Pipe, and a
 // pipe write blocks until something reads it; renderScreenshot and the TUI run
@@ -75,8 +119,8 @@ type queryTracker struct {
 // hand back something other than an *io.PipeWriter, nothing is tracked rather
 // than risk a write that blocks the pane's output for good.
 func newQueryTracker(cols, rows int) *queryTracker {
-	if cols < 1 || rows < 1 {
-		cols, rows = 80, 24 // the size a pane spawns at before its first resize
+	if !trackableSize(cols, rows) {
+		return nil
 	}
 	em := vt.NewEmulator(cols, rows)
 	pw, ok := em.InputPipe().(*io.PipeWriter)
@@ -115,10 +159,12 @@ func (t *queryTracker) handleDSR(params ansi.Params) bool {
 	return true
 }
 
-// feed writes output through the tracker, at the pane's current size, and
-// returns the answers to the queries in it when answer is true.
-func (t *queryTracker) feed(data []byte, cols, rows int, answer bool) [][]byte {
-	t.resize(cols, rows)
+// feed writes output through the tracker at its current size, and returns the
+// answers to the queries in it when answer is true.
+func (t *queryTracker) feed(data []byte, answer bool) [][]byte {
+	if len(data) == 0 {
+		return nil
+	}
 	t.answering, t.answers = answer, nil
 	_, _ = t.em.Write(data) // an in-memory grid; it cannot fail short of a closed emulator
 	answers := t.answers
@@ -126,38 +172,76 @@ func (t *queryTracker) feed(data []byte, cols, rows int, answer bool) [][]byte {
 	return answers
 }
 
-// resize gives the tracker's screen a new size. A shrink clamps the cursor
-// into it, as it does on every client, and growing back does not undo that.
-func (t *queryTracker) resize(cols, rows int) {
-	if cols > 0 && rows > 0 && (cols != t.cols || rows != t.rows) {
+// resize gives the tracker's screen a new size, and reports false, leaving the
+// tracker as it was, when the size is too large to follow. A shrink clamps the
+// cursor into it, as it does on every client, and growing back does not undo
+// that.
+func (t *queryTracker) resize(cols, rows int) bool {
+	if !trackableSize(cols, rows) {
+		return false
+	}
+	if cols != t.cols || rows != t.rows {
 		t.em.Resize(cols, rows)
 		t.cols, t.rows = cols, rows
 	}
+	return true
 }
 
-// resizeQueryTrackerLocked applies a size the pane was just given to its
-// tracker, when it has one. applyResizes calls it for every size it records,
-// so a shrink and a grow with no output between them both reach the tracker:
-// feed alone sees only the size at the next chunk, and would answer from a
-// cursor no client clamped. Not called for resizeKick's PTY-only nudge, which
-// no client is told about.
-//
-// The caller holds queryMu, taken before it recorded the size, so the tracker
-// takes sizes in the order they were recorded.
-func (p *Pane) resizeQueryTrackerLocked(cols, rows int) {
-	if p.queryTracker != nil {
-		p.queryTracker.resize(cols, rows)
-	}
+// apply follows one size log entry: through its smallest size, so a cursor
+// that shrink clamped stays clamped, then to its last.
+func (t *queryTracker) apply(s querySize) bool {
+	return t.resize(s.minCols, s.minRows) && t.resize(s.cols, s.rows)
 }
 
-// containsQuery reports whether a query this file answers appears in
-// tail+data.
-func containsQuery(tail, data []byte) bool {
-	s := data
-	if len(tail) > 0 {
-		s = append(append(make([]byte, 0, len(tail)+len(data)), tail...), data...)
+// queryEndsIn reports whether b holds a DSR 5 or DSR 6 query whose final byte
+// is at index from or later. A query is matched as the tracker's handler reads
+// it: ESC [, parameters of digits and semicolons, n, and a first parameter of
+// 5 or 6 however many leading zeros it has.
+func queryEndsIn(b []byte, from int) bool {
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] != 0x1b || b[i+1] != '[' {
+			continue
+		}
+		first, digits, inFirst := 0, 0, true
+		for j := i + 2; j < len(b) && j-(i+2) <= maxQueryParamLen; j++ {
+			c := b[j]
+			if c >= '0' && c <= '9' {
+				if inFirst {
+					digits++
+					if first < 100 {
+						first = first*10 + int(c-'0')
+					}
+				}
+				continue
+			}
+			if c == ';' {
+				inFirst = false
+				continue
+			}
+			if c == 'n' && j >= from && digits > 0 && (first == 5 || first == 6) {
+				return true
+			}
+			break
+		}
 	}
-	return bytes.Contains(s, []byte(queryCursorPosition)) || bytes.Contains(s, []byte(queryStatus))
+	return false
+}
+
+// queryAsked reports whether the child asked a query in data, including one
+// that began in tail, the end of its previous chunk. data is searched where it
+// is; only the few bytes either side of the boundary are copied, to the stack.
+func queryAsked(tail, data []byte) bool {
+	if queryEndsIn(data, 0) {
+		return true
+	}
+	if len(tail) == 0 {
+		return false
+	}
+	var buf [2 * queryTailLen]byte
+	window := append(buf[:0], tail[max(len(tail)-queryTailLen, 0):]...)
+	from := len(window)
+	window = append(window, data[:min(len(data), queryTailLen)]...)
+	return queryEndsIn(window, from)
 }
 
 // lastBytes returns a copy of the last n bytes of tail+data.
@@ -172,6 +256,16 @@ func lastBytes(tail, data []byte, n int) []byte {
 	return s
 }
 
+// paneQuerySize is the pane's recorded size, or the size a pane spawns at
+// before its first resize when none is recorded. Takes PluginMu.
+func paneQuerySize(pane *Pane) (cols, rows int) {
+	cols, rows = paneSize(pane)
+	if cols < 1 || rows < 1 {
+		return 80, 24
+	}
+	return cols, rows
+}
+
 // answerQueries follows a flushed chunk through the pane's tracker and queues
 // the answers to the queries in it. fromChild says the bytes came from the
 // pane's own program (streamPTYOutput); only those are answered.
@@ -184,35 +278,34 @@ func lastBytes(tail, data []byte, n int) []byte {
 func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromChild bool) {
 	pane.queryMu.Lock()
 	if generation != 0 && generation != pane.queryGen {
-		// A newer run, which the clients start on a reset screen: the old
-		// tracker followed a screen that is gone.
-		pane.queryTracker, pane.queryTail = nil, nil
-		pane.queryGen, pane.queryGenBytes = generation, 0
+		if generation < pane.queryGen {
+			// A replaced run's chunk, late from its output goroutine after
+			// flushOutput's generation check: its screen is gone, and
+			// starting over for it would lose the current run's state.
+			pane.queryMu.Unlock()
+			return
+		}
+		pane.startQueryRunLocked(generation)
 	}
 	before := pane.queryGenBytes
 	pane.queryGenBytes += len(data)
 	t := pane.queryTracker
 	if t == nil {
-		if !fromChild || !containsQuery(pane.queryTail, data) {
+		if fromChild && queryAsked(pane.queryTail, data) {
+			t = pane.newRunTrackerLocked(len(data), before)
+		}
+		if t == nil {
 			if fromChild {
 				pane.queryTail = lastBytes(pane.queryTail, data, queryTailLen)
 			}
 			pane.queryMu.Unlock()
 			return
 		}
-		cols, rows := paneSize(pane)
-		if t = newQueryTracker(cols, rows); t == nil {
-			pane.queryMu.Unlock()
-			return
-		}
-		// Primed with this run's output before this chunk, not answering: a
-		// query in there was the child's earlier, already-timed-out question,
-		// and answering it now would type into whatever runs there today.
-		t.feed(queryPrimer(pane, len(data), before), cols, rows, false)
-		pane.queryTracker, pane.queryTail = t, nil
 	}
-	cols, rows := paneSize(pane)
-	answers := t.feed(data, cols, rows, fromChild)
+	answers := t.feed(data, fromChild)
+	if len(answers) > 0 {
+		pane.queryAskedAt = time.Now()
+	}
 	pane.queryMu.Unlock()
 
 	// The answer belongs to the child that asked, never to its replacement. A
@@ -223,6 +316,129 @@ func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromC
 		if !pane.EnqueueInputForRun(a, generation) {
 			logger.Debug("pane %s: terminal query answer dropped: input queue full", pane.ID)
 		}
+	}
+}
+
+// startQueryRunLocked begins a run's state. The clients start a new run on a
+// reset screen, at the size the pane has now; any resize from here on is
+// logged against the run's byte count. Caller holds queryMu.
+func (p *Pane) startQueryRunLocked(gen uint64) {
+	cols, rows := paneQuerySize(p)
+	p.queryTracker, p.queryTail = nil, nil
+	p.queryGen, p.queryGenBytes = gen, 0
+	p.querySizes = []querySize{{cols: cols, rows: rows, minCols: cols, minRows: rows}}
+}
+
+// newRunTrackerLocked builds the run's tracker when the child first asks. It
+// is primed with the run's output before this chunk, at the sizes that output
+// was written at, and not answering: a query in there was the child's earlier,
+// already-timed-out question, and answering it now would type into whatever
+// runs there today. Returns nil, tracking nothing, when a size is too large to
+// follow. Caller holds queryMu.
+func (p *Pane) newRunTrackerLocked(chunkLen, before int) *queryTracker {
+	primer := queryPrimer(p, chunkLen, before)
+	// The ring can have lost the bytes just before this chunk, the first half
+	// of a query split across reads among them; the tail still holds those.
+	if len(primer) < len(p.queryTail) {
+		primer = p.queryTail
+	}
+	start := before - len(primer) // where primer begins in the run
+
+	sizes := p.querySizes
+	if len(sizes) == 0 {
+		cols, rows := paneQuerySize(p)
+		sizes = []querySize{{cols: cols, rows: rows, minCols: cols, minRows: rows}}
+	}
+	// Output written while the pane was too large to follow cannot be
+	// replayed: start at the first size after the last such one, or track
+	// nothing when the pane is too large now.
+	for k := len(sizes) - 1; k >= 0; k-- {
+		if trackableSize(sizes[k].cols, sizes[k].rows) {
+			continue
+		}
+		if k == len(sizes)-1 {
+			return nil
+		}
+		sizes = sizes[k+1:]
+		if skip := sizes[0].at - start; skip > 0 {
+			primer = primer[min(skip, len(primer)):]
+			start += skip
+		}
+		break
+	}
+	base := sizes[0]
+	i := 0
+	for i < len(sizes) && sizes[i].at <= start {
+		base = sizes[i]
+		i++
+	}
+	t := newQueryTracker(base.cols, base.rows)
+	if t == nil {
+		return nil
+	}
+	pos := 0
+	for ; i < len(sizes); i++ {
+		cut := min(max(sizes[i].at-start, pos), len(primer))
+		t.feed(primer[pos:cut], false)
+		pos = cut
+		if !t.apply(sizes[i]) {
+			return nil
+		}
+	}
+	t.feed(primer[pos:], false)
+	p.queryTracker, p.queryTail, p.querySizes = t, nil, nil
+	return t
+}
+
+// noteQueryResizeLocked follows a size the PTY of run gen was just given: the
+// tracker takes it, or while there is none the run's size log does. A size too
+// large to follow drops the tracker.
+//
+// applyResizes calls it with queryMu held from before the PTY resize, so
+// output is read on the side of the resize the child wrote it on, and two
+// resizes reach it in the order the PTY took them. Not called for
+// resizeKick's PTY-only nudge, which leaves the recorded size as it was. A run
+// answerQueries has not seen yet is left alone: it starts at the size
+// recorded by then.
+func (p *Pane) noteQueryResizeLocked(gen uint64, cols, rows int) {
+	if gen != p.queryGen {
+		return
+	}
+	if t := p.queryTracker; t != nil {
+		if !t.resize(cols, rows) {
+			p.dropQueryTrackerLocked(cols, rows)
+		}
+		return
+	}
+	if n := len(p.querySizes); n > 0 && p.querySizes[n-1].at == p.queryGenBytes {
+		last := &p.querySizes[n-1]
+		last.cols, last.rows = cols, rows
+		last.minCols, last.minRows = min(last.minCols, cols), min(last.minRows, rows)
+		return
+	}
+	if len(p.querySizes) >= maxQuerySizes {
+		p.querySizes = append(p.querySizes[:0], p.querySizes[1:]...)
+	}
+	p.querySizes = append(p.querySizes, querySize{at: p.queryGenBytes, cols: cols, rows: rows, minCols: cols, minRows: rows})
+}
+
+// dropQueryTrackerLocked lets the tracker go, and keeps what a later one needs
+// to start from here: the size now, at the run's byte count now.
+func (p *Pane) dropQueryTrackerLocked(cols, rows int) {
+	p.queryTracker = nil
+	p.querySizes = []querySize{{at: p.queryGenBytes, cols: cols, rows: rows, minCols: cols, minRows: rows}}
+}
+
+// sweepIdleQueryTrackers drops every tracker the child has not asked through
+// for queryTrackerIdle. Run from idleChecker's tick, so it needs no goroutine
+// of its own.
+func (d *Daemon) sweepIdleQueryTrackers(now time.Time) {
+	for _, p := range d.session.AllPanes() {
+		p.queryMu.Lock()
+		if t := p.queryTracker; t != nil && now.Sub(p.queryAskedAt) >= queryTrackerIdle {
+			p.dropQueryTrackerLocked(t.cols, t.rows)
+		}
+		p.queryMu.Unlock()
 	}
 }
 

@@ -3,6 +3,7 @@ package daemon
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,5 +249,58 @@ func TestQueryTracker_FollowsResizesWithNoOutputBetween(t *testing.T) {
 	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
 	if got := inputSoFar(t, pane, rec); got != "\x1b[10;40R" {
 		t.Fatalf("pty input = %q, want the cursor where the 40x10 screen left it, %q", got, "\x1b[10;40R")
+	}
+}
+
+// Two resizes can overlap, from two conns while control changes hands, and
+// the size recorded last is the pane's size. Here the first stops between
+// recording 40x10 and reaching the tracker, the second records 80x24, and the
+// child moves its cursor before the first carries on. The tracker must not
+// take the 40x10 after the 80x24: that clamps a cursor no client clamped.
+func TestQueryTracker_OverlappingResizesReachItInRecordOrder(t *testing.T) {
+	d, pane, rec := queryTestPane(t)
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
+		t.Fatalf("pty input = %q, want %q", got, "\x1b[1;1R")
+	}
+
+	// A counter, not a sync.Once: Once.Do makes the second call wait for the
+	// first, which would hold the second back whatever the code under test does.
+	parked, resume := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	d.afterResizeRecord = func(*Pane) {
+		if calls.Add(1) == 1 {
+			close(parked)
+			<-resume
+		}
+	}
+	small, full := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(small)
+		d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
+	}()
+	<-parked
+	go func() {
+		defer close(full)
+		d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 80, Rows: 24}})
+	}()
+	select {
+	case <-full:
+		// The second got past the first: the child moves its cursor at
+		// 80x24 before the first reaches the tracker.
+		d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
+		close(resume)
+		<-small
+	case <-time.After(500 * time.Millisecond):
+		// The second waits for the first, the order they were recorded in.
+		close(resume)
+		<-small
+		<-full
+		d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
+	}
+
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[20;70R" {
+		t.Fatalf("pty input = %q, want the cursor the child moved at 80x24, %q", got, "\x1b[20;70R")
 	}
 }

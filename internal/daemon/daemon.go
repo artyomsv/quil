@@ -385,6 +385,10 @@ type Daemon struct {
 	afterHoldOutput   func(paneID string)
 	beforeFinishHold  func(c *ipc.Conn)
 	afterFlushPublish func(paneID string)
+	// afterResizeRecord is a test seam too: applyResizes calls it between
+	// recording a pane's new size and handing that size to the pane's cursor
+	// tracker, with the pane's queryMu held. Nil in production.
+	afterResizeRecord func(pane *Pane)
 
 	// tokens is tokens.json; audit is audit.log; auth is the TCP login state
 	// and the tokenID → conns index (auth.go). tokens and audit are nil when
@@ -4483,6 +4487,15 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 		// made them a genuine data race — this runs on the resizing conn's dispatch
 		// goroutine while handleAttach (another conn), the PTY output goroutine's
 		// resizeKick, and snapshot() all read them concurrently.
+		//
+		// queryMu is held from before the record until the cursor tracker has
+		// the size (taken before PluginMu, as answerQueries does), so sizes
+		// reach the tracker in the order they are recorded. Two resizes can
+		// overlap, from two conns while control changes hands; released
+		// between the two steps, the earlier one's smaller size could reach the
+		// tracker after the later one's, and clamp a cursor the child had moved
+		// at the size every client ends up with.
+		w.pane.queryMu.Lock()
 		w.pane.PluginMu.Lock()
 		w.pane.appliedCols, w.pane.appliedRows = int(w.cols), int(w.rows)
 		w.pane.Cols, w.pane.Rows = int(w.cols), int(w.rows)
@@ -4494,9 +4507,13 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 			w.pane.colsSeq = seqs[i]
 		}
 		w.pane.PluginMu.Unlock()
+		if d.afterResizeRecord != nil {
+			d.afterResizeRecord(w.pane)
+		}
 		// Every size reaches the cursor tracker as it is recorded, so a shrink
 		// that clamped the cursor is not undone by the grow after it.
-		w.pane.resizeQueryTracker(int(w.cols), int(w.rows))
+		w.pane.resizeQueryTrackerLocked(int(w.cols), int(w.rows))
+		w.pane.queryMu.Unlock()
 
 		d.repaintAfterResize(w.pane, w.typ)
 	}

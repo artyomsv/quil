@@ -135,17 +135,16 @@ func (t *queryTracker) resize(cols, rows int) {
 	}
 }
 
-// resizeQueryTracker applies a size the pane was just given to its tracker,
-// when it has one. applyResizes calls it for every size it records, so a
-// shrink and a grow with no output between them both reach the tracker: feed
-// alone sees only the size at the next chunk, and would answer from a cursor
-// no client clamped. Not called for resizeKick's PTY-only nudge, which no
-// client is told about.
+// resizeQueryTrackerLocked applies a size the pane was just given to its
+// tracker, when it has one. applyResizes calls it for every size it records,
+// so a shrink and a grow with no output between them both reach the tracker:
+// feed alone sees only the size at the next chunk, and would answer from a
+// cursor no client clamped. Not called for resizeKick's PTY-only nudge, which
+// no client is told about.
 //
-// Takes queryMu only: the caller must not hold PluginMu.
-func (p *Pane) resizeQueryTracker(cols, rows int) {
-	p.queryMu.Lock()
-	defer p.queryMu.Unlock()
+// The caller holds queryMu, taken before it recorded the size, so the tracker
+// takes sizes in the order they were recorded.
+func (p *Pane) resizeQueryTrackerLocked(cols, rows int) {
 	if p.queryTracker != nil {
 		p.queryTracker.resize(cols, rows)
 	}

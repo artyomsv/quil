@@ -528,11 +528,11 @@ yazi's own settings stay in `~/.config/yazi/` (`yazi.toml`, `keymap.toml`,
 `theme.toml`). Two limits:
 
 - **No image previews.** yazi asks the terminal which features it supports
-  (DA1/DSR queries). Quil's panes never answer terminal queries, because a
-  reply would become input to the pane. So yazi finds no image protocol and
-  shows text previews only. It can also wait a few seconds for the answer, or
-  print a "terminal response timeout" warning (see yazi's FAQ); both are
-  harmless.
+  (DA1 and similar queries). Quil answers only "where is the cursor?" and "are
+  you working?" (DSR), never a query about the terminal's features, so yazi
+  finds no image protocol and shows text previews only. It can also wait a few
+  seconds for the answer, or print a "terminal response timeout" warning (see
+  yazi's FAQ); both are harmless.
 - **Windows needs `file(1)`** for MIME detection. Git for Windows ships one: set
   the user environment variable
   `YAZI_FILE_ONE=C:\Program Files\Git\usr\bin\file.exe`.

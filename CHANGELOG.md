@@ -11,6 +11,35 @@ version section here and deletes them.
 
 ## [Unreleased]
 
+## [1.105.2] - 2026-12-27
+
+### Fixed
+- **A program that asks the terminal where the cursor is now gets an answer.**
+  Nothing in Quil answered it, so the program waited out its own timeout and
+  failed: atuin's inline search in a pane taller than its `inline_height`
+  stopped with "The cursor position could not be read within a normal
+  duration", and other programs that draw themselves below the prompt behaved
+  the same way.
+
+  The daemon now answers the cursor position report and the status report
+  (DSR 6 and 5) once for each pane, from the program's own output only.
+  Queries about the terminal's features (DA1 and others) still go unanswered.
+
+### Internal
+- **Quil has a code signing policy.** `docs/code-signing.md` says that Windows
+  releases are not signed, how to check a download, and which network
+  connections Quil makes itself. The legal page on quil.cc wrongly said there
+  were none.
+- `quil-activate.exe` now carries a product name and version. It and `quild.exe`
+  name themselves in their file details; `quild.exe` used to say it was
+  `quil.exe`, which a virus scanner can take for a disguise.
+- The install guide names the real Windows archive and has full Windows
+  uninstall steps. The Linux and macOS steps stop the daemon before they delete
+  the program that stops it.
+- **The release workflow can sign the Windows programs with SignPath.** It is off
+  until SignPath approves the project. Every release is now also checked against
+  its own `checksums.txt` before it becomes public.
+
 ## [1.105.1] - 2026-12-19
 
 ### Fixed

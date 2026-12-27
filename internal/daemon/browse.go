@@ -53,9 +53,17 @@ func (d *Daemon) handleBrowseDirReq(conn *ipc.Conn, msg *ipc.Message) {
 	}
 	fallback := d.defaultCWD(conn)
 	go func() {
-		defer d.browseScanning.Store(false)
-		respondTo(conn, msg.ID, ipc.MsgBrowseDirResp, browseDirResponse(req, fallback))
+		respondTo(conn, msg.ID, ipc.MsgBrowseDirResp, d.runBrowseScan(req, fallback))
 	}()
+}
+
+// runBrowseScan does the listing for a claimed slot and releases the slot
+// BEFORE it returns the answer. A client walking a path sends the next request
+// as soon as it reads this answer; released after the send, the slot could
+// still be held then, and the walk would stop on "already running".
+func (d *Daemon) runBrowseScan(req ipc.BrowseDirReqPayload, fallback string) ipc.BrowseDirRespPayload {
+	defer d.browseScanning.Store(false)
+	return browseDirResponse(req, fallback)
 }
 
 // beginBrowseScan claims the single-flight slot, returning the rejection to send

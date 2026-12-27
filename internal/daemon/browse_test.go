@@ -478,6 +478,22 @@ func TestBeginBrowseScan_RejectionEchoesBothKeyHalves(t *testing.T) {
 	}
 }
 
+// The slot is free by the time the answer exists, so a client that asks for
+// the next level the moment it reads the answer is never refused.
+func TestRunBrowseScan_ReleasesTheSlotBeforeTheAnswerIsSent(t *testing.T) {
+	d := &Daemon{}
+	req := ipc.BrowseDirReqPayload{Path: t.TempDir()}
+	if _, ok := d.beginBrowseScan(req); !ok {
+		t.Fatal("first claim was refused; the slot starts free")
+	}
+	if resp := d.runBrowseScan(req, ""); resp.Error != "" {
+		t.Fatalf("listing failed: %s", resp.Error)
+	}
+	if _, ok := d.beginBrowseScan(req); !ok {
+		t.Error("the slot is still held when the answer is ready to send")
+	}
+}
+
 // TestStatIsDirWithin_ExhaustedBudgetDoesNotStat pins that link resolution
 // respects a spent deadline.
 //

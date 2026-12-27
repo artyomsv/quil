@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -66,7 +67,8 @@ func (m Model) dirBrowseScope() string {
 
 // browseView is the directory listing as the filter leaves it: source indices
 // into cwdBrowseEntries. ".." is not a folder anyone searches for, so it is
-// hidden while a query is set.
+// hidden while a query is set — unless the query IS "..", so that Enter can
+// take it.
 func (m Model) browseView() []int {
 	entries := m.cwdBrowseEntries
 	q := m.filterQueryFor(m.dirBrowseScope())
@@ -76,7 +78,7 @@ func (m Model) browseView() []int {
 	view := filterIndices(len(entries), q, func(i int) string { return entries[i] })
 	out := view[:0]
 	for _, i := range view {
-		if entries[i] != ".." {
+		if entries[i] != ".." || q == ".." {
 			out = append(out, i)
 		}
 	}
@@ -135,11 +137,21 @@ func (m *Model) dirBrowseDescend(entry string, ops dirBrowseOps) tea.Cmd {
 // dirBrowseFilterKey gives the shared filter first refusal on a key aimed at
 // the directory browser. It reports whether the key is spent.
 //
-// One key is the browser's own: a path separator typed into a non-empty query
-// descends into the highlighted match and keeps typing, so "foo/bar" walks two
-// levels. Each level is its own browse request — the daemon takes a single
-// path element as the child and refuses anything holding a separator.
+// Two keys are the browser's own. A path separator typed into a non-empty
+// query descends into the highlighted match and keeps typing, so "foo/bar"
+// walks two levels. Each level is its own browse request — the daemon takes a
+// single path element as the child and refuses anything holding a separator.
+// Backspace on an empty query is the way back: it goes up one folder and keeps
+// typing, where the other lists leave the filter.
 func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool, tea.Cmd) {
+	if m.listFilter.typing && m.listFilter.query == "" && msg.String() == "backspace" {
+		// Not while a listing is on its way: "up" is counted from the folder on
+		// screen, which is still the PREVIOUS level, so it would go one too far.
+		if m.browse.pending {
+			return true, nil
+		}
+		return true, ops.up(m)
+	}
 	if m.listFilter.typing && (msg.Text == "/" || msg.Text == `\`) {
 		// Not while a listing is on its way: the rows on screen are then the
 		// PREVIOUS level, so "foo/ba/" typed faster than one round trip would
@@ -154,6 +166,19 @@ func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool,
 			}
 			return true, nil
 		}
+		if m.listFilter.query == "." {
+			// "./" is the folder on screen, not the first name with a dot.
+			m.listFilter.query = ""
+			m.snapBrowseCursor(true)
+			return true, nil
+		}
+		if m.listFilter.query == ".." {
+			// The parent, whatever row is highlighted: a folder named "..cache"
+			// matches the query too, and a filesystem root has no ".." row.
+			m.listFilter.query = ""
+			m.snapBrowseCursor(true)
+			return true, ops.up(m)
+		}
 		if m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
 			return true, nil
 		}
@@ -164,10 +189,11 @@ func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool,
 	return m.filterKey(msg, (*Model).snapBrowseCursor), nil
 }
 
-// dirBrowseTypeAhead runs when a listing lands. A query that holds a
-// separator was typed ahead of this listing: the part before the separator
-// picks a folder HERE, and the rest is for the level below it. One level per
-// listing, because the daemon takes one path element per request.
+// dirBrowseTypeAhead runs when a listing lands, and when a relative path is
+// pasted. A query that holds a separator is a path from the folder on screen:
+// the part before the separator picks a folder HERE, and the rest is for the
+// level after it. One level per listing, because the daemon takes one path
+// element per request.
 //
 // A part that matches nothing stops the walk: the query becomes that part, so
 // the list says which name was not found, and the rest is dropped.
@@ -175,40 +201,137 @@ func (m *Model) dirBrowseTypeAhead() tea.Cmd {
 	if !m.listFilter.typing || m.filterQueryFor(m.dirBrowseScope()) == "" {
 		return nil
 	}
-	head, rest, found := strings.Cut(m.listFilter.query, "/")
-	if !found {
-		return nil
-	}
 	ops, ok := m.dirBrowseOpsForScope()
 	if !ok {
 		return nil
 	}
-	m.listFilter.query = head
-	m.snapBrowseCursor(true)
-	view := m.browseView()
-	if head == "" || len(view) == 0 || posInView(view, m.cwdBrowseCursor) < 0 {
-		return nil
+	// Every turn takes one part off the query, so the loop ends.
+	for {
+		head, rest, found := strings.Cut(m.listFilter.query, "/")
+		if !found {
+			m.snapBrowseCursor(true)
+			return nil
+		}
+		if head == "" || head == "." {
+			m.listFilter.query = rest // "a//b" and "./a" name the same level
+			continue
+		}
+		if head == ".." {
+			// Never looked up by name; see dirBrowseFilterKey.
+			m.listFilter.query = rest
+			if cmd := ops.up(m); cmd != nil {
+				return cmd
+			}
+			// No request was needed: above a drive is the drive list, shown at
+			// once, and above "/" is "/" itself. No listing will land to
+			// continue the walk, so continue here.
+			continue
+		}
+		m.listFilter.query = head
+		m.snapBrowseCursor(true)
+		if posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
+			return nil
+		}
+		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
+		m.listFilter.query = rest
+		return m.dirBrowseDescend(entry, ops)
 	}
-	entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
-	m.listFilter.query = rest
-	return m.dirBrowseDescend(entry, ops)
 }
 
-// dirBrowsePaste routes a paste made while the browser's filter is being
-// typed. Text holding a path separator is a path to jump to, the same as the
-// browser's own Ctrl+V; anything else is filter text.
+// dropBrowseAhead forgets the text meant for a folder that could not be
+// opened. The listing on screen is still the previous one, and the text left
+// in the query would be matched, or walked, against the wrong level.
+//
+// Not while the pre-fill chain still has candidates: the dialog is then only
+// looking for its opening folder, and the text is for whichever one answers.
+func (m *Model) dropBrowseAhead() {
+	// filterQueryFor, not the bare query: the answer can come after the user
+	// moved on to another list, and the filter is then that list's.
+	if m.filterQueryFor(m.dirBrowseScope()) == "" || len(m.browseCandidates) > 0 {
+		return
+	}
+	m.listFilter.query = ""
+	m.snapBrowseCursor(false)
+}
+
+// pastedPathCap bounds a pasted relative path, in runes. Larger than
+// listFilterCap because the walk takes a level off it per listing. A longer
+// path is refused, never cut: a cut path names a different folder.
+const pastedPathCap = 1024
+
+// isRootedPath reports whether a pasted path says where it starts: "/", "\",
+// "~" or a Windows drive. Textual, and the same on every OS, because the
+// daemon that holds the filesystem may run another one than this client.
+func isRootedPath(p string) bool {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return true
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	if len(p) < 3 || p[1] != ':' || (p[2] != '/' && p[2] != '\\') {
+		return false
+	}
+	return (p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')
+}
+
+// dirBrowsePaste routes a paste aimed at the directory browser, from the
+// terminal or from the browser's own Ctrl+V.
+//
+// Only a rooted path is a jump. Anything else is handled as if it was typed: a
+// relative path walks from the folder on screen, one level at a time. Sent as
+// a jump, the daemon would resolve it against its OWN working directory, which
+// is a folder nobody is looking at.
+//
+// Dropped while a listing is on its way: a jump would race the request in
+// flight (the daemon lists one directory at a time and refuses the second),
+// and a relative path would be matched against the previous level. Dropped too
+// while the setup dialog still looks for its opening folder: that answer sets
+// the folder field and would replace the one the paste asked for.
 func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
-	if !strings.ContainsAny(text, `/\`) {
-		m.listFilter.paste(text)
-		m.snapBrowseCursor(true)
+	if m.browse.pending || m.setupFolderScanning() {
 		return nil
 	}
+	m.cwdInputError = ""
 	path := sanitizePastedPath(text)
-	if path == "" {
+	if isRootedPath(path) {
+		m.listFilter.reset()
+		return ops.to(m, path, "", "")
+	}
+	// Not reduced to printable runes: that would look up a different name than
+	// the one pasted. The filter line does it when it draws the query.
+	rel := strings.ReplaceAll(path, `\`, "/")
+	if rel == ".." || strings.HasSuffix(rel, "/..") {
+		rel += "/" // the last ".." is a step to take, not a name to look for
+	}
+	if !strings.Contains(rel, "/") {
+		// The text as pasted, not path: a space at its edge joins it to what
+		// is already typed ("my" + " folder").
+		if m.startFilterWith(text) {
+			m.snapBrowseCursor(true)
+		}
 		return nil
 	}
-	m.listFilter.reset()
-	return ops.to(m, path, "", "")
+	query := m.listFilter.query + rel
+	if utf8.RuneCountInString(query) > pastedPathCap {
+		m.cwdInputError = "pasted path is too long"
+		return nil
+	}
+	m.listFilter.typing = true
+	m.listFilter.query = query
+	return m.dirBrowseTypeAhead()
+}
+
+// setupFolderScanning reports whether the setup dialog waits for the answer that
+// fills its folder field: git discovery, or the check of the recent folders.
+// Both have a timeout, so this always ends. The dialog is checked because a scan
+// outlives the dialog that started it, and must not block another browser.
+func (m Model) setupFolderScanning() bool {
+	if m.dialog != dialogCreatePaneSetup {
+		return false
+	}
+	return m.recentScan.gen != "" ||
+		(m.repoScan.gen != "" && m.repoScan.purpose == repoScanPickList)
 }
 
 // handleDirBrowseKey is the directory browser's key handler, shared by the
@@ -305,18 +428,8 @@ func (m Model) handleDirBrowseKey(key string, ops dirBrowseOps) (tea.Model, tea.
 		// is the DAEMON's answer to give: statting locally is what made a
 		// perfectly valid remote path unpasteable, and the response's Error
 		// reports a bad path honestly.
-		// While a filter is typed, Ctrl+V follows the same rule a terminal
-		// paste does: text with no separator is filter text, not a path.
-		if m.listFilter.typing {
-			cmd := m.dirBrowsePaste(text, ops)
-			return m, cmd
-		}
-		path := sanitizePastedPath(text)
-		if path == "" {
-			return m, nil
-		}
-		m.listFilter.reset()
-		cmd := ops.to(&m, path, "", "")
+		// Ctrl+V follows the same rule a terminal paste does.
+		cmd := m.dirBrowsePaste(text, ops)
 		return m, cmd
 	}
 	return m, nil

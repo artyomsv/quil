@@ -134,6 +134,8 @@ func (m *Model) applyKubeContexts(resp ipc.KubeCtxRespPayload, gen string) tea.C
 		})
 	}
 	m.kubeCursor = 0 // Default context row
+	// A filter typed during the scan hides that row; take its best match.
+	m.snapKubeCursor(m.filterQueryFor(scopeSetupKube) != "")
 	m.kubeScan.phase = kubeScanReady
 	return nil
 }

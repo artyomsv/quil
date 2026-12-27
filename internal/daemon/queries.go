@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"io"
 	"log"
 	"time"
@@ -39,14 +40,14 @@ import (
 // tracked cursor like any other output, but a query inside it is not
 // answered, so nothing the daemon shows can type into the pane. The answers
 // are built here from the cursor position alone; the emulator's own replies
-// never reach the pane (see newQueryTracker).
+// are drained and never reach the pane (see newQueryTracker).
 //
-// The tracker follows the PTY's size, not the size clients were told: the
-// child reads its size from the PTY, and applyResizes records the size a PTY
-// was actually given as the pane's. applyResizes holds queryMu from the PTY
-// resize until the tracker has the size, so output is read at the size the
-// child wrote it at, and two resizes reach the tracker in the order the PTY
-// took them.
+// The tracker follows the sizes the PTY is given, in the order it is given
+// them: the child reads its size from the PTY, and applyResizes records the
+// size a PTY was actually given as the pane's. Under the pane's resizeMu,
+// applyResizes gives the tracker a size before the PTY, so whatever the child
+// writes in answer to the resize is read at the new size, and puts the old
+// size back if the PTY refuses it.
 //
 // Answered by quil itself, so the replies are fixed: DSR 5 is the VT100 reply
 // `CSI 0n` (x/vt's own reply is the DEC private form `CSI ? 0n`, which answers
@@ -96,6 +97,8 @@ type querySize struct {
 // answers to the queries it sees while answering is on.
 type queryTracker struct {
 	em         *vt.Emulator
+	pw         *io.PipeWriter // the emulator's reply pipe; closing it ends the drain
+	drained    chan struct{}  // closed when the drain goroutine returns
 	cols, rows int
 	answering  bool
 	answers    [][]byte
@@ -107,17 +110,17 @@ func trackableSize(cols, rows int) bool {
 }
 
 // newQueryTracker builds a tracker at a size, or returns nil when the size is
-// too large to follow or the emulator cannot be made safe to write to.
+// too large to follow or the emulator's reply pipe is not one close can stop.
 //
-// An x/vt emulator writes its own replies to queries into an io.Pipe, and a
-// pipe write blocks until something reads it; renderScreenshot and the TUI run
-// a goroutine to drain it. This tracker closes the pipe's WRITER instead,
-// before the first write: every reply the emulator then tries fails at once
-// (x/vt ignores the error) rather than blocking, so no reader and no goroutine
-// are needed, and a dropped tracker is simply collected. The emulator's own
-// `closed` flag is untouched, so Write keeps working. Should a library change
-// hand back something other than an *io.PipeWriter, nothing is tracked rather
-// than risk a write that blocks the pane's output for good.
+// An x/vt emulator writes its own replies to queries (DA1, DECRQM, OSC
+// colours) into an io.Pipe, and a pipe write blocks until something reads it.
+// Like renderScreenshot, the tracker drains that pipe on a goroutine of its
+// own, and close stops the drain by closing the pipe's writer, never with
+// em.Close, whose flag the drain's Read would race. Every place a tracker goes
+// away calls close: a new run, the idle sweep, a size too large to follow, and
+// the pane's teardown (stopQueries). Should a library change hand back
+// something other than an *io.PipeWriter, nothing is tracked rather than run a
+// drain nothing can stop.
 func newQueryTracker(cols, rows int) *queryTracker {
 	if !trackableSize(cols, rows) {
 		return nil
@@ -128,12 +131,31 @@ func newQueryTracker(cols, rows int) *queryTracker {
 		log.Printf("terminal queries: emulator input pipe is %T, not *io.PipeWriter: not answering queries", em.InputPipe())
 		return nil
 	}
-	_ = pw.CloseWithError(io.EOF) // CloseWithError on an io.PipeWriter always returns nil
-	em.SetScrollbackSize(0)       // only the cursor matters
-	t := &queryTracker{em: em, cols: cols, rows: rows}
+	em.SetScrollbackSize(0) // only the cursor matters
+	t := &queryTracker{em: em, pw: pw, drained: make(chan struct{}), cols: cols, rows: rows}
+	go t.drain()
 	// Registered last, so it runs ahead of x/vt's own DSR handler.
 	em.RegisterCsiHandler('n', t.handleDSR)
 	return t
+}
+
+// drain reads and discards the emulator's own replies until close.
+func (t *queryTracker) drain() {
+	defer close(t.drained)
+	buf := make([]byte, 256)
+	for {
+		if _, err := t.em.Read(buf); err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+				log.Printf("terminal queries: VT drain exited unexpectedly: %v", err)
+			}
+			return
+		}
+	}
+}
+
+// close ends the drain. The tracker is not written to afterwards.
+func (t *queryTracker) close() {
+	_ = t.pw.Close() // Close on an io.PipeWriter always returns nil
 }
 
 // handleDSR answers DSR 5 and 6 while answering is on and swallows them
@@ -277,6 +299,12 @@ func paneQuerySize(pane *Pane) (cols, rows int) {
 // as it did before this existed.
 func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromChild bool) {
 	pane.queryMu.Lock()
+	if pane.queryStopped {
+		// The pane is being torn down: a late chunk must not start a
+		// tracker, and with it a drain, that nothing would stop.
+		pane.queryMu.Unlock()
+		return
+	}
 	if generation != 0 && generation != pane.queryGen {
 		if generation < pane.queryGen {
 			// A replaced run's chunk, late from its output goroutine after
@@ -324,7 +352,8 @@ func (d *Daemon) answerQueries(pane *Pane, data []byte, generation uint64, fromC
 // logged against the run's byte count. Caller holds queryMu.
 func (p *Pane) startQueryRunLocked(gen uint64) {
 	cols, rows := paneQuerySize(p)
-	p.queryTracker, p.queryTail = nil, nil
+	p.dropQueryTrackerLocked()
+	p.queryTail = nil
 	p.queryGen, p.queryGenBytes = gen, 0
 	p.querySizes = []querySize{{cols: cols, rows: rows, minCols: cols, minRows: rows}}
 }
@@ -382,51 +411,69 @@ func (p *Pane) newRunTrackerLocked(chunkLen, before int) *queryTracker {
 		t.feed(primer[pos:cut], false)
 		pos = cut
 		if !t.apply(sizes[i]) {
+			t.close()
 			return nil
 		}
 	}
 	t.feed(primer[pos:], false)
-	p.queryTracker, p.queryTail, p.querySizes = t, nil, nil
+	p.queryTracker, p.queryTail = t, nil
 	return t
 }
 
-// noteQueryResizeLocked follows a size the PTY of run gen was just given: the
-// tracker takes it, or while there is none the run's size log does. A size too
-// large to follow drops the tracker.
+// noteQueryResizeLocked follows a size the PTY of run gen is about to be
+// given, and returns the size it replaces: the run's size log takes it, and so
+// does the tracker when there is one. The log is kept while a tracker exists
+// too, because a tracker dropped and rebuilt replays output written before the
+// drop. A size too large to follow drops the tracker.
 //
-// applyResizes calls it with queryMu held from before the PTY resize, so
-// output is read on the side of the resize the child wrote it on, and two
-// resizes reach it in the order the PTY took them. Not called for
-// resizeKick's PTY-only nudge, which leaves the recorded size as it was. A run
-// answerQueries has not seen yet is left alone: it starts at the size
-// recorded by then.
-func (p *Pane) noteQueryResizeLocked(gen uint64, cols, rows int) {
+// applyResizes calls it under the pane's resizeMu, before the PTY resize, and
+// again with the returned size when the PTY refuses the new one. Not called
+// for resizeKick's PTY-only nudge, which leaves the recorded size as it was. A
+// run answerQueries has not seen yet is left alone: it starts at the size
+// recorded by then. Caller holds queryMu.
+func (p *Pane) noteQueryResizeLocked(gen uint64, cols, rows int) (prevCols, prevRows int) {
 	if gen != p.queryGen {
-		return
+		return cols, rows
 	}
-	if t := p.queryTracker; t != nil {
-		if !t.resize(cols, rows) {
-			p.dropQueryTrackerLocked(cols, rows)
-		}
-		return
+	if n := len(p.querySizes); n > 0 {
+		prevCols, prevRows = p.querySizes[n-1].cols, p.querySizes[n-1].rows
+	} else {
+		prevCols, prevRows = paneQuerySize(p)
 	}
 	if n := len(p.querySizes); n > 0 && p.querySizes[n-1].at == p.queryGenBytes {
 		last := &p.querySizes[n-1]
 		last.cols, last.rows = cols, rows
 		last.minCols, last.minRows = min(last.minCols, cols), min(last.minRows, rows)
-		return
+	} else {
+		if len(p.querySizes) >= maxQuerySizes {
+			p.querySizes = append(p.querySizes[:0], p.querySizes[1:]...)
+		}
+		p.querySizes = append(p.querySizes, querySize{at: p.queryGenBytes, cols: cols, rows: rows, minCols: cols, minRows: rows})
 	}
-	if len(p.querySizes) >= maxQuerySizes {
-		p.querySizes = append(p.querySizes[:0], p.querySizes[1:]...)
+	if t := p.queryTracker; t != nil && !t.resize(cols, rows) {
+		p.dropQueryTrackerLocked()
 	}
-	p.querySizes = append(p.querySizes, querySize{at: p.queryGenBytes, cols: cols, rows: rows, minCols: cols, minRows: rows})
+	return prevCols, prevRows
 }
 
-// dropQueryTrackerLocked lets the tracker go, and keeps what a later one needs
-// to start from here: the size now, at the run's byte count now.
-func (p *Pane) dropQueryTrackerLocked(cols, rows int) {
-	p.queryTracker = nil
-	p.querySizes = []querySize{{at: p.queryGenBytes, cols: cols, rows: rows, minCols: cols, minRows: rows}}
+// dropQueryTrackerLocked lets the tracker go and stops its drain. The run's
+// size log stays, for the next tracker to replay with.
+func (p *Pane) dropQueryTrackerLocked() {
+	if p.queryTracker != nil {
+		p.queryTracker.close()
+		p.queryTracker = nil
+	}
+}
+
+// stopQueries ends query answering for a pane being torn down: its tracker
+// and drain go, and no later chunk starts another. StopInput, the teardown
+// funnel's first step, and Daemon.Stop call it. Takes queryMu; the caller
+// must not hold PluginMu.
+func (p *Pane) stopQueries() {
+	p.queryMu.Lock()
+	defer p.queryMu.Unlock()
+	p.queryStopped = true
+	p.dropQueryTrackerLocked()
 }
 
 // sweepIdleQueryTrackers drops every tracker the child has not asked through
@@ -435,8 +482,8 @@ func (p *Pane) dropQueryTrackerLocked(cols, rows int) {
 func (d *Daemon) sweepIdleQueryTrackers(now time.Time) {
 	for _, p := range d.session.AllPanes() {
 		p.queryMu.Lock()
-		if t := p.queryTracker; t != nil && now.Sub(p.queryAskedAt) >= queryTrackerIdle {
-			p.dropQueryTrackerLocked(t.cols, t.rows)
+		if p.queryTracker != nil && now.Sub(p.queryAskedAt) >= queryTrackerIdle {
+			p.dropQueryTrackerLocked()
 		}
 		p.queryMu.Unlock()
 	}

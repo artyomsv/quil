@@ -569,16 +569,25 @@ type Pane struct {
 	// it, and output with an older one is ignored. querySizes is the sizes this
 	// run's output was written at, each with the byte count it took effect at,
 	// kept while no tracker exists so a new one replays that output at its own
-	// sizes. queryAskedAt is when the child last asked, for the idle sweep.
-	// Guarded by queryMu, which is taken before PluginMu and never while
-	// holding it.
-	queryMu       sync.Mutex
+	// sizes; it is kept for the whole run, since a dropped tracker's
+	// replacement replays output from before the drop. queryAskedAt is when
+	// the child last asked, for the idle sweep. queryStopped is set when the
+	// pane is torn down, after which no tracker is started. Guarded by
+	// queryMu, which is taken before PluginMu and never while holding it.
+	queryMu sync.Mutex
+	// resizeMu serializes applyResizes' steps for this pane: the cursor
+	// tracker takes the size, the PTY is resized, the size is recorded. Only
+	// applyResizes takes it, before queryMu and PluginMu; nothing on the
+	// output path does, so a PTY whose Resize produces output on the calling
+	// goroutine cannot deadlock against it.
+	resizeMu      sync.Mutex
 	queryTracker  *queryTracker
 	queryTail     []byte
 	queryGen      uint64
 	queryGenBytes int
 	querySizes    []querySize
 	queryAskedAt  time.Time
+	queryStopped  bool
 	// Pending is true between restore and first spawn for a deferred pane: the
 	// model + ghost buffer exist but no PTY has been created yet. Runtime-only,
 	// never persisted. Cleared by ensurePaneSpawned.
@@ -745,6 +754,9 @@ func (p *Pane) StopInput() {
 	// is gone — releasePanes leaves PTY and ExitCode untouched.
 	p.inputStopped = true
 	p.PluginMu.Unlock()
+	// The query tracker's drain goroutine goes with the pane, on the same
+	// funnel. After PluginMu, which queryMu is never taken under.
+	p.stopQueries()
 
 	p.EnsureInputWriter()
 	p.inputStopOnce.Do(func() { close(p.inputDone) })

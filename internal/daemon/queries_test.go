@@ -59,6 +59,7 @@ func inputSoFar(t *testing.T, pane *Pane, rec *recordingSession) string {
 func TestQueryTracker_AnswersWhereTheQueryIs(t *testing.T) {
 	t.Parallel()
 	tr := newQueryTracker(80, 24)
+	t.Cleanup(tr.close)
 	// "cd" after the query must not move the answer: it is where the cursor
 	// was when the program asked.
 	got := tr.feed([]byte("hello\r\nab\x1b[6ncd"), true)
@@ -70,6 +71,7 @@ func TestQueryTracker_AnswersWhereTheQueryIs(t *testing.T) {
 func TestQueryTracker_AnswersStatusWithTheVT100Reply(t *testing.T) {
 	t.Parallel()
 	tr := newQueryTracker(80, 24)
+	t.Cleanup(tr.close)
 	got := tr.feed([]byte("\x1b[5n"), true)
 	if len(got) != 1 || string(got[0]) != "\x1b[0n" {
 		t.Fatalf("answers = %q, want [\"\\x1b[0n\"]", got)
@@ -77,10 +79,11 @@ func TestQueryTracker_AnswersStatusWithTheVT100Reply(t *testing.T) {
 }
 
 // Every other query the emulator knows how to answer goes nowhere, and must
-// not block: its reply pipe is closed, so each reply fails at once.
+// not block: the drain takes the emulator's replies and discards them.
 func TestQueryTracker_OtherQueriesNeitherAnswerNorBlock(t *testing.T) {
 	t.Parallel()
 	tr := newQueryTracker(80, 24)
+	t.Cleanup(tr.close)
 	done := make(chan [][]byte, 1)
 	go func() {
 		// DA1, DA2, DECXCPR, an OSC 11 colour query, DECRQM, and a cursor
@@ -102,6 +105,7 @@ func TestQueryTracker_OtherQueriesNeitherAnswerNorBlock(t *testing.T) {
 func TestQueryTracker_FollowsThePaneSize(t *testing.T) {
 	t.Parallel()
 	tr := newQueryTracker(80, 24)
+	t.Cleanup(tr.close)
 	tr.feed([]byte("\x1b[20;70H"), false)
 	tr.resize(40, 10)
 	got := tr.feed([]byte("\x1b[6n"), true)
@@ -256,11 +260,10 @@ func TestQueryTracker_FollowsResizesWithNoOutputBetween(t *testing.T) {
 }
 
 // Two resizes can overlap, from two conns while control changes hands. Here
-// the first stops right after resizing the PTY to 40x10, the second resizes
-// it to 80x24, and the child moves its cursor before the first carries on.
-// The tracker must take the sizes in the order the PTY did: taking the 40x10
-// after the 80x24 clamps a cursor the child moved at 80x24.
-func TestQueryTracker_OverlappingResizesReachItInRecordOrder(t *testing.T) {
+// the first stops after giving the tracker 40x10 and before resizing the PTY,
+// and the second tries to run meanwhile. Whichever order the PTY takes the two
+// sizes in, the tracker must end at the size the PTY ended at.
+func TestQueryTracker_OverlappingResizesReachItInThePTYsOrder(t *testing.T) {
 	d, pane, rec := queryTestPane(t)
 	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
 	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
@@ -271,7 +274,7 @@ func TestQueryTracker_OverlappingResizesReachItInRecordOrder(t *testing.T) {
 	// first, which would hold the second back whatever the code under test does.
 	parked, resume := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	d.afterPTYResize = func(*Pane) {
+	d.beforePTYResize = func(*Pane) {
 		if calls.Add(1) == 1 {
 			close(parked)
 			<-resume
@@ -288,30 +291,28 @@ func TestQueryTracker_OverlappingResizesReachItInRecordOrder(t *testing.T) {
 		d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 80, Rows: 24}})
 	}()
 	select {
-	case <-full:
-		// The second got past the first: the child moves its cursor at
-		// 80x24 before the first reaches the tracker.
-		d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
+	case <-full: // the second got past the first
 		close(resume)
 		<-small
-	case <-time.After(500 * time.Millisecond):
-		// The second waits for the first, the order the PTY takes them in.
+	case <-time.After(500 * time.Millisecond): // it waits for the first
 		close(resume)
 		<-small
 		<-full
-		d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
 	}
 
-	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
-	if got := inputSoFar(t, pane, rec); got != "\x1b[20;70R" {
-		t.Fatalf("pty input = %q, want the cursor the child moved at 80x24, %q", got, "\x1b[20;70R")
+	pane.queryMu.Lock()
+	tc, tr := pane.queryTracker.cols, pane.queryTracker.rows
+	pane.queryMu.Unlock()
+	last := rec.resizes[len(rec.resizes)-1] // (rows, cols)
+	if tc != int(last[1]) || tr != int(last[0]) {
+		t.Fatalf("tracker at %dx%d, PTY at %dx%d (resizes %v)", tc, tr, last[1], last[0], rec.resizes)
 	}
 }
 
-// The child repaints at the new size as soon as its PTY is resized, and that
-// output can be flushed before the resize is recorded. It must be read at the
-// new size: here the pane grows from 40x10 to 80x24, and the child, woken by
-// the resize, moves to row 20, column 70 and asks.
+// The tracker has a new size before the PTY does, so whatever the child
+// writes in answer to the resize is read at it: here the pane grows from
+// 40x10 to 80x24, and output that moves to row 20, column 70 and asks arrives
+// while the resize is under way.
 func TestQueryTracker_OutputAfterAResizeIsReadAtTheNewSize(t *testing.T) {
 	d, pane, rec := queryTestPane(t)
 	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
@@ -322,32 +323,59 @@ func TestQueryTracker_OutputAfterAResizeIsReadAtTheNewSize(t *testing.T) {
 
 	parked, resume := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	d.afterPTYResize = func(*Pane) {
+	d.beforePTYResize = func(*Pane) {
 		if calls.Add(1) == 1 {
 			close(parked)
 			<-resume
 		}
 	}
-	grown, flushed := make(chan struct{}), make(chan struct{})
+	grown := make(chan struct{})
 	go func() {
 		defer close(grown)
 		d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 80, Rows: 24}})
 	}()
 	<-parked
-	go func() {
-		defer close(flushed)
-		d.flushChildOutput(pane.ID, []byte("\x1b[20;70H\x1b[6n"), 1)
-	}()
-	select {
-	case <-flushed: // read before the resize reached the tracker
-	case <-time.After(500 * time.Millisecond): // waits for it
-	}
+	d.flushChildOutput(pane.ID, []byte("\x1b[20;70H\x1b[6n"), 1)
 	close(resume)
 	<-grown
-	<-flushed
 
 	if got := inputSoFar(t, pane, rec); got != "\x1b[20;70R" {
 		t.Fatalf("pty input = %q, want the cursor where the child put it at 80x24, %q", got, "\x1b[20;70R")
+	}
+}
+
+// A PTY's Resize can produce output on the resizing goroutine, as the probe in
+// TestPaneSizes_ArriveBeforeRepaintOutput does. That output reaches
+// answerQueries, so nothing may hold queryMu across the PTY call.
+//
+// The pane is built here rather than by queryTestPane, whose StopInput
+// clean-up takes queryMu: after a deadlock it would wait on the same lock and
+// hang the whole run instead of failing this test.
+func TestApplyResizes_OutputDuringThePTYResizeDoesNotDeadlock(t *testing.T) {
+	d := newTestDaemon(t)
+	tab := d.session.CreateTab("t")
+	pane, err := d.session.CreatePane(tab.ID, "")
+	if err != nil {
+		t.Fatalf("CreatePane: %v", err)
+	}
+	pane.PluginMu.Lock()
+	pane.PTY = &recordingSession{}
+	pane.ptyGen = 1
+	pane.Cols, pane.Rows = 80, 24
+	pane.PluginMu.Unlock()
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1) // a tracker, so the flush has work to do
+
+	d.beforePTYResize = func(*Pane) { d.flushChildOutput(pane.ID, []byte("x"), 1) }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
+	}()
+	select {
+	case <-done:
+		pane.StopInput()
+	case <-time.After(2 * time.Second):
+		t.Fatal("applyResizes deadlocked on output flushed during the PTY resize")
 	}
 }
 
@@ -359,7 +387,7 @@ func TestApplyResizes_ReplacedPTYIsNotRecorded(t *testing.T) {
 	d, pane, _ := queryTestPane(t)
 	next := &recordingSession{}
 	var restarted atomic.Bool
-	d.afterPTYResize = func(*Pane) {
+	d.beforePTYResize = func(*Pane) {
 		if restarted.Swap(true) {
 			return
 		}
@@ -556,4 +584,87 @@ func TestStreamPTYOutput_AnswersTheChildsCursorQuery(t *testing.T) {
 	}
 	close(sess.out)
 	<-done
+}
+
+// A tracker dropped while idle is rebuilt from OutputBuf, and the output in
+// there was written at every size the run had, not only the size at the drop:
+// a cursor clamped by a shrink and grow before the drop stays clamped.
+func TestQueryTracker_RebuildAfterIdleKeepsEarlierSizes(t *testing.T) {
+	d, pane, rec := queryTestPane(t)
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
+		t.Fatalf("pty input = %q, want %q", got, "\x1b[1;1R")
+	}
+	d.flushChildOutput(pane.ID, []byte("\x1b[20;70H"), 1)
+	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
+	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 80, Rows: 24}})
+	d.sweepIdleQueryTrackers(time.Now().Add(queryTrackerIdle))
+
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[10;40R" {
+		t.Fatalf("after the idle drop: pty input = %q, want the cursor the 40x10 screen clamped, %q", got, "\x1b[10;40R")
+	}
+}
+
+// The tracker drains its emulator's own replies on a goroutine, and close is
+// what ends that goroutine.
+func TestQueryTracker_DrainEndsWithTheTracker(t *testing.T) {
+	t.Parallel()
+	tr := newQueryTracker(80, 24)
+	tr.feed([]byte("\x1b[c\x1b]11;?\x07"), true) // replies for the drain
+	tr.close()
+	select {
+	case <-tr.drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the drain goroutine outlived close")
+	}
+}
+
+// Teardown ends the pane's tracker and its drain, and a chunk that arrives
+// after it starts no new one.
+func TestQueryTracker_StoppedWithThePane(t *testing.T) {
+	d, pane, rec := queryTestPane(t)
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
+		t.Fatalf("pty input = %q, want %q", got, "\x1b[1;1R")
+	}
+	pane.queryMu.Lock()
+	tr := pane.queryTracker
+	pane.queryMu.Unlock()
+
+	pane.StopInput()
+	select {
+	case <-tr.drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the drain goroutine outlived the pane's teardown")
+	}
+	d.answerQueries(pane, []byte("\x1b[6n"), 1, true)
+	pane.queryMu.Lock()
+	restarted := pane.queryTracker != nil
+	pane.queryMu.Unlock()
+	if restarted {
+		t.Fatal("a chunk after teardown started a tracker")
+	}
+}
+
+// The tracker takes a size before the PTY does, so a PTY that refuses it puts
+// the tracker back at the size the PTY kept.
+func TestApplyResizes_RefusedResizeLeavesTheTrackerAtTheOldSize(t *testing.T) {
+	d, pane, rec := queryTestPane(t)
+	d.flushChildOutput(pane.ID, []byte("\x1b[6n"), 1)
+	if got := inputSoFar(t, pane, rec); got != "\x1b[1;1R" {
+		t.Fatalf("pty input = %q, want %q", got, "\x1b[1;1R")
+	}
+	refusing := &resizeProbeSession{fail: true}
+	pane.PluginMu.Lock()
+	pane.PTY = refusing
+	pane.PluginMu.Unlock()
+
+	d.applyResizes(nil, []ipc.ResizePanePayload{{PaneID: pane.ID, Cols: 40, Rows: 10}})
+	pane.queryMu.Lock()
+	tc, tr := pane.queryTracker.cols, pane.queryTracker.rows
+	pane.queryMu.Unlock()
+	if tc != 80 || tr != 24 {
+		t.Fatalf("tracker at %dx%d after the PTY refused 40x10, want the 80x24 it kept", tc, tr)
+	}
 }

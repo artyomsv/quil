@@ -675,8 +675,13 @@ func publish(ctx context.Context, r *os.Root, from, to string) error {
 	if errors.Is(err, fs.ErrExist) {
 		return ErrConflict
 	}
-	// No hard links here (exFAT, some network shares): an exclusive create has
-	// the same guarantee, and only a crash can leave it half written.
+	return publishCopy(ctx, r, from, to)
+}
+
+// publishCopy is publish without hard links (exFAT, some network shares): an
+// exclusive create has the same guarantee, and only a crash can leave it half
+// written.
+func publishCopy(ctx context.Context, r *os.Root, from, to string) error {
 	in, err := r.Open(from)
 	if err != nil {
 		return err

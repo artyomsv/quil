@@ -339,3 +339,71 @@ func TestPut_StopsWhenTheContextEnds(t *testing.T) {
 		t.Errorf("left behind: %v", des)
 	}
 }
+
+func TestPublishCopy_WithoutHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "to")
+	write(t, from, "archived\n")
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := publishCopy(cancelled, r, "from", "to"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want Canceled", err)
+	}
+	if exists(to) || !exists(from) {
+		t.Fatal("a stopped copy left half a file, or took the source")
+	}
+	if err := publishCopy(context.Background(), r, "from", "to"); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, to) != "archived\n" || exists(from) {
+		t.Error("the file did not move")
+	}
+	write(t, from, "second\n")
+	if err := publishCopy(context.Background(), r, "from", "to"); !errors.Is(err, ErrConflict) {
+		t.Errorf("err = %v, want ErrConflict", err)
+	}
+	if read(t, to) != "archived\n" {
+		t.Error("the existing file was replaced")
+	}
+}
+
+func TestSources_RefusesWhatIsNotAFile(t *testing.T) {
+	tr := session(t)
+	if _, err := Sources(at(filepath.Dir(tr) + "/TEST-session")); err == nil {
+		t.Error("a directory was accepted as a session file")
+	}
+	if _, err := Sources(at(tr + "x")); err == nil {
+		t.Error("a missing file was accepted")
+	}
+}
+
+func TestStore_UnknownEntry(t *testing.T) {
+	s := NewStore(t.TempDir())
+	for _, id := range []string{testID, "../x"} {
+		if _, err := s.Get(id); err == nil {
+			t.Errorf("Get(%q) succeeded", id)
+		}
+		if err := s.Remove(id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Remove(%q) = %v, want ErrNotFound", id, err)
+		}
+	}
+}
+
+func TestReadManifest_RefusesAnotherEntrysManifest(t *testing.T) {
+	s := NewStore(t.TempDir())
+	write(t, filepath.Join(s.root, testID, manifestName),
+		`{"version":1,"id":"pane-0000bbbb","pane":{},"files":[{"name":"session.jsonl"}]}`)
+	if _, err := s.Get(testID); err == nil {
+		t.Error("accepted")
+	}
+	write(t, filepath.Join(s.root, testID, manifestName), "not json")
+	if _, err := s.Get(testID); err == nil {
+		t.Error("broken JSON accepted")
+	}
+}

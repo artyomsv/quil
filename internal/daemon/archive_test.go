@@ -557,3 +557,45 @@ func TestRestoreArchived_OldChildCannotEndTheNewOne(t *testing.T) {
 		t.Error("the old child's exit was taken for the new one's")
 	}
 }
+
+func TestArchive_RefusesABusyPane(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	set := func(preparing, fixing string) {
+		f.pane.PluginMu.Lock()
+		defer f.pane.PluginMu.Unlock()
+		f.pane.PreparingWorktree, f.pane.FixLabel = preparing, fixing
+	}
+	set("TEST-branch", "")
+	if err := f.archive(); err == nil || !strings.Contains(err.Error(), "worktree") {
+		t.Errorf("preparing: %v", err)
+	}
+	set("", "TEST fix")
+	if err := f.archive(); err == nil || !strings.Contains(err.Error(), "fix") {
+		t.Errorf("fixing: %v", err)
+	}
+	set("", "")
+	if !fileThere(f.transcript) || len(f.listed()) != 0 {
+		t.Error("a refused archive changed something")
+	}
+}
+
+func TestRestoreArchived_RefusesASessionThatIsOpen(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	other, err := f.d.session.CreatePane(f.d.session.CreateTab("other").ID, f.cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.PluginMu.Lock()
+	other.Type = "claude-code"
+	other.PluginState = map[string]string{"session_id": archiveTestSession}
+	other.PluginMu.Unlock()
+	if _, err := f.restore(""); err == nil || !strings.Contains(err.Error(), "same session") {
+		t.Errorf("err = %v", err)
+	}
+	if len(f.listed()) != 1 {
+		t.Error("the entry is gone")
+	}
+}

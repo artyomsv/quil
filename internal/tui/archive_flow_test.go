@@ -260,3 +260,20 @@ func TestArchivePane_UnknownWorkStateAsksAgain(t *testing.T) {
 		t.Errorf("request = %+v", req)
 	}
 }
+
+func TestArchive_ListErrors(t *testing.T) {
+	m, _ := archiveModel()
+	m.requestArchiveList()
+	m.applyArchiveList(archiveListMsg{gen: m.archive.gen, resp: ipc.ArchiveListRespPayload{Error: "TEST error"}})
+	if m.archive.err != "TEST error" || m.archive.loading {
+		t.Fatalf("err = %q, loading %v", m.archive.err, m.archive.loading)
+	}
+	// A later page that fails keeps the rows that arrived.
+	m.requestArchiveList()
+	m.applyArchiveList(archiveListMsg{gen: m.archive.gen, resp: ipc.ArchiveListRespPayload{
+		Truncated: true, Sessions: []ipc.ArchivedSession{archived("pane-00000001", "one")}}})
+	m.applyArchiveList(archiveListMsg{gen: m.archive.gen, resp: ipc.ArchiveListRespPayload{Error: "TEST error"}})
+	if len(m.archive.sessions) != 1 || !m.archive.truncated || m.archive.err != "" {
+		t.Errorf("sessions %d, truncated %v, err %q", len(m.archive.sessions), m.archive.truncated, m.archive.err)
+	}
+}

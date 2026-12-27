@@ -97,3 +97,19 @@ func TestLoadReturnsNilForFreshWorkspace(t *testing.T) {
 		t.Errorf("expected nil for fresh workspace, got %v", loaded)
 	}
 }
+
+func TestFlush(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "workspace.json")
+	if err := persist.Flush(path); err == nil {
+		t.Error("a missing file was flushed")
+	}
+	if err := os.WriteFile(path, []byte("TEST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := persist.Flush(path); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "TEST" {
+		t.Errorf("content = %q, %v", b, err)
+	}
+}

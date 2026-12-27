@@ -238,7 +238,7 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return Entry{}, err
 	}
-	s.Recover()
+	s.Recover(ctx)
 	tmp, err := os.MkdirTemp(s.root, tempPrefix+e.ID+"-")
 	if err != nil {
 		return Entry{}, err

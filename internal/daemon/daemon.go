@@ -403,6 +403,10 @@ type Daemon struct {
 	afterHoldOutput   func(paneID string)
 	beforeFinishHold  func(c *ipc.Conn)
 	afterFlushPublish func(paneID string)
+	// beforePTYResize is a test seam too: applyResizes calls it after a
+	// pane's cursor tracker has the new size and before the PTY is resized,
+	// with the pane's resizeMu held and its queryMu not. Nil in production.
+	beforePTYResize func(pane *Pane)
 
 	// tokens is tokens.json; audit is audit.log; auth is the TCP login state
 	// and the tokenID → conns index (auth.go). tokens and audit are nil when
@@ -797,6 +801,7 @@ func (d *Daemon) Stop() {
 		d.shellPool.Stop()
 		for _, tab := range d.session.Tabs() {
 			for _, pane := range d.session.Panes(tab.ID) {
+				pane.stopQueries() // ends the tracker's drain goroutine
 				if pane.PTY != nil {
 					pane.PTY.Close()
 				}
@@ -4463,6 +4468,7 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 	type todo struct {
 		pane         *Pane
 		pty          apty.Session
+		gen          uint64 // pty's ptyGen, read with it
 		typ          string
 		cols, rows   uint16
 		prevC, prevR int
@@ -4497,14 +4503,14 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 		// broadcast). Guard fields are PluginMu-protected; the Resize syscall
 		// runs outside the lock.
 		pane.PluginMu.Lock()
-		pty, typ := pane.PTY, pane.Type
+		pty, gen, typ := pane.PTY, pane.ptyGen, pane.Type
 		same := pane.appliedCols == int(it.Cols) && pane.appliedRows == int(it.Rows)
 		prevC, prevR := pane.appliedCols, pane.appliedRows
 		pane.PluginMu.Unlock()
 		if pty == nil || same {
 			continue
 		}
-		w := todo{pane, pty, typ, it.Cols, it.Rows, prevC, prevR}
+		w := todo{pane, pty, gen, typ, it.Cols, it.Rows, prevC, prevR}
 		// A pane named twice in one batch is resized once, to its last size.
 		// Otherwise each copy passes the guard above, which reads the size
 		// applied BEFORE this batch.
@@ -4534,7 +4540,28 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 
 	var failed []ipc.ResizePanePayload
 	for i, w := range work {
+		// resizeMu makes this pane's three steps one: the cursor tracker takes
+		// the size, the PTY is resized, the size is recorded. The tracker has
+		// the size before the child is told, so whatever the child writes in
+		// answer is read at it, and two overlapping resizes (two conns while
+		// control changes hands) reach the tracker in the order the PTY takes
+		// them. queryMu is held only while the tracker takes the size, never
+		// across the PTY call: a PTY whose Resize produces output on this
+		// goroutine (the probe in TestPaneSizes_ArriveBeforeRepaintOutput
+		// does) would otherwise wait on itself.
+		w.pane.resizeMu.Lock()
+		w.pane.queryMu.Lock()
+		prevQC, prevQR := w.pane.noteQueryResizeLocked(w.gen, int(w.cols), int(w.rows))
+		w.pane.queryMu.Unlock()
+		if d.beforePTYResize != nil {
+			d.beforePTYResize(w.pane)
+		}
 		if err := w.pty.Resize(w.rows, w.cols); err != nil {
+			// The PTY kept its size, and so does the tracker.
+			w.pane.queryMu.Lock()
+			w.pane.noteQueryResizeLocked(w.gen, prevQC, prevQR)
+			w.pane.queryMu.Unlock()
+			w.pane.resizeMu.Unlock()
 			// Record nothing on failure: a transient Resize error must not make
 			// the guard believe this size was applied, or the TUI's next
 			// identical re-send would be skipped and the failed resize never
@@ -4561,7 +4588,17 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 		// made them a genuine data race — this runs on the resizing conn's dispatch
 		// goroutine while handleAttach (another conn), the PTY output goroutine's
 		// resizeKick, and snapshot() all read them concurrently.
+		//
+		// Nothing is recorded when a restart has replaced the PTY since: the
+		// size went to the old child. Recorded, it would tell the same-size
+		// guard the new child has it too, and the client's next re-send of it
+		// would be skipped.
 		w.pane.PluginMu.Lock()
+		if w.pane.ptyGen != w.gen {
+			w.pane.PluginMu.Unlock()
+			w.pane.resizeMu.Unlock()
+			continue
+		}
 		w.pane.appliedCols, w.pane.appliedRows = int(w.cols), int(w.rows)
 		w.pane.Cols, w.pane.Rows = int(w.cols), int(w.rows)
 		// Never backwards. Should another batch's newer announcement already
@@ -4572,6 +4609,7 @@ func (d *Daemon) applyResizes(conn *ipc.Conn, items []ipc.ResizePanePayload) {
 			w.pane.colsSeq = seqs[i]
 		}
 		w.pane.PluginMu.Unlock()
+		w.pane.resizeMu.Unlock()
 
 		d.repaintAfterResize(w.pane, w.typ)
 	}
@@ -5065,7 +5103,7 @@ func (d *Daemon) streamPTYOutput(paneID string, pty apty.Session, generation uin
 				resizeKick(pty, cols, rows)
 			}
 		},
-		func(b []byte) { d.flushPaneOutputGeneration(paneID, b, generation) },
+		func(b []byte) { d.flushChildOutput(paneID, b, generation) },
 	)
 
 	// dataCh closed: PTY EOF. Capture process exit code (protected by
@@ -5192,7 +5230,21 @@ func (d *Daemon) flushPaneOutput(paneID string, data []byte) {
 	d.flushPaneOutputGeneration(paneID, data, 0)
 }
 
+// flushPaneOutputGeneration publishes text the daemon itself writes into a
+// pane (a plugin notice, the sandbox sign-in). It is shown and recorded like
+// the child's output, but a terminal query inside it is never answered: only
+// flushChildOutput's bytes are (answerQueries).
 func (d *Daemon) flushPaneOutputGeneration(paneID string, data []byte, generation uint64) {
+	d.flushOutput(paneID, data, generation, false)
+}
+
+// flushChildOutput publishes a chunk the pane's own program wrote to its PTY
+// (streamPTYOutput), and answers the terminal queries in it.
+func (d *Daemon) flushChildOutput(paneID string, data []byte, generation uint64) {
+	d.flushOutput(paneID, data, generation, true)
+}
+
+func (d *Daemon) flushOutput(paneID string, data []byte, generation uint64, fromChild bool) {
 	pane := d.session.Pane(paneID)
 	if pane == nil {
 		return
@@ -5312,6 +5364,10 @@ func (d *Daemon) flushPaneOutputGeneration(paneID string, data []byte, generatio
 		logger.Debug("pane %s: mouse-mode change tracking=%v sgr=%v", paneID, newModes.tracking(), newModes.sgr)
 		d.broadcastState()
 	}
+
+	// Ahead of the detectors: detectHandStart can restart the pane, and an
+	// answer meant for this child must not reach its replacement.
+	d.answerQueries(pane, data, generation, fromChild)
 
 	// The detectors read the same bytes the clients were just sent; none of
 	// them changes what this chunk is or which generation it carries.
@@ -7745,6 +7801,7 @@ func (d *Daemon) idleChecker() {
 		case <-ticker.C:
 			d.checkIdlePanes()
 			d.sweepIdleOverlays(time.Now())
+			d.sweepIdleQueryTrackers(time.Now())
 		}
 	}
 }

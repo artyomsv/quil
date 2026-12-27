@@ -763,3 +763,27 @@ func TestRestoreArchived_RefusesANewerEntry(t *testing.T) {
 		t.Errorf("err = %v, want ErrStale", err)
 	}
 }
+
+// When the disk cannot confirm a copy, both copies stay: the originals after an
+// archive, the entry after a restore, also when the agent reports the session.
+func TestArchive_ADiskThatCannotFlushKeepsBothCopies(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	prev := archiveFlush
+	archiveFlush = func(...string) error { return errors.ErrUnsupported }
+	t.Cleanup(func() { archiveFlush = prev })
+	notice, err := f.d.archivePane(context.Background(), f.pane.ID, true)
+	if err != nil || !strings.Contains(notice, "original session file is kept") {
+		t.Fatalf("archive = %q, %v", notice, err)
+	}
+	if !fileThere(f.transcript) || len(f.listed()) != 1 || f.d.session.Pane(f.pane.ID) != nil {
+		t.Fatal("want the original, the entry, and no pane")
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	f.agentReports(t, archiveTestSession)
+	time.Sleep(50 * time.Millisecond)
+	if len(f.listed()) != 1 {
+		t.Error("the entry went, but the restored files may not be on the disk")
+	}
+}

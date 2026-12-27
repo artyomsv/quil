@@ -628,3 +628,40 @@ func TestReadManifest_RefusesAnotherEntrysManifest(t *testing.T) {
 		t.Error("broken JSON accepted")
 	}
 }
+
+// A disk without a flush for directories still archives and restores, but the
+// caller must hear that it may not delete the other copy.
+func TestStore_ADiskThatCannotFlushIsReported(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	first, srcs := put(t, s, tr)
+	s.Flush = func(...string) error { return errors.ErrUnsupported }
+	e, err := s.Put(context.Background(), Entry{ID: testID, Transcript: tr, Archived: time.Now(), Pane: json.RawMessage(`{}`)}, srcs)
+	if !errors.Is(err, ErrNotDurable) {
+		t.Fatalf("Put = %v, want ErrNotDurable", err)
+	}
+	if got, err := s.Get(testID); err != nil || got.Revision() != e.Revision() || e.Revision() == first.Revision() {
+		t.Errorf("the entry was not stored: %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "p", "TEST-session.jsonl")
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); !errors.Is(err, ErrNotDurable) {
+		t.Errorf("Extract = %v, want ErrNotDurable", err)
+	}
+	if read(t, dst) != "line one\nline two\n" {
+		t.Error("the session was not restored")
+	}
+
+	// A real failure is not a success, and the entry from before stays.
+	s.Flush = func(dirs ...string) error {
+		if dirs[0] == s.root {
+			return errors.New("TEST")
+		}
+		return nil
+	}
+	if _, err := s.Put(context.Background(), Entry{ID: testID, Pane: json.RawMessage(`{}`)}, srcs); err == nil || errors.Is(err, ErrNotDurable) {
+		t.Errorf("Put on a failing disk = %v", err)
+	}
+	if got, err := s.Get(testID); err != nil || got.Revision() != e.Revision() {
+		t.Errorf("the entry from before is gone: %v", err)
+	}
+}

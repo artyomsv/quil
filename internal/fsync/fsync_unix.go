@@ -4,8 +4,11 @@ package fsync
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func syncDir(path string) error {
@@ -14,8 +17,16 @@ func syncDir(path string) error {
 		return err
 	}
 	defer d.Close()
-	if err := d.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOTSUP) {
-		return err
+	err = d.Sync()
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
+		return fmt.Errorf("%w (%w)", errors.ErrUnsupported, err)
 	}
-	return nil
+	return err
+}
+
+// writable reports whether this account can make names in path. Only a clear
+// refusal is a no.
+func writable(path string, _ error) bool {
+	err := unix.Access(path, unix.W_OK)
+	return !errors.Is(err, syscall.EACCES) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EROFS)
 }

@@ -3,16 +3,27 @@ package fsync
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestDir(t *testing.T) {
+func TestDirAndUp(t *testing.T) {
 	dir := t.TempDir()
-	if err := Dir(dir); err != nil {
-		t.Errorf("Dir = %v", err)
+	missing := filepath.Join(dir, "missing")
+	for name, f := range map[string]func(string) error{"Dir": Dir, "Up": func(d string) error { return Up(d) }} {
+		if err := f(dir); err != nil {
+			t.Errorf("%s = %v", name, err)
+		}
+		if err := f(missing); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s of a missing directory: %v, want ErrNotExist", name, err)
+		}
 	}
-	if err := Dir(filepath.Join(dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("a missing directory: %v, want ErrNotExist", err)
+	sub := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := Up(sub, dir); err != nil {
+		t.Errorf("Up = %v", err)
 	}
 }

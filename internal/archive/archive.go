@@ -37,7 +37,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/artyomsv/quil/internal/fsync"
@@ -73,6 +72,10 @@ var (
 	ErrConflict = errors.New("a different file already exists there")
 	// ErrMissing: a restored file went away while the others were written.
 	ErrMissing = errors.New("the file was removed during the restore; try again")
+	// ErrNotDurable comes after complete success: everything is in place, but
+	// the disk cannot confirm that it would survive a power cut. The caller must
+	// not delete the other copy.
+	ErrNotDurable = errors.New("the disk cannot confirm that the files are stored")
 	// ErrInUse: another process has an original open, or that is not known.
 	ErrInUse = errors.New("another program has the session file open")
 	// ErrStale: the id names a newer entry than the caller means.
@@ -246,6 +249,9 @@ type Store struct {
 	// copies, which only touch temporary names, and before the first step that
 	// others can see. An error stops the change there.
 	Commit func() error
+	// Flush forces the names in the directories, and all above them, to the
+	// disk. NewStore sets fsync.Up.
+	Flush func(dirs ...string) error
 }
 
 func (s *Store) commit(ctx context.Context) error {
@@ -257,11 +263,12 @@ func (s *Store) commit(ctx context.Context) error {
 
 // NewStore returns the archive rooted at dir. The directory is created by the
 // first Put.
-func NewStore(dir string) *Store { return &Store{root: dir} }
+func NewStore(dir string) *Store { return &Store{root: dir, Flush: fsync.Up} }
 
 // Put copies the sources, reads every copy back, checks that no source moved
 // meanwhile, and publishes the entry. Everything is flushed to the disk before
-// Put returns, because the caller deletes the originals next. An entry already
+// Put returns, because the caller deletes the originals next. With
+// ErrNotDurable the entry is stored, but that is not known. An entry already
 // stored under the same id is replaced only once the new one is in place.
 func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, error) {
 	if !entryIDRe.MatchString(e.ID) {
@@ -299,8 +306,13 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	if _, err := readManifest(tmp, e.ID); err != nil {
 		return Entry{}, fmt.Errorf("verify archive: %w", err)
 	}
-	if err := syncTree(tmp); err != nil {
+	dirs, err := treeDirs(tmp)
+	if err != nil {
 		return Entry{}, err
+	}
+	flushed := s.Flush(dirs...)
+	if flushed != nil && !errors.Is(flushed, errors.ErrUnsupported) {
+		return Entry{}, flushed
 	}
 	if err := Unchanged(e, sources); err != nil {
 		return Entry{}, err
@@ -319,7 +331,9 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	}
 	err = os.Rename(tmp, final)
 	if err == nil {
-		if err = errors.Join(fsync.Dir(s.root), fsync.Dir(filepath.Dir(s.root))); err != nil {
+		if err = s.Flush(s.root); errors.Is(err, errors.ErrUnsupported) {
+			flushed, err = err, nil
+		} else if err != nil {
 			_ = os.Rename(final, tmp)
 		}
 	}
@@ -331,6 +345,9 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	}
 	if old != "" {
 		_ = os.RemoveAll(old)
+	}
+	if flushed != nil {
+		return e, fmt.Errorf("%w: %w", ErrNotDurable, flushed)
 	}
 	return e, nil
 }
@@ -586,7 +603,8 @@ func (s *Store) Remove(ctx context.Context, id, rev string) error {
 
 // Extract writes the entry's files back: the session file at transcript, its
 // directory beside it, and the input history at history. When it returns nil,
-// every file and every new directory name is on the disk.
+// every file and every new directory name is on the disk. With ErrNotDurable
+// everything is in place, but that is not known.
 //
 // A file already there that starts with the archived content is kept: it is the
 // same session, restored before and maybe continued since. Any other file is
@@ -705,11 +723,14 @@ func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place)
 	// The caller deletes the archive next, so the names must be on the disk.
 	// Those of files that were already there too: an earlier try can have been
 	// killed before this point.
-	synced := map[string]bool{}
-	for _, j := range jobs {
-		if err := syncUp(filepath.Join(j.dir, filepath.Dir(j.rel)), synced); err != nil {
-			return err
-		}
+	dirs := make([]string, len(jobs))
+	for i, j := range jobs {
+		dirs[i] = filepath.Join(j.dir, filepath.Dir(j.rel))
+	}
+	if err := s.Flush(dirs...); errors.Is(err, errors.ErrUnsupported) {
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
+	} else if err != nil {
+		return err
 	}
 	return nil
 }
@@ -736,19 +757,6 @@ func openPlainDir(r *os.Root, rel string) (*os.Root, error) {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(r.Name(), rel), ErrConflict)
 	}
 	return sub, nil
-}
-
-// syncUp flushes dir and every directory above it, because any of them can be
-// new. One that this account cannot open or write holds no name of ours.
-func syncUp(dir string, synced map[string]bool) error {
-	for !synced[dir] {
-		if err := fsync.Dir(dir); err != nil && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.EROFS) {
-			return err
-		}
-		synced[dir] = true
-		dir = filepath.Dir(dir)
-	}
-	return nil
 }
 
 // holds reports whether rel is a regular file that starts with f's content.
@@ -956,12 +964,13 @@ func hash(ctx context.Context, in io.Reader) (int64, string, error) {
 	return n, hex.EncodeToString(h.Sum(nil)), err
 }
 
-// syncTree flushes the names in dir and in every directory below it.
-func syncTree(dir string) error {
-	return filepath.WalkDir(dir, func(p string, de fs.DirEntry, err error) error {
-		if err != nil || !de.IsDir() {
-			return err
+// treeDirs lists dir and every directory below it.
+func treeDirs(dir string) (dirs []string, err error) {
+	err = filepath.WalkDir(dir, func(p string, de fs.DirEntry, err error) error {
+		if err == nil && de.IsDir() {
+			dirs = append(dirs, p)
 		}
-		return fsync.Dir(p)
+		return err
 	})
+	return dirs, err
 }

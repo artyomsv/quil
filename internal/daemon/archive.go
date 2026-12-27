@@ -17,6 +17,7 @@ import (
 	"github.com/artyomsv/quil/internal/claudesessions"
 	"github.com/artyomsv/quil/internal/codexhook"
 	"github.com/artyomsv/quil/internal/config"
+	"github.com/artyomsv/quil/internal/fsync"
 	"github.com/artyomsv/quil/internal/hookevents"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/panehistory"
@@ -55,6 +56,9 @@ var (
 	archiveConfirmPoll = time.Second
 )
 
+// archiveFlush is a seam for tests: a disk that cannot flush a directory.
+var archiveFlush = fsync.Up
+
 // maxArchiveStuck bounds the workers parked in dead disk calls.
 const maxArchiveStuck = 3
 
@@ -66,6 +70,7 @@ var archiveStopTimeout = 10 * time.Second
 func (d *Daemon) archiveStore(ctx context.Context) *archive.Store {
 	s := archive.NewStore(config.ArchiveDir())
 	s.Commit = func() error { return commitArchive(ctx) }
+	s.Flush = archiveFlush
 	return s
 }
 
@@ -283,7 +288,9 @@ func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown boo
 	if err != nil {
 		return fail(err)
 	}
-	if entry, err = d.archiveStore(ctx).Put(ctx, entry, sources); err != nil {
+	entry, err = d.archiveStore(ctx).Put(ctx, entry, sources)
+	notDurable := errors.Is(err, archive.ErrNotDurable)
+	if err != nil && !notDurable {
 		return fail(err)
 	}
 
@@ -304,7 +311,12 @@ func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown boo
 	// The archive is complete and the pane is gone, so nothing below fails the
 	// request. A workspace on the disk that still names the pane needs the
 	// originals: a crash would bring the pane back without its session.
-	if err := d.saveWorkspaceNow(); err != nil {
+	saved := d.saveWorkspaceNow()
+	if notDurable {
+		log.Printf("archive pane %s: %v; the original files are kept", paneID, errors.Join(err, saved))
+		return "Archived. The original session file is kept: this disk cannot confirm that the copy is safe.", nil
+	}
+	if err := saved; err != nil {
 		log.Printf("archive pane %s: save the workspace: %v", paneID, err)
 		return "Archived. The workspace was not saved, so the original session file is kept.", nil
 	}
@@ -817,7 +829,9 @@ func (d *Daemon) restoreArchived(ctx context.Context, req ipc.ArchiveRestoreReqP
 		delete(paneData, "worktree_token")
 	}
 
-	if err := store.Extract(ctx, e, place, historyPlace(e.ID)); err != nil {
+	err = store.Extract(ctx, e, place, historyPlace(e.ID))
+	notDurable := errors.Is(err, archive.ErrNotDurable)
+	if err != nil && !notDurable {
 		return "", err
 	}
 	if e.Agent == plugin.CodexPluginName {
@@ -861,6 +875,10 @@ func (d *Daemon) restoreArchived(ctx context.Context, req ipc.ArchiveRestoreReqP
 	}
 	d.requestSnapshot()
 	log.Printf("archived session restored: %s (%s, tab=%s)", e.ID, e.Agent, tab.ID)
+	if notDurable {
+		log.Printf("restore archived %s: the entry is kept: this disk cannot confirm that the files are stored", e.ID)
+		return tab.ID, nil
+	}
 	d.removeWhenResumed(pane, e, before)
 	return tab.ID, nil
 }

@@ -45,7 +45,8 @@ func Save(path string, state any) error {
 	return nil
 }
 
-// Flush forces the file at path, and its name in the directory, to the disk.
+// Flush forces the file at path, and the names that lead to it, to the disk. A
+// disk that cannot confirm that is an error.
 // Save does not: it runs every few seconds, and an old workspace after a power
 // cut is fine for it. A caller that deletes data the old one needs is not.
 func Flush(path string) error {
@@ -61,7 +62,7 @@ func Flush(path string) error {
 	if err != nil {
 		return err
 	}
-	return fsync.Dir(filepath.Dir(path))
+	return fsync.Up(filepath.Dir(path))
 }
 
 // Load reads workspace state from a JSON file.

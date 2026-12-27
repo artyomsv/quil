@@ -837,18 +837,23 @@ All notable changes to Quil will be documented in this file.
 ok '42 contributors are appended as the last section'
 
 # --- 43. no contributors, no section --------------------------------------
-# An empty file is the ordinary release; a missing one is a failed lookup.
-for kind in empty missing; do
+# An empty file is the ordinary release. A directory stands in for a file that
+# cannot be read, because permissions do not stop root.
+for kind in empty missing blank unreadable; do
   setup "contributors_$kind"
   frag fixed-a.md '- **Fix.**'
-  [ "$kind" = missing ] || : > "$CASE/contributors"
-  CHANGELOG_CONTRIBUTORS_FILE="$CASE/contributors" sh "$PROMOTE" 1.1.0 2026-02-03 > /dev/null \
+  case "$kind" in
+    empty)      : > "$CASE/contributors" ;;
+    blank)      printf '\n  \n' > "$CASE/contributors" ;;
+    unreadable) mkdir "$CASE/contributors" ;;
+  esac
+  CHANGELOG_CONTRIBUTORS_FILE="$CASE/contributors" sh "$PROMOTE" 1.1.0 2026-02-03 > /dev/null 2>&1 \
     || fail "case 43: a $kind contributors file stopped the release"
   if grep -q '^### Contributors' "$CHANGELOG_FILE"; then
     fail "case 43: a $kind contributors file rendered an empty section"
   fi
 done
-ok '43 an empty or missing contributors file renders no section'
+ok '43 an empty, missing, blank or unreadable contributors file renders no section'
 
 # --- 44. contributors do not replace the sentinel --------------------------
 # release.yml looks for the sentinel to fall back to generated notes.

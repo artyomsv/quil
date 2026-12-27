@@ -107,8 +107,9 @@ more than one of the same type. Within a section they are concatenated in filena
 
 Do not write your name in the fragment. At release time
 `scripts/changelog-contributors.sh` finds the pull request that added each fragment and
-lists its author under `### Contributors`, in `CHANGELOG.md` and in the release notes.
-The repository owner and bots are left out.
+lists its author under `### Contributors` in `CHANGELOG.md`. The release notes are copied
+from there, except for a release with only `none-*` fragments, which gets GitHub's
+generated notes. The repository owner and bots are left out.
 
 ## Nothing user-facing?
 

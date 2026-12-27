@@ -35,6 +35,9 @@ cat > "$WORK/bin/gh" <<'EOF'
 # gh api repos/<owner>/<repo>/commits/<sha>/pulls --jq <filter>
 sha=${2%/pulls}
 sha=${sha##*/}
+printf '%s\n' "$sha" >> "$FAKE_ANSWERS/calls"
+# Slow, then a good answer: only a time limit keeps it out of the list.
+[ ! -f "$FAKE_ANSWERS/$sha.slow" ] || sleep 20
 if [ ! -f "$FAKE_ANSWERS/$sha" ]; then
   # What the real one does on an HTTP error: the body goes to stdout.
   printf '{"message":"Not Found"}\n'
@@ -155,6 +158,36 @@ add_fragment fixed-a.md '[{"number":6,"merged_at":"2026-01-01T00:00:00Z","user":
 assert_output 'case 9' ''
 [ ! -s "$CASE/err" ] || fail 'case 9: a deleted account is not a failed lookup'
 ok '9  a deleted account is skipped'
+
+setup one_commit
+printf 'text\n' > changelog.d/added-b.md
+merged fixed-a.md helper User 7
+assert_output 'case 10' '- @helper (acme/tool#7)
+'
+[ "$(wc -l < "$FAKE_ANSWERS/calls")" -eq 1 ] || fail 'case 10: more than one lookup for one commit'
+ok '10 fragments added by one commit cost one lookup'
+
+setup hangs
+merged fixed-a.md stuck User 8
+: > "$FAKE_ANSWERS/$(git rev-parse HEAD).slow"
+merged fixed-b.md helper User 9
+CONTRIBUTORS_LOOKUP_TIMEOUT=1
+export CONTRIBUTORS_LOOKUP_TIMEOUT
+assert_output 'case 11' '- @helper (acme/tool#9)
+'
+unset CONTRIBUTORS_LOOKUP_TIMEOUT
+grep -q '^::warning::.*changelog.d/fixed-a.md' "$CASE/err" || fail 'case 11: no warning'
+ok '11 a lookup that hangs is cut off, and the others are still credited'
+
+setup out_of_time
+merged fixed-a.md helper User 9
+CONTRIBUTORS_BUDGET=0
+export CONTRIBUTORS_BUDGET
+assert_output 'case 12' ''
+unset CONTRIBUTORS_BUDGET
+grep -q '^::warning::.*out of time' "$CASE/err" || fail 'case 12: no warning'
+[ ! -e "$FAKE_ANSWERS/calls" ] || fail 'case 12: a lookup started after the budget was spent'
+ok '12 no lookup starts once the budget is spent, and the script still succeeds'
 
 cd "$WORK"
 printf '\nPASS: %s changelog-contributors checks\n' "$PASSED"

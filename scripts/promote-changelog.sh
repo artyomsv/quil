@@ -566,8 +566,14 @@ promote() {
   # Last, and after the sentinel test: a list of names is not a user-facing
   # change, so it must not hide the sentinel.
   if [ -n "$CONTRIBUTORS" ] && [ -s "$CONTRIBUTORS" ]; then
-    printf '\n### Contributors\n' >> "$body"
-    tr -d '\r' < "$CONTRIBUTORS" | trim_blank_lines >> "$body"
+    # Read first, on its own: a failed read inside a pipeline is not seen, and
+    # would leave a heading with nothing under it.
+    if names=$(cat "$CONTRIBUTORS"); then
+      names=$(printf '%s\n' "$names" | tr -d '\r' | trim_blank_lines)
+      [ -z "$names" ] || printf '\n### Contributors\n%s\n' "$names" >> "$body"
+    else
+      printf 'promote-changelog: cannot read %s, leaving the contributors out\n' "$CONTRIBUTORS" >&2
+    fi
   fi
 
   anchor=$(grep -n '^## \[Unreleased\]' "$CHANGELOG" | head -1 | cut -d: -f1)

@@ -450,6 +450,7 @@ func TestRestoreArchived_AgentThatExitsKeepsTheEntry(t *testing.T) {
 		s.Close()
 		return s
 	}
+	first := f.d.archivedGens[f.pane.ID] + 1
 	if _, err := f.restore(""); err == nil || !strings.Contains(err.Error(), "stopped at once") {
 		t.Fatalf("err = %v", err)
 	}
@@ -458,7 +459,35 @@ func TestRestoreArchived_AgentThatExitsKeepsTheEntry(t *testing.T) {
 		t.Fatal("the failed restore left a pane or lost the entry")
 	}
 	if _, err := f.restore(""); err != nil {
-		t.Errorf("a retry: %v", err)
+		t.Fatalf("a retry: %v", err)
+	}
+	pane := f.d.session.Pane(f.pane.ID)
+	f.d.onPaneExitGeneration(pane, 0, first)
+	pane.PluginMu.Lock()
+	defer pane.PluginMu.Unlock()
+	if pane.ExitCode != nil {
+		t.Error("the failed attempt's exit was taken for the running agent's")
+	}
+}
+
+// A plugin can give its agent another config folder than the daemon's own.
+func TestArchive_UsesThePluginsOwnConfigFolder(t *testing.T) {
+	for agent, env := range map[string]string{"claude-code": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"} {
+		t.Run(agent, func(t *testing.T) {
+			f := newArchiveFixture(t, agent)
+			p := f.d.registry.Get(agent)
+			p.Command.Env = append(p.Command.Env, env+"="+os.Getenv(env))
+			t.Setenv(env, t.TempDir())
+			if err := f.archive(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.restore(""); err != nil {
+				t.Fatal(err)
+			}
+			if !fileThere(f.transcript) {
+				t.Error("the session is not back in the plugin's folder")
+			}
+		})
 	}
 }
 

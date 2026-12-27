@@ -122,6 +122,9 @@ func EscapeCWD(cwd string) string {
 // distributions keep their sessions apart from upstream's.
 const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
 
+// ConfigDirEnv is claudeConfigDirEnv for a caller that reads a plugin's env.
+const ConfigDirEnv = claudeConfigDirEnv
+
 // ConfigDir returns Claude Code's config directory: $CLAUDE_CONFIG_DIR when
 // set, else ~/.claude. Returns "" when neither can be resolved.
 //
@@ -129,8 +132,12 @@ const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
 // absolute path. Resolution belongs on whichever machine owns the disk — the
 // daemon — because the directory describes that machine's filesystem; a
 // client-supplied path would be the laptop's answer about the server's.
-func ConfigDir() string {
-	if v := strings.TrimSpace(os.Getenv(claudeConfigDirEnv)); v != "" {
+func ConfigDir() string { return ConfigDirFrom(os.Getenv(claudeConfigDirEnv)) }
+
+// ConfigDirFrom is ConfigDir for a process that runs with value as its
+// $CLAUDE_CONFIG_DIR, which a plugin's own env list can set.
+func ConfigDirFrom(value string) string {
+	if v := strings.TrimSpace(value); v != "" {
 		if v == "~" || strings.HasPrefix(v, "~/") || strings.HasPrefix(v, `~\`) {
 			home, err := os.UserHomeDir()
 			if err != nil {

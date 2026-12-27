@@ -263,21 +263,36 @@ func (d *Daemon) rememberArchivedGen(paneID string, gen uint64) {
 	d.archivedGens[paneID] = gen
 }
 
-func (d *Daemon) archivedGen(paneID string) uint64 {
+// nextArchivedGen is the run number a restored pane starts after. It moves with
+// every attempt: the child of a failed restore can still be closing while the
+// next one starts, and the two must not share a number.
+func (d *Daemon) nextArchivedGen(paneID string) uint64 {
 	d.archivedGenMu.Lock()
 	defer d.archivedGenMu.Unlock()
-	return d.archivedGens[paneID]
+	if d.archivedGens == nil {
+		d.archivedGens = map[string]uint64{}
+	}
+	gen := d.archivedGens[paneID]
+	d.archivedGens[paneID] = gen + 1
+	return gen
 }
 
-// agentSessionRoot is the directory in which agent keeps every session file on
-// this machine, or "" when it is not known.
-func (d *Daemon) agentSessionRoot(agent string) string {
-	home, sub := "", ""
+// agentHome is the agent's own config directory on this machine, or "" when it
+// is not known. A plugin's env list wins over the daemon's environment, because
+// that is the order the pane's child gets them in.
+func (d *Daemon) agentHome(agent string) string {
+	home := ""
 	switch {
 	case d.usesClaudeSessions(agent):
-		home, sub = claudesessions.ConfigDir(), "projects"
+		home = claudesessions.ConfigDir()
+		if v, ok := d.pluginEnv(agent, claudesessions.ConfigDirEnv); ok {
+			home = claudesessions.ConfigDirFrom(v)
+		}
 	case agent == plugin.CodexPluginName:
-		home, sub = hostCodexHomeFn(), "sessions"
+		home = hostCodexHomeFn()
+		if v, ok := d.pluginEnv(agent, "CODEX_HOME"); ok && v != "" {
+			home = v
+		}
 	}
 	if home == "" {
 		return ""
@@ -286,7 +301,35 @@ func (d *Daemon) agentSessionRoot(agent string) string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(abs, sub)
+	return abs
+}
+
+// pluginEnv reads key from the agent plugin's env list; the last one wins, as
+// it does for the child.
+func (d *Daemon) pluginEnv(agent, key string) (value string, ok bool) {
+	p := d.registry.Get(agent)
+	if p == nil {
+		return "", false
+	}
+	for _, kv := range p.Command.Env {
+		if k, v, found := strings.Cut(kv, "="); found && k == key {
+			value, ok = v, true
+		}
+	}
+	return value, ok
+}
+
+// agentSessionRoot is the directory in which agent keeps every session file on
+// this machine, or "" when it is not known.
+func (d *Daemon) agentSessionRoot(agent string) string {
+	home := d.agentHome(agent)
+	switch {
+	case home == "":
+		return ""
+	case agent == plugin.CodexPluginName:
+		return filepath.Join(home, "sessions")
+	}
+	return filepath.Join(home, "projects")
 }
 
 // placeIn expresses path relative to root. Links are resolved first, so a file
@@ -342,7 +385,7 @@ func (d *Daemon) archivableSession(pane *Pane) (archivedSource, error) {
 			// A recorded path stands unless it is proven wrong: a slow disk
 			// that did not answer the probe proves nothing.
 			if c.state == candidateMissing || filepath.Base(path) != c.id+".jsonl" {
-				path = claudesessions.TranscriptPathIn(claudesessions.ConfigDir(), cwd, c.id)
+				path = claudesessions.TranscriptPathIn(d.agentHome(typ), cwd, c.id)
 			}
 		}
 	case typ == plugin.CodexPluginName:
@@ -670,7 +713,7 @@ func (d *Daemon) restoreArchived(ctx context.Context, req ipc.ArchiveRestoreReqP
 
 	tab := d.session.CreateTabInProject(req.ProjectID, archiveTabName(e))
 	pane := d.savedPane(e.ID, tab.ID, paneData)
-	pane.ptyGen = d.archivedGen(e.ID)
+	pane.ptyGen = d.nextArchivedGen(e.ID)
 	if _, err = d.session.PublishPane(pane, paneSlot{TabID: tab.ID}); err == nil {
 		err = d.spawnPane(pane, d.newPaneSession(pane), true)
 	}

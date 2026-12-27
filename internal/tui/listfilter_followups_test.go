@@ -252,3 +252,24 @@ func TestPickLists_PageAndEdgeKeys(t *testing.T) {
 		check(t, m, view[len(view)-1], func(m Model) int { return m.kubeCursor })
 	})
 }
+
+// Text that is not a path keeps its spaces: they join it to what is typed.
+func TestDirBrowsePaste_PlainTextKeepsItsSpaces(t *testing.T) {
+	m := lfPasteDir(t, lfType(t, lfBrowseDialogs(t)["project"], "my"), " folder")
+	if m.listFilter.query != "my folder" {
+		t.Errorf("query = %q, want %q", m.listFilter.query, "my folder")
+	}
+}
+
+// The focused sidebar takes a paste, but not while a pane rename has the keys.
+func TestPaste_SidebarFollowsTheKeys(t *testing.T) {
+	m := lfSidebarModel(t)
+	m.renamingPane = true
+	if spent, _ := m.pasteIntoListFilter("x"); spent || m.listFilter != (listFilter{}) {
+		t.Errorf("spent = %v, filter = %+v; want the paste left to the rename", spent, m.listFilter)
+	}
+	m.renamingPane = false
+	if spent, _ := m.pasteIntoListFilter("x"); !spent || m.listFilter.query != "x" {
+		t.Errorf("spent = %v, filter = %+v; want the paste in the filter", spent, m.listFilter)
+	}
+}

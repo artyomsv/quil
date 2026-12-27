@@ -265,7 +265,9 @@ func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
 		rel += "/" // the last ".." is a step to take, not a name to look for
 	}
 	if !strings.Contains(rel, "/") {
-		if m.startFilterWith(path) {
+		// The text as pasted, not path: a space at its edge joins it to what
+		// is already typed ("my" + " folder").
+		if m.startFilterWith(text) {
 			m.snapBrowseCursor(true)
 		}
 		return nil

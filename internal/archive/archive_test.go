@@ -1,10 +1,12 @@
 package archive
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,13 +46,20 @@ func session(t *testing.T) string {
 	return tr
 }
 
+// at is the place of path, with its grandparent as the agent's own directory.
+func at(path string) Place {
+	root := filepath.Dir(filepath.Dir(path))
+	rel, _ := filepath.Rel(root, path)
+	return Place{Root: root, Rel: rel}
+}
+
 func put(t *testing.T, s *Store, tr string) (Entry, []Source) {
 	t.Helper()
-	srcs, err := Sources(tr)
+	srcs, err := Sources(at(tr))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := s.Put(Entry{ID: testID, Transcript: tr, Archived: time.Now(), Pane: json.RawMessage(`{}`)}, srcs)
+	e, err := s.Put(context.Background(), Entry{ID: testID, Transcript: tr, Archived: time.Now(), Pane: json.RawMessage(`{}`)}, srcs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,13 +87,13 @@ func TestPutRemoveExtract_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Extract(got, tr, ""); err != nil {
+	if err := s.Extract(context.Background(), got, at(tr), Place{}); err != nil {
 		t.Fatal(err)
 	}
 	if read(t, tr) != "line one\nline two\n" || read(t, filepath.Join(sidecar, "subagents", "a.jsonl")) != "sub\n" {
 		t.Error("the restored files differ")
 	}
-	if err := s.Extract(got, tr, ""); err != nil {
+	if err := s.Extract(context.Background(), got, at(tr), Place{}); err != nil {
 		t.Errorf("a second restore over the same content: %v", err)
 	}
 	if err := s.Remove(testID); err != nil {
@@ -99,7 +108,7 @@ func TestExtract_ToAnotherName(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	e, _ := put(t, s, session(t))
 	dst := filepath.Join(t.TempDir(), "other", "TEST-session.jsonl")
-	if err := s.Extract(e, dst, ""); err != nil {
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); err != nil {
 		t.Fatal(err)
 	}
 	if !exists(filepath.Join(filepath.Dir(dst), "TEST-session", "subagents", "a.jsonl")) {
@@ -113,7 +122,7 @@ func TestExtract_RefusesADifferentFileAndWritesNothing(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "TEST-session.jsonl")
 	side := filepath.Join(filepath.Dir(dst), "TEST-session", "subagents", "a.jsonl")
 	write(t, side, "someone else's\n")
-	if err := s.Extract(e, dst, ""); !errors.Is(err, ErrConflict) {
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("err = %v, want ErrConflict", err)
 	}
 	if exists(dst) || read(t, side) != "someone else's\n" {
@@ -126,7 +135,7 @@ func TestExtract_DamagedCopyIsRefused(t *testing.T) {
 	e, _ := put(t, s, session(t))
 	write(t, filepath.Join(s.root, testID, filesDir, TranscriptName), "line one\nline 2!!\n")
 	dst := filepath.Join(t.TempDir(), "TEST-session.jsonl")
-	if err := s.Extract(e, dst, ""); err == nil {
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); err == nil {
 		t.Fatal("a damaged copy was restored")
 	}
 	if exists(dst) {
@@ -156,7 +165,7 @@ func TestPut_ReplacesAnEntryWithTheSameID(t *testing.T) {
 	put(t, s, tr)
 	write(t, tr, "newer\n")
 	put(t, s, tr)
-	list, bad, err := s.List()
+	list, _, bad, err := s.List(context.Background(), 0, 10)
 	if err != nil || bad != 0 || len(list) != 1 {
 		t.Fatalf("list = %d entries, %d unreadable, %v", len(list), bad, err)
 	}
@@ -165,14 +174,14 @@ func TestPut_ReplacesAnEntryWithTheSameID(t *testing.T) {
 	}
 }
 
-func TestSweepTemp_PutsBackAnEntryWhoseReplacementNeverLanded(t *testing.T) {
+func TestRecover_PutsBackAnEntryWhoseReplacementNeverLanded(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	put(t, s, session(t))
 	final := filepath.Join(s.root, testID)
 	if err := os.Rename(final, filepath.Join(s.root, tempPrefix+testID+"-123-old")); err != nil {
 		t.Fatal(err)
 	}
-	s.sweepTemp()
+	s.Recover()
 	if _, err := s.Get(testID); err != nil {
 		t.Errorf("the entry was lost: %v", err)
 	}
@@ -180,20 +189,20 @@ func TestSweepTemp_PutsBackAnEntryWhoseReplacementNeverLanded(t *testing.T) {
 
 func TestList_MissingRootIsEmptyAndNewerFormatIsCounted(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
-	if list, bad, err := s.List(); err != nil || bad != 0 || len(list) != 0 {
+	if list, _, bad, err := s.List(context.Background(), 0, 10); err != nil || bad != 0 || len(list) != 0 {
 		t.Fatalf("missing root: %v %d %v", list, bad, err)
 	}
 	write(t, filepath.Join(s.root, testID, manifestName), `{"version":99,"id":"`+testID+`"}`)
-	if list, bad, err := s.List(); err != nil || bad != 1 || len(list) != 0 {
+	if list, _, bad, err := s.List(context.Background(), 0, 10); err != nil || bad != 1 || len(list) != 0 {
 		t.Errorf("newer format: %v %d %v, want one unreadable", list, bad, err)
 	}
 }
 
 func TestReadManifest_RefusesNamesThatLeaveTheEntry(t *testing.T) {
-	for _, name := range []string{"../x", "/etc/x", `..\\x`, "C:x", "session/../../x"} {
+	for _, name := range []string{"../x", "/etc/x", `..\\x`, "C:x", "session/../../x", "session/../x", "session/", "session//x", "other", "session.jsonl"} {
 		s := NewStore(t.TempDir())
 		write(t, filepath.Join(s.root, testID, manifestName),
-			`{"version":1,"id":"`+testID+`","files":[{"name":"`+name+`"}]}`)
+			`{"version":1,"id":"`+testID+`","pane":{},"files":[{"name":"session.jsonl"},{"name":"`+name+`"}]}`)
 		if _, err := s.Get(testID); err == nil {
 			t.Errorf("name %q was accepted", name)
 		}
@@ -202,10 +211,131 @@ func TestReadManifest_RefusesNamesThatLeaveTheEntry(t *testing.T) {
 
 func TestIDsAreChecked(t *testing.T) {
 	s := NewStore(t.TempDir())
-	if _, err := s.Put(Entry{ID: "../x"}, nil); err == nil {
+	if _, err := s.Put(context.Background(), Entry{ID: "../x"}, nil); err == nil {
 		t.Error("Put accepted a traversal id")
 	}
 	if err := s.Remove(".."); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Remove(..) = %v", err)
+	}
+}
+
+// Each of these would lose data later: a restore reads the manifest, and the
+// entry is deleted after it.
+func TestReadManifest_RefusesAnIncompleteEntry(t *testing.T) {
+	for name, body := range map[string]string{
+		"null pane":     `"pane":null,"files":[{"name":"session.jsonl"}]`,
+		"no pane":       `"files":[{"name":"session.jsonl"}]`,
+		"no files":      `"pane":{}`,
+		"no transcript": `"pane":{},"files":[{"name":"history.jsonl"}]`,
+	} {
+		s := NewStore(t.TempDir())
+		write(t, filepath.Join(s.root, testID, manifestName), `{"version":1,"id":"`+testID+`",`+body+`}`)
+		if _, err := s.Get(testID); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// A session that went on after an interrupted restore is still that session.
+func TestExtract_KeepsAContinuedFile(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	e, _ := put(t, s, tr)
+	write(t, tr, "line one\nline two\nline three\n")
+	if err := s.Extract(context.Background(), e, at(tr), Place{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(read(t, tr), "line three\n") {
+		t.Error("the newer lines are gone")
+	}
+}
+
+// The preflight cannot see a file that appears during the copy, so the publish
+// itself must refuse to replace one.
+func TestPublish_NeverReplacesAFile(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "from"), "archived\n")
+	write(t, filepath.Join(dir, "to"), "newer\n")
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := publish(context.Background(), r, "from", "to"); !errors.Is(err, ErrConflict) {
+		t.Errorf("err = %v, want ErrConflict", err)
+	}
+	if read(t, filepath.Join(dir, "to")) != "newer\n" {
+		t.Error("the newer file was replaced")
+	}
+}
+
+// A link inside the agent's directory must not send a restore somewhere else,
+// and somebody else's temporary file is not ours to delete.
+func TestExtract_StaysInTheAgentsDirectory(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	e, srcs := put(t, s, tr)
+	if err := RemoveOriginals(e, srcs); err != nil {
+		t.Fatal(err)
+	}
+	other := tr + ".quil-restore.tmp"
+	write(t, other, "someone else's\n")
+	outside := t.TempDir()
+	side := filepath.Join(filepath.Dir(tr), "TEST-session")
+	if err := os.MkdirAll(side, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(side, "subagents")); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	if err := s.Extract(context.Background(), e, at(tr), Place{}); err == nil {
+		t.Error("the restore followed a link out of the directory")
+	}
+	if exists(filepath.Join(outside, "a.jsonl")) || exists(tr) {
+		t.Error("a failed restore left files")
+	}
+	if !exists(other) {
+		t.Error("another process's temporary file was deleted")
+	}
+}
+
+func TestList_Pages(t *testing.T) {
+	s := NewStore(t.TempDir())
+	for _, id := range []string{"pane-00000001", "pane-00000002", "pane-00000003"} {
+		write(t, filepath.Join(s.root, id, manifestName),
+			`{"version":1,"id":"`+id+`","archived":"1970-01-01T00:00:00Z","pane":{},"files":[{"name":"session.jsonl","size":7}]}`)
+	}
+	var got []string
+	for offset, more := 0, true; more; offset = len(got) {
+		var page []Summary
+		var err error
+		if page, more, _, err = s.List(context.Background(), offset, 2); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range page {
+			got = append(got, e.ID)
+			if e.Bytes != 7 || e.Files != nil {
+				t.Errorf("summary = %d bytes, files %v", e.Bytes, e.Files)
+			}
+		}
+	}
+	if strings.Join(got, " ") != "pane-00000001 pane-00000002 pane-00000003" {
+		t.Errorf("pages = %v", got)
+	}
+}
+
+func TestPut_StopsWhenTheContextEnds(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	srcs, err := Sources(at(session(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Put(ctx, Entry{ID: testID, Pane: json.RawMessage(`{}`)}, srcs); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+	if des, _ := os.ReadDir(s.root); len(des) != 0 {
+		t.Errorf("left behind: %v", des)
 	}
 }

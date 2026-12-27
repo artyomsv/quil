@@ -440,11 +440,11 @@ A second sandbox backend. With the [`sbx`](https://docs.docker.com/ai/sandboxes/
 
 ### Archive a session and open it again
 
-An agent pane you do not need this week still runs its agent and uses memory. **Archive pane…** — in the pane's right-click menu (`Alt+A`) and in the command palette — stops the agent, closes the pane and keeps the session. It works for Claude Code and Codex panes that run on the machine itself, not in a sandbox. Quil refuses while the agent is working or waits for your answer. The menu leaves the row out on other panes and on a terminal under 20 rows; the palette always has it.
+An agent pane you do not need this week still runs its agent and uses memory. **Archive pane…** — in the pane's right-click menu (`Alt+A`) and in the command palette — stops the agent, closes the pane and keeps the session. It works for Claude Code and Codex panes that run on the machine itself, not in a sandbox. Quil refuses while the agent is working or waits for your answer. When it cannot see what the agent does (after a restart, before the first prompt, or with hook notifications off), it asks you a second time. The menu leaves the row out on other panes and on a terminal under 20 rows; the palette always has it.
 
 **Archived sessions…** in the command palette, or `a` in the first step of the `Ctrl+N` dialog, lists what is kept, newest first: title, agent, folder, branch and age. `Enter` opens a session in a new tab of the active project, with its name, note and input history. If its folder no longer exists, Quil asks for another one. `d` and then `y` deletes a session for good; `/` filters the list; `r` refreshes it.
 
-The files are in `~/.quil/archive/` on the machine the pane ran on. Quil deletes the agent's own session file only after it read the stored copy back and compared it, and it never overwrites a different session file when it puts one back. The archive is the only copy after that, it is not encrypted, and it holds **no code**: your folder and worktree stay where they are, and the confirm warns when the branch has commits you did not push.
+The files are in `$QUIL_HOME/archive/` (default `~/.quil/archive/`) on the machine the pane ran on. Quil deletes the agent's own session file only after it read the stored copy back and compared it, and it never overwrites a different session file when it puts one back. An archived session leaves the archive only after its agent runs again. The archive is the only copy after that, it is not encrypted, and it holds **no code**: your folder and worktree stay where they are, and the confirm warns when the branch has commits you did not push.
 
 ### Resume a past session at pane creation
 

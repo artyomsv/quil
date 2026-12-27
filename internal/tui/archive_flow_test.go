@@ -55,8 +55,9 @@ func TestArchive_ListArrivesThroughTheListenLoop(t *testing.T) {
 			t.Errorf("%q is not shown:\n%s", want, out)
 		}
 	}
+	m, _ = archivePress(m, "r")
 	m = archiveArrives(t, m, ipc.MsgArchiveListResp, m.archive.gen, ipc.ArchiveListRespPayload{Truncated: true})
-	if out := stripANSI(m.renderArchiveDialog()); !strings.Contains(out, "No archived sessions") || !strings.Contains(out, "newest sessions") {
+	if out := stripANSI(m.renderArchiveDialog()); !strings.Contains(out, "No archived sessions") || !strings.Contains(out, "Not all sessions") {
 		t.Errorf("empty list:\n%s", out)
 	}
 }
@@ -113,7 +114,7 @@ func TestArchive_PaneAnswersBecomeAFlash(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m, _ := archiveModel()
-			mdl, _ := m.sendArchivePane("pane-0000aaaa")
+			mdl, _ := m.sendArchivePane()
 			m = mdl.(Model)
 			if got := archiveArrives(t, m, ipc.MsgArchivePaneResp, "stale", tt.resp); got.flashText != m.flashText {
 				t.Error("an answer to another request changed the flash")
@@ -129,7 +130,7 @@ func TestArchive_PaneAnswersBecomeAFlash(t *testing.T) {
 // An older daemon answers with an error frame, a dead one with nothing.
 func TestArchive_RefusalAndTimeoutReachTheUser(t *testing.T) {
 	m, _ := archiveModel(archived("pane-00000001", "one"))
-	mdl, _ := m.sendArchivePane("pane-0000aaaa")
+	mdl, _ := m.sendArchivePane()
 	pane := mdl.(Model)
 	got := archiveArrives(t, pane, ipc.MsgError, pane.archivePaneGen,
 		ipc.ErrorPayload{Code: ipc.ErrCodeUnknownType, Type: ipc.MsgArchivePaneReq})
@@ -203,5 +204,59 @@ func TestArchivePane_NotOfferedForATerminal(t *testing.T) {
 	mdl, _ := m.executePaletteCommand(paletteCommand{action: palActArchivePane, enabled: true})
 	if got := mdl.(Model); got.dialog == dialogConfirm || !strings.Contains(got.flashText, "only Claude Code and Codex") {
 		t.Errorf("dialog=%v flash=%q", got.dialog, got.flashText)
+	}
+}
+
+// The list arrives in pages, so the filter covers every session.
+func TestArchive_NextPageIsAddedToTheList(t *testing.T) {
+	m, fake := archiveModel()
+	runCmdNoWait(m.requestArchiveList())
+	cmd := m.applyArchiveList(archiveListMsg{gen: m.archive.gen, resp: ipc.ArchiveListRespPayload{
+		Truncated: true, Sessions: []ipc.ArchivedSession{archived("pane-00000001", "one")}}})
+	fake.sent = nil
+	runCmdNoWait(cmd)
+	var req ipc.ArchiveListReqPayload
+	if !decodeSent(t, fake, ipc.MsgArchiveListReq, &req) || req.Offset != 1 {
+		t.Fatalf("next page request = %+v", req)
+	}
+	m.applyArchiveList(archiveListMsg{gen: m.archive.gen, resp: ipc.ArchiveListRespPayload{
+		Sessions: []ipc.ArchivedSession{archived("pane-00000001", "one"), archived("pane-00000002", "two")}}})
+	if len(m.archive.sessions) != 2 || m.archive.truncated {
+		t.Errorf("sessions = %+v, truncated %v", m.archive.sessions, m.archive.truncated)
+	}
+}
+
+// The restored tab is this client's own request: the typing guard must let the
+// first keys through to it, and a restore that failed must not leave a token.
+func TestArchive_RestoreRecordsItsTabRequest(t *testing.T) {
+	m, _ := archiveModel(archived("pane-00000001", "one"))
+	key := requestedTabKey("", "proj-a")
+	m, _ = archivePress(m, "enter")
+	if m.requestedTab[key].target != pendingTabCreateToken {
+		t.Fatal("no tab request was recorded")
+	}
+	m = archiveArrives(t, m, ipc.MsgArchiveRestoreResp, m.archive.actGen, ipc.ArchiveRestoreRespPayload{Error: "TEST"})
+	if _, there := m.requestedTab[key]; there {
+		t.Error("the request outlived the failed restore")
+	}
+}
+
+func TestArchivePane_UnknownWorkStateAsksAgain(t *testing.T) {
+	m, fake := archiveModel()
+	m.dialog = dialogNone
+	mdl, _ := m.openArchivePaneConfirm()
+	mdl, _ = mdl.(Model).handleConfirmKey(keyPressFor("enter"))
+	m = mdl.(Model)
+	m = archiveArrives(t, m, ipc.MsgArchivePaneResp, m.archivePaneGen,
+		ipc.ArchivePaneRespPayload{PaneID: "pane-0000aaaa", Error: "TEST", WorkUnknown: true})
+	if out := stripANSI(m.renderConfirmDialog()); m.dialog != dialogConfirm || !strings.Contains(out, "cannot see whether") {
+		t.Fatalf("no second question:\n%s", out)
+	}
+	fake.sent = nil
+	_, cmd := m.handleConfirmKey(keyPressFor("enter"))
+	runCmdNoWait(cmd)
+	var req ipc.ArchivePaneReqPayload
+	if !decodeSent(t, fake, ipc.MsgArchivePaneReq, &req) || !req.StopUnknown || req.PaneID != "pane-0000aaaa" {
+		t.Errorf("request = %+v", req)
 	}
 }

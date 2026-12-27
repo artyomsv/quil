@@ -6,7 +6,7 @@ package ipc
 const (
 	MsgArchivePaneReq     = "archive_pane_req"     // client → daemon (ArchivePaneReqPayload)
 	MsgArchivePaneResp    = "archive_pane_resp"    // daemon → client (ArchivePaneRespPayload)
-	MsgArchiveListReq     = "archive_list_req"     // client → daemon (empty)
+	MsgArchiveListReq     = "archive_list_req"     // client → daemon (ArchiveListReqPayload)
 	MsgArchiveListResp    = "archive_list_resp"    // daemon → client (ArchiveListRespPayload)
 	MsgArchiveRestoreReq  = "archive_restore_req"  // client → daemon (ArchiveRestoreReqPayload)
 	MsgArchiveRestoreResp = "archive_restore_resp" // daemon → client (ArchiveRestoreRespPayload)
@@ -14,19 +14,24 @@ const (
 	MsgArchiveDeleteResp  = "archive_delete_resp"  // daemon → client (ArchiveDeleteRespPayload)
 )
 
-// MaxArchiveList caps one listing, newest first.
+// MaxArchiveList is the size of one page of the listing, newest first.
 const MaxArchiveList = 500
 
+// ArchivePaneReqPayload archives one pane. StopUnknown is the user's answer to
+// WorkUnknown: stop the agent although nobody knows whether it is working.
 type ArchivePaneReqPayload struct {
-	PaneID string `json:"pane_id"`
+	PaneID      string `json:"pane_id"`
+	StopUnknown bool   `json:"stop_unknown,omitempty"`
 }
 
 // ArchivePaneRespPayload: an empty Error means the pane is archived and gone.
-// Notice is set when it is, but something was left behind.
+// Notice is set when it is, but something was left behind. WorkUnknown comes
+// with an Error: nothing was done, and the user has to decide (StopUnknown).
 type ArchivePaneRespPayload struct {
-	PaneID string `json:"pane_id"`
-	Error  string `json:"error,omitempty"`
-	Notice string `json:"notice,omitempty"`
+	PaneID      string `json:"pane_id"`
+	Error       string `json:"error,omitempty"`
+	Notice      string `json:"notice,omitempty"`
+	WorkUnknown bool   `json:"work_unknown,omitempty"`
 }
 
 // ArchivedSession is one row of the listing.
@@ -42,8 +47,13 @@ type ArchivedSession struct {
 	SizeBytes  int64  `json:"size_bytes"`
 }
 
-// ArchiveListRespPayload carries the kept sessions, newest first. Unreadable
-// counts entries this daemon cannot read (damaged, or a newer format).
+// ArchiveListReqPayload asks for the page that starts at Offset.
+type ArchiveListReqPayload struct {
+	Offset int `json:"offset,omitempty"`
+}
+
+// ArchiveListRespPayload carries one page of the kept sessions, newest first.
+// Truncated says that more follow after this page. Unreadable counts entries this daemon cannot read (damaged, or a newer format).
 type ArchiveListRespPayload struct {
 	Sessions   []ArchivedSession `json:"sessions,omitempty"`
 	Truncated  bool              `json:"truncated,omitempty"`

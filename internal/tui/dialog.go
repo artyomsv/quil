@@ -1278,7 +1278,7 @@ func (m Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.sendAgentWTAct(removeWorktree, deleteBranch, confirmedBranches)
 		}
 		if kind == confirmKindArchivePane {
-			return m.sendArchivePane(id)
+			return m.sendArchivePane()
 		}
 
 		// Stop-daemon requires explicit `y` — Enter is the universal

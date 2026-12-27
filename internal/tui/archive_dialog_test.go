@@ -115,6 +115,37 @@ func TestArchiveDialog_FitsA24RowTerminal(t *testing.T) {
 	}
 }
 
+// No key acts on a row the user cannot see.
+func TestArchiveDialog_NoActionWhileLoading(t *testing.T) {
+	m, fake := archiveModel(archived("pane-00000001", "one"))
+	m.archive.loading = true
+	for _, k := range []string{"d", "y", "enter"} {
+		var cmd tea.Cmd
+		m, cmd = archivePress(m, k)
+		runCmdNoWait(cmd)
+	}
+	if len(fake.sent) != 0 || m.archive.deleting != "" {
+		t.Errorf("sent %d messages, deleting %q", len(fake.sent), m.archive.deleting)
+	}
+}
+
+func TestArchiveDialog_FolderFieldBoundsAPasteAndHidesControls(t *testing.T) {
+	m, _ := archiveModel(archived("pane-00000001", "one"))
+	m.archive.folderFor, m.dialogEdit, m.dialogInput = "pane-00000001", true, "/a "
+	m = archiveUpdate(m, tea.PasteMsg{Content: strings.Repeat("x", archiveFolderMax)})
+	if m.dialogInput != "/a " {
+		t.Errorf("a paste over the limit was taken: %d bytes", len(m.dialogInput))
+	}
+	m = archiveUpdate(m, tea.PasteMsg{Content: "b\u202e "})
+	if out := m.renderArchiveDialog(); strings.Contains(out, "\u202e") {
+		t.Error("a direction override reached the screen")
+	}
+	m, _ = archivePress(m, "enter")
+	if m.archive.actGen == "" || m.dialogEdit {
+		t.Error("the folder was not sent")
+	}
+}
+
 // A paste on the list must not reach the hidden pane's shell.
 func TestArchiveDialog_PasteDoesNotReachThePane(t *testing.T) {
 	m, _ := archiveModel(archived("pane-00000001", "one"))
@@ -130,6 +161,7 @@ func TestArchivePane_ConfirmSendsTheRequest(t *testing.T) {
 	m.dialog = dialogNone
 	pane := m.projects[0].tabs[0].ActivePaneModel()
 	pane.GitUpstream, pane.GitAhead = true, 2
+	m.projects[0].Dest = "TEST-host"
 	mdl, _ := m.openArchivePaneConfirm()
 	m = mdl.(Model)
 	if out := stripANSI(m.renderConfirmDialog()); !strings.Contains(out, "Archive pane") || !strings.Contains(out, "not pushed: 2") {
@@ -144,6 +176,9 @@ func TestArchivePane_ConfirmSendsTheRequest(t *testing.T) {
 	}
 	if m.dialog != dialogNone {
 		t.Error("the confirm stayed open")
+	}
+	if got := fake.sent[len(fake.sent)-1].Origin; got != "TEST-host" {
+		t.Errorf("sent to %q, want the pane's own daemon", got)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 // own answer. Mutates package seams: no t.Parallel().
 func TestArchiveRequests_OverIPC(t *testing.T) {
 	d, client := mcpTestDaemon(t)
+	shortenArchiveSettle(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	d.registry.Get("claude-code").Available = true
 	cwd := t.TempDir()
@@ -36,12 +37,12 @@ func TestArchiveRequests_OverIPC(t *testing.T) {
 
 	list := func() ipc.ArchiveListRespPayload {
 		return decodeInto[ipc.ArchiveListRespPayload](t,
-			roundTrip(t, client, ipc.MsgArchiveListReq, ipc.MsgArchiveListResp, struct{}{}))
+			roundTrip(t, client, ipc.MsgArchiveListReq, ipc.MsgArchiveListResp, ipc.ArchiveListReqPayload{}))
 	}
 	archivePane := func() {
 		t.Helper()
 		got := decodeInto[ipc.ArchivePaneRespPayload](t, roundTrip(t, client, ipc.MsgArchivePaneReq,
-			ipc.MsgArchivePaneResp, ipc.ArchivePaneReqPayload{PaneID: pane.ID}))
+			ipc.MsgArchivePaneResp, ipc.ArchivePaneReqPayload{PaneID: pane.ID, StopUnknown: true}))
 		if got.Error != "" || got.PaneID != pane.ID {
 			t.Fatalf("archive = %+v", got)
 		}
@@ -64,6 +65,13 @@ func TestArchiveRequests_OverIPC(t *testing.T) {
 	if got := restore(""); got.Error != "" || got.TabID == "" {
 		t.Fatalf("restore = %+v", got)
 	}
+	// The restored agent said nothing yet, so only the user can say "stop it".
+	asked := decodeInto[ipc.ArchivePaneRespPayload](t, roundTrip(t, client, ipc.MsgArchivePaneReq,
+		ipc.MsgArchivePaneResp, ipc.ArchivePaneReqPayload{PaneID: pane.ID}))
+	if !asked.WorkUnknown || asked.Error == "" {
+		t.Errorf("an unknown state answered %+v", asked)
+	}
+	waitCreateWorkers(t, d)
 	archivePane()
 	del := decodeInto[ipc.ArchiveDeleteRespPayload](t, roundTrip(t, client, ipc.MsgArchiveDeleteReq,
 		ipc.MsgArchiveDeleteResp, ipc.ArchiveDeleteReqPayload{ID: pane.ID}))
@@ -126,22 +134,22 @@ func TestArchive_SharedSessionIsRefused(t *testing.T) {
 	other.PluginMu.Lock()
 	other.PluginState = map[string]string{"session_id": archiveTestSession}
 	other.PluginMu.Unlock()
-	if _, err := f.d.archivePane(f.pane.ID); err == nil || !strings.Contains(err.Error(), other.ID) {
+	if err := f.archive(); err == nil || !strings.Contains(err.Error(), other.ID) {
 		t.Fatalf("err = %v, want the other pane named", err)
 	}
 }
 
 func TestRestoreArchived_AgentNotInstalled(t *testing.T) {
 	f := newArchiveFixture(t, "claude-code")
-	if _, err := f.d.archivePane(f.pane.ID); err != nil {
+	if err := f.archive(); err != nil {
 		t.Fatal(err)
 	}
 	f.d.registry.Get("claude-code").Available = false
-	_, err := f.d.restoreArchived(ipc.ArchiveRestoreReqPayload{ID: f.pane.ID})
+	_, err := f.restore("")
 	if err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("err = %v", err)
 	}
-	if fileThere(f.transcript) || len(f.d.archiveList().Sessions) != 1 {
+	if fileThere(f.transcript) || len(f.listed()) != 1 {
 		t.Error("a refused restore moved the session")
 	}
 }

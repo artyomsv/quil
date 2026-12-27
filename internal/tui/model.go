@@ -763,6 +763,7 @@ type Model struct {
 	agentWT        agentWTView
 	archive        archiveView
 	archivePaneGen string           // the archive_pane_req in flight, "" when none
+	archiveTarget  archiveTarget    // the pane the archive confirm is about
 	upgradeQueue   []upgradePrompt  // hosts waiting to be ASKED about provisioning; see enqueueUpgradePrompt
 	devMode        bool             // true when QUIL_HOME is set
 	pluginRegistry *plugin.Registry // plugin registry (shared with daemon)
@@ -3324,6 +3325,9 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 			// Nothing on the list takes a paste, and it must not be typed into
 			// the hidden pane behind it.
 			return m, nil
+		} else if m.dialog == dialogArchive {
+			m.appendArchiveFolder(msg.Content)
+			return m, nil
 		} else if m.dialog != dialogNone && m.dialogEdit {
 			m.dialogInput += sanitizeDialogInput(msg.Content)
 			return m, nil
@@ -4013,8 +4017,8 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		return m, tea.Batch(cmd, m.listenForMessages())
 
 	case archiveListMsg:
-		m.applyArchiveList(msg)
-		return m, m.listenForMessages()
+		cmd := m.applyArchiveList(msg)
+		return m, tea.Batch(cmd, m.listenForMessages())
 
 	case archiveRestoreMsg:
 		cmd := m.applyArchiveRestore(msg)

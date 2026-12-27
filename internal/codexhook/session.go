@@ -206,6 +206,20 @@ func writeSessionFile(env HookEnv, sessionID, transcriptPath string) error {
 	return nil
 }
 
+// completeSessionRecord adds the rollout path to a record that has none: codex
+// can start a session before its rollout exists, and SessionStart then carries
+// no path. A record of another session, or one with a path, is left alone.
+func completeSessionRecord(env HookEnv, sessionID, transcriptPath string) {
+	if sessionID == "" || transcriptPath == "" {
+		return
+	}
+	rec, err := ReadPersistedSession(env.QuilDir, env.PaneID)
+	if err != nil || rec.ID != sessionID || rec.TranscriptPath != "" {
+		return
+	}
+	_ = writeSessionFile(env, sessionID, transcriptPath) // logs its own failure
+}
+
 // atomicWrite writes via a temp file in the same directory and a rename, so a
 // concurrent reader never sees a half-written record. The temp is removed on
 // any error; the directory is 0700, so a leaked temp is owner-only.

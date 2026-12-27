@@ -207,6 +207,12 @@ type Daemon struct {
 	// restore, delete); archiveListing is the one for reading its list.
 	archiveBusy    atomic.Bool
 	archiveListing atomic.Bool
+	// archivedGens is the PTY run number each archived pane ended with.
+	archivedGenMu sync.Mutex
+	archivedGens  map[string]uint64
+	// workspaceSaveMu makes "read the session, write workspace.json" one step,
+	// so an older view never lands on top of a newer one (saveWorkspaceNow).
+	workspaceSaveMu sync.Mutex
 
 	// pasteCopying is the single-flight guard for paste_image_req: each copy
 	// holds an image of up to ipc.MaxPasteImageBytes and two sbx calls, so
@@ -571,6 +577,8 @@ func (d *Daemon) Start() error {
 		log.Printf("warning: %v — the TCP listener stays off", err)
 	}
 
+	d.recoverArchive()
+
 	sockPath := config.SocketPath()
 	d.server = ipc.NewServer(sockPath, d.handleMessage, d.onClientDisconnect)
 
@@ -851,18 +859,12 @@ func (d *Daemon) snapshot() {
 	// allowed a pane create/destroy between the two calls to slip through
 	// — the workspace.json said N panes while the buffer flush iterated
 	// N±1, surfacing as the "snapshot pane count oscillation" bug.
-	view := d.session.SnapshotView()
+	d.workspaceSaveMu.Lock()
+	view, state := d.diskState()
 	tabs, panesByTab := view.tabs, view.panesByTab
-	state := d.workspaceStateFromView(view, false)
-	// Written here explicitly, because workspaceStateFromView leaves it out
-	// (the broadcast adds its own in buildWorkspaceState): restoreWorkspace
-	// turns it into a short reservation so the previous size master gets its
-	// slot back after a restart, and the reattach resizes nothing.
-	if id := d.masterID(); id != "" {
-		state.SizeMaster = &id
-	}
-
-	if err := persist.Save(config.WorkspacePath(), state); err != nil {
+	err := persist.Save(config.WorkspacePath(), state)
+	d.workspaceSaveMu.Unlock()
+	if err != nil {
 		log.Printf("snapshot workspace: %v", err)
 	}
 
@@ -929,6 +931,33 @@ func (d *Daemon) snapshot() {
 	log.Printf("snapshot: %d tabs, %d panes, %d buffers (%d bytes), took %v",
 		len(tabs), len(activePaneIDs), len(buffers), totalBytes, time.Since(start).Round(time.Millisecond))
 	d.markSnapshotDone()
+}
+
+// diskState is one view of the session and the form it is saved in.
+func (d *Daemon) diskState() (sessionView, ipc.WorkspaceState) {
+	view := d.session.SnapshotView()
+	state := d.workspaceStateFromView(view, false)
+	// Written here explicitly, because workspaceStateFromView leaves it out
+	// (the broadcast adds its own in buildWorkspaceState): restoreWorkspace
+	// turns it into a short reservation so the previous size master gets its
+	// slot back after a restart, and the reattach resizes nothing.
+	if id := d.masterID(); id != "" {
+		state.SizeMaster = &id
+	}
+	return view, state
+}
+
+// saveWorkspaceNow writes workspace.json and flushes it to the disk before it
+// returns, for a caller whose next step deletes what the old file still needs.
+// Safe from any goroutine; ghost buffers are left to snapshot.
+func (d *Daemon) saveWorkspaceNow() error {
+	d.workspaceSaveMu.Lock()
+	defer d.workspaceSaveMu.Unlock()
+	_, state := d.diskState()
+	if err := persist.Save(config.WorkspacePath(), state); err != nil {
+		return err
+	}
+	return persist.Flush(config.WorkspacePath())
 }
 
 // markSnapshotDone records "a snapshot completed now" for snapshotWatchdog,
@@ -3588,6 +3617,16 @@ func (d *Daemon) replacePaneAt(payload ipc.CreatePanePayload, cwd, paneType stri
 // open+stat+close on it 5x/s. Production 2026-08-18: 349 files for 37 live
 // panes, ~7,000 handle ops/sec, 21% of a core in kernel time.
 func (d *Daemon) cleanupPaneArtifacts(paneID string) {
+	d.cleanupPaneRuntime(paneID)
+	d.removeSessionRecords(paneID)
+	if err := os.Remove(panehistory.Path(config.QuilDir(), paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("cleanup pane %s: remove history: %v", paneID, err)
+	}
+}
+
+// cleanupPaneRuntime is the part of cleanupPaneArtifacts that touches no file a
+// restore could need: archivePane removes those itself, in its own order.
+func (d *Daemon) cleanupPaneRuntime(paneID string) {
 	// Delegated tasks aimed at this pane end here, with the reason, because
 	// this is the one funnel every destruction path shares and nothing else
 	// can end them: the task state machine only advances on events for a pane
@@ -3605,14 +3644,15 @@ func (d *Daemon) cleanupPaneArtifacts(paneID string) {
 		d.hookIngester.Cancel(paneID)
 	}
 	d.forgetSbxHooks(paneID)
+}
+
+// removeSessionRecords deletes what the hooks recorded about the pane's session.
+func (d *Daemon) removeSessionRecords(paneID string) {
 	for _, name := range paneSessionRecordNames(paneID) {
 		p := filepath.Join(config.SessionsDir(), name)
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("cleanup pane %s: remove session id %s: %v", paneID, name, err)
 		}
-	}
-	if err := os.Remove(panehistory.Path(config.QuilDir(), paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("cleanup pane %s: remove history: %v", paneID, err)
 	}
 }
 

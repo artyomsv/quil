@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"runtime"
 )
 
 // Save writes workspace state as JSON to path atomically. state is typically
@@ -40,6 +42,30 @@ func Save(path string, state any) error {
 	}
 
 	return nil
+}
+
+// Flush forces the file at path, and its name in the directory, to the disk.
+// Save does not: it runs every few seconds, and an old workspace after a power
+// cut is fine for it. A caller that deletes data the old one needs is not.
+func Flush(path string) error {
+	// Opened for writing because Windows refuses to flush a read-only handle.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil || runtime.GOOS == "windows" {
+		return err // Windows has no flush for a directory
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Load reads workspace state from a JSON file.

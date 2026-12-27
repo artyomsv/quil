@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,18 @@ const (
 	errArchiveBusy    = "another archive action is still running; try again in a moment"
 )
 
+var (
+	// archiveOpTimeout bounds one change of the archive, archiveListTimeout one
+	// listing. Both also end with the daemon. A disk call that never returns
+	// cannot be cancelled: it keeps its slot until the system gives it back,
+	// because a second writer beside it could lose a session.
+	archiveOpTimeout   = 10 * time.Minute
+	archiveListTimeout = 5 * time.Second
+	// archiveResumeSettle is how long a restored agent must live before its
+	// archive entry may go. An agent that cannot find its session exits at once.
+	archiveResumeSettle = 2 * time.Second
+)
+
 // archiveStopTimeout bounds the wait for a stopped agent. Close has no
 // deadline of its own, and the copy must not start while the agent can write.
 var archiveStopTimeout = 10 * time.Second
@@ -45,15 +58,36 @@ func (d *Daemon) archiveStore() *archive.Store { return archive.NewStore(config.
 
 // runArchiveOp runs f on a worker while it holds the daemon's one slot for
 // changing the archive, or reports false when the slot is taken.
-func (d *Daemon) runArchiveOp(f func()) bool {
+func (d *Daemon) runArchiveOp(f func(context.Context)) bool {
 	if !d.archiveBusy.CompareAndSwap(false, true) {
 		return false
 	}
 	d.goCreateWorker(func() {
 		defer d.archiveBusy.Store(false)
-		f()
+		ctx, cancel := d.archiveContext(archiveOpTimeout)
+		defer cancel()
+		f(ctx)
 	})
 	return true
+}
+
+// archiveContext ends after limit, or when the daemon stops.
+func (d *Daemon) archiveContext(limit time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	go func() {
+		select {
+		case <-d.shutdown:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// recoverArchive puts back an entry that a crash left half replaced, before
+// the first listing can miss it.
+func (d *Daemon) recoverArchive() {
+	d.runArchiveOp(func(context.Context) { d.archiveStore().Recover() })
 }
 
 func (d *Daemon) handleArchivePaneReq(conn *ipc.Conn, msg *ipc.Message) {
@@ -66,11 +100,12 @@ func (d *Daemon) handleArchivePaneReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	resp.PaneID = req.PaneID
-	if !d.runArchiveOp(func() {
-		notice, err := d.archivePane(req.PaneID)
+	if !d.runArchiveOp(func(ctx context.Context) {
+		notice, err := d.archivePane(ctx, req.PaneID, req.StopUnknown)
 		if err != nil {
 			log.Printf("archive pane %s: %v", req.PaneID, err)
 			resp.Error = err.Error()
+			resp.WorkUnknown = errors.Is(err, errWorkUnknown)
 		}
 		resp.Notice = notice
 		answer()
@@ -82,13 +117,19 @@ func (d *Daemon) handleArchivePaneReq(conn *ipc.Conn, msg *ipc.Message) {
 
 // archivedSource is the session an archive is about to store.
 type archivedSource struct {
-	agent, sessionID, transcript string
+	agent, sessionID string
+	transcript       archive.Place
 }
 
-// archivePane stops the pane's agent, stores its session, and only when the
-// stored copy was read back closes the pane and deletes the originals. Any
-// failure before that leaves the pane and every file in place.
-func (d *Daemon) archivePane(paneID string) (notice string, err error) {
+// errWorkUnknown: no hook ever said whether this agent works. That is ordinary
+// after a restart, and permanent with hook notifications off.
+var errWorkUnknown = errors.New("Quil cannot see whether the agent is working")
+
+// archivePane stops the pane's agent, stores its session, closes the pane, and
+// deletes the originals last: only when the stored copy was read back and the
+// workspace without the pane is on the disk. Any failure before the pane closes
+// leaves the pane and every file in place.
+func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown bool) (notice string, err error) {
 	pane := d.session.Pane(paneID)
 	if pane == nil {
 		return "", errors.New("the pane is gone")
@@ -97,7 +138,10 @@ func (d *Daemon) archivePane(paneID string) (notice string, err error) {
 	if err != nil {
 		return "", err
 	}
-	stopped, err := d.beginArchive(pane)
+	if err := privateArchiveDir(); err != nil {
+		return "", err
+	}
+	stopped, err := d.beginArchive(pane, stopUnknown)
 	if err != nil {
 		return "", err
 	}
@@ -114,8 +158,19 @@ func (d *Daemon) archivePane(paneID string) (notice string, err error) {
 		}
 		return "", err
 	}
-	if err := d.stopForArchive(pane); err != nil {
-		return fail(err)
+	if exited := d.stopForArchive(pane); exited != nil {
+		// The agent still runs and can still write. The pane stays reserved
+		// until it exits, so neither a retry nor a restart starts beside it.
+		err := errors.New("the agent did not stop in time")
+		pane.PluginMu.Lock()
+		pane.SpawnError = "archive failed, the session is kept: " + err.Error() + "; Quil still waits for it to exit"
+		pane.PluginMu.Unlock()
+		d.broadcastState()
+		go func() {
+			<-exited
+			_, _ = fail(err)
+		}()
+		return "", err
 	}
 	// Read again: the agent can have moved to another session (/clear) between
 	// the first look and its stop.
@@ -127,43 +182,132 @@ func (d *Daemon) archivePane(paneID string) (notice string, err error) {
 	if err != nil {
 		return fail(fmt.Errorf("read the session: %w", err))
 	}
-	session := sources
-	history := panehistory.Path(config.QuilDir(), paneID)
-	if fi, err := os.Lstat(history); err == nil && fi.Mode().IsRegular() {
-		sources = append(sources[:len(sources):len(sources)], archive.Source{Path: history, Name: archive.HistoryName})
+	history := historyPlace(paneID)
+	if fi, err := os.Lstat(history.Path()); err == nil && fi.Mode().IsRegular() {
+		sources = append(sources, archive.Source{Place: history, Name: archive.HistoryName})
 	}
 	entry, err := d.archiveEntry(pane, src)
 	if err != nil {
 		return fail(err)
 	}
-	store := d.archiveStore()
-	entry, err = store.Put(entry, sources)
-	if err != nil {
-		return fail(err)
-	}
-	if err := archive.Unchanged(entry, session); err != nil {
-		_ = store.Remove(entry.ID)
+	if entry, err = d.archiveStore().Put(ctx, entry, sources); err != nil {
 		return fail(err)
 	}
 
+	pane.PluginMu.Lock()
+	d.rememberArchivedGen(paneID, pane.ptyGen)
+	pane.PluginMu.Unlock()
 	tabID := pane.CurrentTabID()
 	d.notifyPaneDestroyed(pane, "archive")
-	d.cleanupPaneArtifacts(paneID)
 	if err := d.session.DestroyPane(paneID); err != nil && !errors.Is(err, ErrPaneNotFound) {
 		log.Printf("archive pane %s: close: %v", paneID, err)
 	}
+	d.cleanupPaneRuntime(paneID)
 	d.closeTabIfEmpty(nil, tabID)
 	d.broadcastState()
 	d.requestSnapshot()
-
-	// Last, and never fatal: the archive is complete and the pane is gone.
-	if err := archive.RemoveOriginals(entry, session); err != nil {
-		log.Printf("archive pane %s: %v", paneID, err)
-		notice = "Archived. The original session file could not be removed."
-	}
 	log.Printf("pane archived: %s (%s, %d files, %d bytes)", paneID, src.agent, len(entry.Files), entry.Size())
-	return notice, nil
+
+	// The archive is complete and the pane is gone, so nothing below fails the
+	// request. A workspace on the disk that still names the pane needs the
+	// originals: a crash would bring the pane back without its session.
+	if err := d.saveWorkspaceNow(); err != nil {
+		log.Printf("archive pane %s: save the workspace: %v", paneID, err)
+		return "Archived. The workspace was not saved, so the original session file is kept.", nil
+	}
+	d.removeSessionRecords(paneID)
+	if err := archive.RemoveOriginals(entry, sources); err != nil {
+		log.Printf("archive pane %s: %v", paneID, err)
+		return "Archived. An original session file could not be removed.", nil
+	}
+	return "", nil
 }
+
+// privateArchiveDir creates the archive directory for this account only. On
+// Windows a new directory inherits the access list of QUIL_HOME, which can be
+// a shared folder that ProtectDir refused to change.
+func privateArchiveDir() error {
+	dir := config.ArchiveDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := ipc.ProtectDir(dir); err != nil {
+		return fmt.Errorf("protect the archive folder: %w", err)
+	}
+	if warning, err := ipc.DirAccessWarning(dir); err != nil {
+		return fmt.Errorf("check the archive folder: %w", err)
+	} else if warning != "" {
+		return errors.New("the archive folder is open to other accounts: " + warning)
+	}
+	return nil
+}
+
+// historyPlace is the pane's input history file.
+func historyPlace(paneID string) archive.Place {
+	p := panehistory.Path(config.QuilDir(), paneID)
+	return archive.Place{
+		Root: config.QuilDir(),
+		Rel:  filepath.Join(filepath.Base(filepath.Dir(p)), filepath.Base(p)),
+	}
+}
+
+// rememberArchivedGen keeps the PTY run number of an archived pane, so the pane
+// that comes back under the same id does not start at 1 again: the old child's
+// output stream can still be finishing, and it is matched by id and number.
+func (d *Daemon) rememberArchivedGen(paneID string, gen uint64) {
+	d.archivedGenMu.Lock()
+	defer d.archivedGenMu.Unlock()
+	if d.archivedGens == nil {
+		d.archivedGens = map[string]uint64{}
+	}
+	d.archivedGens[paneID] = gen
+}
+
+func (d *Daemon) archivedGen(paneID string) uint64 {
+	d.archivedGenMu.Lock()
+	defer d.archivedGenMu.Unlock()
+	return d.archivedGens[paneID]
+}
+
+// agentSessionRoot is the directory in which agent keeps every session file on
+// this machine, or "" when it is not known.
+func (d *Daemon) agentSessionRoot(agent string) string {
+	home, sub := "", ""
+	switch {
+	case d.usesClaudeSessions(agent):
+		home, sub = claudesessions.ConfigDir(), "projects"
+	case agent == plugin.CodexPluginName:
+		home, sub = hostCodexHomeFn(), "sessions"
+	}
+	if home == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(home)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(abs, sub)
+}
+
+// placeIn expresses path relative to root. Links are resolved first, so a file
+// that only a link brings under root is outside.
+func placeIn(root, path string) (archive.Place, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return archive.Place{}, err
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return archive.Place{}, err
+	}
+	rel, err := filepath.Rel(realRoot, filepath.Join(dir, filepath.Base(path)))
+	if err != nil || !filepath.IsLocal(rel) {
+		return archive.Place{}, errOutsideSessions
+	}
+	return archive.Place{Root: realRoot, Rel: rel}, nil
+}
+
+var errOutsideSessions = errors.New("the session file is outside the agent's own folder")
 
 // archivableSession names the pane's own session and its file, or says why the
 // pane cannot be archived. It changes nothing.
@@ -186,20 +330,24 @@ func (d *Daemon) archivableSession(pane *Pane) (archivedSource, error) {
 	}
 
 	src := archivedSource{agent: typ}
+	path := ""
 	switch {
 	case d.usesClaudeSessions(typ):
 		// The first candidate only. A later one is an OLDER session of this
 		// pane, and storing that in place of the current one would lose it.
 		cands, _ := claudeResumeCandidates(pane)
 		if len(cands) > 0 {
-			src.sessionID, src.transcript = cands[0].id, cands[0].transcript
-			if cands[0].state != candidateLocated {
-				src.transcript = claudesessions.TranscriptPathIn(claudesessions.ConfigDir(), cwd, src.sessionID)
+			c := cands[0]
+			src.sessionID, path = c.id, c.transcript
+			// A recorded path stands unless it is proven wrong: a slow disk
+			// that did not answer the probe proves nothing.
+			if c.state == candidateMissing || filepath.Base(path) != c.id+".jsonl" {
+				path = claudesessions.TranscriptPathIn(claudesessions.ConfigDir(), cwd, c.id)
 			}
 		}
 	case typ == plugin.CodexPluginName:
 		if rec, err := readCodexSessionFn(pane.ID); err == nil && codexhook.IsValidSessionID(rec.ID) {
-			src.sessionID, src.transcript = rec.ID, rec.TranscriptPath
+			src.sessionID, path = rec.ID, rec.TranscriptPath
 		}
 	default:
 		return archivedSource{}, errors.New("only Claude Code and Codex panes can be archived")
@@ -208,13 +356,22 @@ func (d *Daemon) archivableSession(pane *Pane) (archivedSource, error) {
 		return archivedSource{}, errors.New("this pane has no saved session yet")
 	}
 	// The path comes from a file the pane's own child wrote, and the file it
-	// names is deleted in the end: it must be named after the session.
-	if !filepath.IsAbs(src.transcript) || !strings.HasSuffix(filepath.Base(src.transcript), src.sessionID+".jsonl") {
+	// names is deleted in the end: it must be named after the session and be in
+	// the directory where this agent keeps its sessions.
+	if !filepath.IsAbs(path) || !strings.HasSuffix(filepath.Base(path), src.sessionID+".jsonl") {
 		return archivedSource{}, errors.New("the session file of this pane is not known")
 	}
-	if fi, err := os.Lstat(src.transcript); err != nil || !fi.Mode().IsRegular() {
+	place, err := placeIn(d.agentSessionRoot(typ), path)
+	if errors.Is(err, errOutsideSessions) {
+		return archivedSource{}, err
+	}
+	if err != nil {
 		return archivedSource{}, errors.New("this pane has no saved session yet")
 	}
+	if fi, err := os.Lstat(place.Path()); err != nil || !fi.Mode().IsRegular() {
+		return archivedSource{}, errors.New("this pane has no saved session yet")
+	}
+	src.transcript = place
 	if holder := d.sessionHeldByOther(src.sessionID, pane.ID); holder != "" {
 		return archivedSource{}, fmt.Errorf("pane %s uses the same session", holder)
 	}
@@ -249,7 +406,7 @@ func (d *Daemon) sessionHeldByOther(id, except string) string {
 
 // beginArchive reserves the pane: from here no restart, fix or lazy spawn
 // starts a child in it. stopped reports whether a process has to be stopped.
-func (d *Daemon) beginArchive(pane *Pane) (stopped bool, err error) {
+func (d *Daemon) beginArchive(pane *Pane, stopUnknown bool) (stopped bool, err error) {
 	pane.lifecycleMu.Lock()
 	defer pane.lifecycleMu.Unlock()
 	pane.spawnMu.Lock()
@@ -265,6 +422,10 @@ func (d *Daemon) beginArchive(pane *Pane) (stopped bool, err error) {
 			return false, errors.New("the agent is working; wait until it is done")
 		case hookevents.WorkBlocked:
 			return false, errors.New("the agent waits for your answer; answer it first")
+		case hookevents.WorkUnknown:
+			if !stopUnknown {
+				return false, errWorkUnknown
+			}
 		}
 	}
 	pane.PluginMu.Lock()
@@ -276,8 +437,9 @@ func (d *Daemon) beginArchive(pane *Pane) (stopped bool, err error) {
 	return hasPTY, nil
 }
 
-// stopForArchive ends the pane's process and waits for it, bounded.
-func (d *Daemon) stopForArchive(pane *Pane) error {
+// stopForArchive ends the pane's process and waits for it, bounded. A process
+// that outlives the wait is returned as a channel that closes when it exits.
+func (d *Daemon) stopForArchive(pane *Pane) (exited <-chan struct{}) {
 	pane.PluginMu.Lock()
 	old := pane.PTY
 	pane.PTY = nil // the stream's exit is now ignored (onPaneExitGeneration)
@@ -297,7 +459,7 @@ func (d *Daemon) stopForArchive(pane *Pane) error {
 	case <-done:
 		return nil
 	case <-time.After(archiveStopTimeout):
-		return errors.New("the agent did not stop in time")
+		return done
 	}
 }
 
@@ -314,14 +476,15 @@ func (d *Daemon) archiveEntry(pane *Pane, src archivedSource) (archive.Entry, er
 		return archive.Entry{}, err
 	}
 	e := archive.Entry{
-		ID: pane.ID, Agent: src.agent, SessionID: src.sessionID, Transcript: src.transcript,
+		ID: pane.ID, Agent: src.agent, SessionID: src.sessionID,
+		Transcript: src.transcript.Path(), Rel: filepath.ToSlash(src.transcript.Rel),
 		Name: ps.Name, CWD: ps.CWD, Archived: time.Now(), Pane: saved,
 	}
 	if info, ok, _ := d.gitCache.lookup(ps.CWD); ok {
 		e.Branch = info.Branch
 	}
 	if d.usesClaudeSessions(src.agent) {
-		e.Title = claudesessions.Title(src.transcript)
+		e.Title = claudesessions.Title(src.transcript.Path())
 	}
 	if hist, err := panehistory.Read(config.QuilDir(), pane.ID); err == nil && len(hist) > 0 {
 		if e.Title == "" {
@@ -333,31 +496,47 @@ func (d *Daemon) archiveEntry(pane *Pane, src archivedSource) (archive.Entry, er
 }
 
 // handleArchiveListReq reads the manifests on a worker, one listing at a time.
+// The client gets an answer in archiveListTimeout even when the disk does not:
+// only the slot then stays taken, until the read comes back.
 func (d *Daemon) handleArchiveListReq(conn *ipc.Conn, msg *ipc.Message) {
+	var req ipc.ArchiveListReqPayload
+	if err := msg.DecodePayload(&req); err != nil {
+		respondTo(conn, msg.ID, ipc.MsgArchiveListResp, ipc.ArchiveListRespPayload{Error: "invalid request"})
+		return
+	}
 	if !d.archiveListing.CompareAndSwap(false, true) {
 		respondTo(conn, msg.ID, ipc.MsgArchiveListResp, ipc.ArchiveListRespPayload{Error: errArchiveBusy})
 		return
 	}
 	d.goCreateWorker(func() {
-		defer d.archiveListing.Store(false)
-		respondTo(conn, msg.ID, ipc.MsgArchiveListResp, d.archiveList())
+		ctx, cancel := d.archiveContext(archiveListTimeout)
+		defer cancel()
+		done := make(chan ipc.ArchiveListRespPayload, 1)
+		go func() {
+			defer d.archiveListing.Store(false)
+			done <- d.archiveList(ctx, req.Offset)
+		}()
+		select {
+		case resp := <-done:
+			respondTo(conn, msg.ID, ipc.MsgArchiveListResp, resp)
+		case <-ctx.Done():
+			respondTo(conn, msg.ID, ipc.MsgArchiveListResp,
+				ipc.ArchiveListRespPayload{Error: "the archive folder does not answer"})
+		}
 	})
 }
 
-func (d *Daemon) archiveList() ipc.ArchiveListRespPayload {
-	entries, unreadable, err := d.archiveStore().List()
-	resp := ipc.ArchiveListRespPayload{Unreadable: unreadable}
+func (d *Daemon) archiveList(ctx context.Context, offset int) ipc.ArchiveListRespPayload {
+	page, more, unreadable, err := d.archiveStore().List(ctx, offset, ipc.MaxArchiveList)
+	resp := ipc.ArchiveListRespPayload{Unreadable: unreadable, Truncated: more}
 	if err != nil {
 		resp.Error = err.Error()
 		return resp
 	}
-	if len(entries) > ipc.MaxArchiveList {
-		entries, resp.Truncated = entries[:ipc.MaxArchiveList], true
-	}
-	for _, e := range entries {
+	for _, e := range page {
 		resp.Sessions = append(resp.Sessions, ipc.ArchivedSession{
 			ID: e.ID, Agent: e.Agent, Title: e.Title, LastPrompt: e.LastPrompt, Name: e.Name,
-			CWD: e.CWD, Branch: e.Branch, ArchivedMs: e.Archived.UnixMilli(), SizeBytes: e.Size(),
+			CWD: e.CWD, Branch: e.Branch, ArchivedMs: e.Archived.UnixMilli(), SizeBytes: e.Bytes,
 		})
 	}
 	return resp
@@ -373,7 +552,7 @@ func (d *Daemon) handleArchiveDeleteReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	resp.ID = req.ID
-	if !d.runArchiveOp(func() {
+	if !d.runArchiveOp(func(context.Context) {
 		if err := d.archiveStore().Remove(req.ID); err != nil {
 			resp.Error = err.Error()
 		} else {
@@ -396,8 +575,8 @@ func (d *Daemon) handleArchiveRestoreReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	resp.ID = req.ID
-	if !d.runArchiveOp(func() {
-		tabID, err := d.restoreArchived(req)
+	if !d.runArchiveOp(func(ctx context.Context) {
+		tabID, err := d.restoreArchived(ctx, req)
 		resp.TabID = tabID
 		if err != nil {
 			log.Printf("restore archived %s: %v", req.ID, err)
@@ -414,8 +593,9 @@ func (d *Daemon) handleArchiveRestoreReq(conn *ipc.Conn, msg *ipc.Message) {
 var errFolderMissing = errors.New("the folder does not exist on this machine")
 
 // restoreArchived opens an archived session in a new tab. The entry is deleted
-// last, once the agent has started: until then every failure can be retried.
-func (d *Daemon) restoreArchived(req ipc.ArchiveRestoreReqPayload) (tabID string, err error) {
+// last: once the agent runs with the session and the workspace that names the
+// pane is on the disk. Until then every failure can be retried.
+func (d *Daemon) restoreArchived(ctx context.Context, req ipc.ArchiveRestoreReqPayload) (tabID string, err error) {
 	store := d.archiveStore()
 	e, err := store.Get(req.ID)
 	if err != nil {
@@ -443,17 +623,19 @@ func (d *Daemon) restoreArchived(req ipc.ArchiveRestoreReqPayload) (tabID string
 	if dir == "" {
 		return "", fmt.Errorf("%w: %s", errFolderMissing, cwd)
 	}
-	transcript := e.Transcript
+	root := d.agentSessionRoot(e.Agent)
+	place := archive.Place{Root: root, Rel: filepath.FromSlash(e.Rel)}
 	if moved {
 		cwd = dir
 		// Claude looks a session up by the folder it runs in.
 		if claude {
-			transcript = claudesessions.TranscriptPathIn(claudesessions.ConfigDir(), cwd, e.SessionID)
+			place.Rel = filepath.Join(claudesessions.EscapeCWD(cwd), e.SessionID+".jsonl")
 		}
 	}
-	if !filepath.IsAbs(transcript) || !strings.HasSuffix(filepath.Base(transcript), e.SessionID+".jsonl") {
+	if root == "" || !filepath.IsLocal(place.Rel) || !strings.HasSuffix(filepath.Base(place.Rel), e.SessionID+".jsonl") {
 		return "", errors.New("the archive does not name a usable session file")
 	}
+	transcript := place.Path()
 
 	paneData := map[string]any{}
 	if err := json.Unmarshal(e.Pane, &paneData); err != nil {
@@ -476,38 +658,83 @@ func (d *Daemon) restoreArchived(req ipc.ArchiveRestoreReqPayload) (tabID string
 		delete(paneData, "worktree_token")
 	}
 
-	if err := store.Extract(e, transcript, panehistory.Path(config.QuilDir(), e.ID)); err != nil {
+	if err := store.Extract(ctx, e, place, historyPlace(e.ID)); err != nil {
 		return "", err
 	}
 	if e.Agent == plugin.CodexPluginName {
 		// codexResumeTemplate reads the hook's record and nothing else.
 		if err := codexhook.WritePersistedSession(config.QuilDir(), e.ID, e.SessionID, transcript); err != nil {
-			d.cleanupPaneArtifacts(e.ID)
 			return "", err
 		}
 	}
 
 	tab := d.session.CreateTabInProject(req.ProjectID, archiveTabName(e))
 	pane := d.savedPane(e.ID, tab.ID, paneData)
+	pane.ptyGen = d.archivedGen(e.ID)
 	if _, err = d.session.PublishPane(pane, paneSlot{TabID: tab.ID}); err == nil {
 		err = d.spawnPane(pane, d.newPaneSession(pane), true)
 	}
+	if err == nil {
+		d.session.SwitchTab(tab.ID)
+		d.broadcastState()
+		err = d.waitResumed(ctx, pane)
+	}
 	if err != nil {
-		d.cleanupPaneArtifacts(e.ID)
-		_ = d.session.DestroyPane(e.ID)
+		// The history and session files stay where they are: a retry finds its
+		// own content there and keeps it.
+		if d.session.Pane(e.ID) == pane {
+			_ = d.session.DestroyPane(e.ID)
+		} else {
+			// Closed by someone else, maybe before the process was installed.
+			releasePanes([]*Pane{pane})
+		}
+		d.cleanupPaneRuntime(e.ID)
+		d.removeSessionRecords(e.ID)
 		d.closeTabIfEmpty(nil, tab.ID)
 		d.broadcastState()
 		d.requestSnapshot()
 		return "", fmt.Errorf("start the agent: %w", err)
 	}
-	d.session.SwitchTab(tab.ID)
-	d.broadcastState()
 	d.requestSnapshot()
+	log.Printf("archived session restored: %s (%s, tab=%s)", e.ID, e.Agent, tab.ID)
+	if err := d.saveWorkspaceNow(); err != nil {
+		log.Printf("restore archived %s: save the workspace: %v; the entry is kept", e.ID, err)
+		return tab.ID, nil
+	}
 	if err := store.Remove(e.ID); err != nil {
 		log.Printf("restore archived %s: remove the entry: %v", e.ID, err)
 	}
-	log.Printf("archived session restored: %s (%s, tab=%s)", e.ID, e.Agent, tab.ID)
 	return tab.ID, nil
+}
+
+// waitResumed watches a restored agent for archiveResumeSettle. A started
+// process is no proof: an agent that does not find its session exits at once.
+func (d *Daemon) waitResumed(ctx context.Context, pane *Pane) error {
+	settled := time.NewTimer(archiveResumeSettle)
+	defer settled.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for done := false; ; {
+		if d.session.Pane(pane.ID) != pane {
+			return errors.New("the pane was closed")
+		}
+		pane.PluginMu.Lock()
+		code := pane.ExitCode
+		pane.PluginMu.Unlock()
+		if code != nil {
+			return fmt.Errorf("it stopped at once (code %d)", *code)
+		}
+		if done {
+			return nil
+		}
+		select {
+		case <-tick.C:
+		case <-settled.C:
+			done = true
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func archiveTabName(e archive.Entry) string {

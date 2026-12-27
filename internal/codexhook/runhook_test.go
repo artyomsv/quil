@@ -84,6 +84,34 @@ func TestRunHook_SessionStart_NullTranscriptPath(t *testing.T) {
 	}
 }
 
+// SessionStart can come before the rollout file exists. A later Stop of the
+// same session names it, also with notifications off.
+func TestRunHook_Stop_CompletesARecordWithoutAPath(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	env := HookEnv{PaneID: "pane-abc", QuilDir: dir, Mode: "off"}
+	path := func() string {
+		rec, err := ReadPersistedSession(dir, "pane-abc")
+		if err != nil || rec.ID != sid {
+			t.Fatalf("record = %+v, %v", rec, err)
+		}
+		return rec.TranscriptPath
+	}
+	stop := func(id, transcript string) {
+		run(t, env, `{"hook_event_name":"Stop","session_id":"`+id+`","transcript_path":"`+transcript+`"}`, 2)
+	}
+	run(t, env, `{"hook_event_name":"SessionStart","session_id":"`+sid+`","transcript_path":null}`, 1)
+	stop("00000000-0000-4000-8000-00000000aaaa", "/TEST/other.jsonl")
+	if got := path(); got != "" {
+		t.Errorf("another session's path was taken: %q", got)
+	}
+	stop(sid, "/TEST/one.jsonl")
+	stop(sid, "/TEST/two.jsonl")
+	if got := path(); got != "/TEST/one.jsonl" {
+		t.Errorf("path = %q", got)
+	}
+}
+
 // A /new inside codex mints a new id and fires SessionStart again; the record
 // must follow it.
 func TestRunHook_SessionStart_RotationOverwrites(t *testing.T) {

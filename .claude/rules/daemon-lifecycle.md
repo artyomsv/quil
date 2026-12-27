@@ -718,19 +718,37 @@ rebuilds it under the SAME pane id through `savedPane`, the builder
 id, so nothing is translated. A field added to `PaneState` must go through
 `savedPane`, or both restores lose it.
 
-- **Order is the safety.** Stop the agent (bounded, `archiveStopTimeout`), copy,
-  read back, compare, publish by rename, close the pane, and only then delete
-  the originals — each one only if its size and time still match the copy. Any
-  earlier failure keeps the pane, with the reason in `SpawnError`.
+- **Order is the safety.** Stop the agent, copy, read back, compare, flush,
+  publish by rename, close the pane, `saveWorkspaceNow`, and only then delete the
+  session records and originals. An earlier failure keeps the pane, with the
+  reason in `SpawnError`; a failed save keeps the originals. A restore mirrors it:
+  extract, spawn, live for `archiveResumeSettle`, `saveWorkspaceNow`, delete the
+  entry. `requestSnapshot` is no substitute: it only queues a save.
+- `workspaceSaveMu` covers "read the session, write workspace.json" for both
+  `snapshot` and `saveWorkspaceNow`, so an older view cannot land last.
 - `Pane.archiving` makes restart, plugin fix and the lazy spawn refuse: a child
   started then would write to the file being moved. Set under
-  `lifecycleMu` → `spawnMu` → `PluginMu`.
-- The transcript path comes from a file the pane's child wrote and is DELETED
-  in the end, so its name must end in `<session id>.jsonl`.
+  `lifecycleMu` → `spawnMu` → `PluginMu`. An agent that outlives
+  `archiveStopTimeout` keeps the pane reserved until it exits.
+- An unknown work state is refused with `work_unknown`; only the user's second
+  answer (`stop_unknown`) stops such an agent.
+- The transcript path comes from a file the pane's child wrote and is DELETED in
+  the end: its name must end in `<session id>.jsonl` and it must be inside
+  `agentSessionRoot` with links resolved. `internal/archive` takes a `Place`
+  (root + relative path) and does every access through `os.Root`. The manifest
+  stores the relative path, so a moved `CODEX_HOME` still restores.
+- Nothing is ever replaced on a restore: `publish` hard-links into place, with an
+  exclusive create where links do not exist. A file that STARTS with the archived
+  content is the same session, continued, and is kept.
 - Only the FIRST resume candidate is archived. A later one is an older session.
 - Codex needs its hook record written before the spawn (`codexResumeTemplate`
-  reads nothing else); Claude resumes from `PluginState`.
-- One archive action at a time (`archiveBusy`); listing has its own slot.
+  reads nothing else); Claude resumes from `PluginState`. A codex `Stop` fills in
+  a rollout path that `SessionStart` did not have.
+- The restored pane continues the old `ptyGen` (`archivedGens`): the old child's
+  stream is matched by pane id and number.
+- One archive action at a time (`archiveBusy`), bounded by `archiveOpTimeout`;
+  listing has its own slot, pages of `MaxArchiveList` and `archiveListTimeout`.
+  A disk call that never returns keeps its slot, on purpose.
 
 ## Events and idle
 

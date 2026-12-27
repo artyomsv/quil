@@ -38,7 +38,7 @@ type archiveView struct {
 	sessions        []ipc.ArchivedSession
 	truncated       bool
 	unreadable      int
-	loading         bool
+	loading         bool // the first page: no row is on screen
 	err             string
 	notice          string
 	gen             string // the list request in flight
@@ -46,6 +46,15 @@ type archiveView struct {
 	cursor          int
 	deleting        string // id that a `y` deletes
 	folderFor       string // id the typed folder (dialogInput) is for
+}
+
+// archiveTarget names one pane on one daemon. The id alone is not enough: two
+// daemons can hold a pane with the same id. stopUnknown is set for the second
+// question, when the daemon does not know whether the agent works.
+type archiveTarget struct {
+	dest, paneID string
+	ahead        int // commits not pushed, for the warning
+	stopUnknown  bool
 }
 
 type archiveListMsg struct {
@@ -167,17 +176,22 @@ func (m Model) openArchivePaneConfirm() (tea.Model, tea.Cmd) {
 	m.confirmKind = confirmKindArchivePane
 	m.confirmID = pane.ID
 	m.confirmName = paneDisplayName(pane)
+	m.archiveTarget = archiveTarget{dest: m.rightsDest(), paneID: pane.ID}
+	if pane.GitUpstream {
+		m.archiveTarget.ahead = pane.GitAhead
+	}
 	m.resetConfirmWorktrees()
 	return m, tea.ClearScreen
 }
 
 // sendArchivePane sends the confirmed archive.
-func (m Model) sendArchivePane(paneID string) (tea.Model, tea.Cmd) {
+func (m Model) sendArchivePane() (tea.Model, tea.Cmd) {
 	m.dialog = dialogNone
+	t := m.archiveTarget
 	gen := m.nextReqGen()
 	m.archivePaneGen = gen
-	cmd := m.sendArchive(m.destOfPane(paneID), ipc.MsgArchivePaneReq,
-		ipc.ArchivePaneReqPayload{PaneID: paneID}, gen, archiveActTimeout)
+	cmd := m.sendArchive(t.dest, ipc.MsgArchivePaneReq,
+		ipc.ArchivePaneReqPayload{PaneID: t.paneID, StopUnknown: t.stopUnknown}, gen, archiveActTimeout)
 	m.setFlash("Archiving the pane…")
 	return m, tea.Batch(tea.ClearScreen, cmd, m.flashCmd())
 }
@@ -187,14 +201,20 @@ func (m Model) renderArchivePaneConfirm(b *strings.Builder) {
 	b.WriteString("  " + dialogNormal.Render(fmt.Sprintf("Archive pane %q?",
 		truncateToWidth(sanitizeRemoteText(m.confirmName), confirmDetailCap))))
 	b.WriteString("\n\n")
+	if m.archiveTarget.stopUnknown {
+		b.WriteString("  " + dialogWarn.Render("⚠ Quil cannot see whether this agent is working."))
+		b.WriteString("\n")
+		b.WriteString("  " + dialogWarn.Render("If it is, its current work stops now."))
+		b.WriteString("\n\n")
+	}
 	b.WriteString("  " + dialogSubtle.Render("The agent stops and the pane closes."))
 	b.WriteString("\n")
 	b.WriteString("  " + dialogSubtle.Render("Quil keeps the session; open it from Archived sessions."))
 	b.WriteString("\n")
 	b.WriteString("  " + dialogSubtle.Render("Your folder and code stay as they are."))
-	if pane, _, _ := m.findPaneAndTab(m.confirmID); pane != nil && pane.GitUpstream && pane.GitAhead > 0 {
+	if n := m.archiveTarget.ahead; n > 0 {
 		b.WriteString("\n")
-		b.WriteString("  " + dialogWarn.Render(fmt.Sprintf("⚠ Commits not pushed: %d. The archive has no code.", pane.GitAhead)))
+		b.WriteString("  " + dialogWarn.Render(fmt.Sprintf("⚠ Commits not pushed: %d. The archive has no code.", n)))
 	}
 }
 
@@ -214,29 +234,77 @@ func (m Model) openArchive() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) requestArchiveList() tea.Cmd {
-	gen := m.nextReqGen()
-	m.archive.gen, m.archive.loading, m.archive.err = gen, true, ""
-	return m.sendArchive(m.archive.dest, ipc.MsgArchiveListReq, struct{}{}, gen, archiveListTimeout)
+	m.archive.loading, m.archive.err = true, ""
+	return m.requestArchivePage(0)
+}
+
+// requestArchivePage asks for the sessions from offset on. Pages follow each
+// other until the list is complete, so the filter sees every session.
+func (m *Model) requestArchivePage(offset int) tea.Cmd {
+	m.archive.gen = m.nextReqGen()
+	return m.sendArchive(m.archive.dest, ipc.MsgArchiveListReq,
+		ipc.ArchiveListReqPayload{Offset: offset}, m.archive.gen, archiveListTimeout)
 }
 
 // restoreArchived asks the daemon to open one session, in folder when set.
 func (m *Model) restoreArchived(id, folder string) tea.Cmd {
 	gen := m.nextReqGen()
 	m.archive.actGen, m.archive.notice = gen, "Opening the session…"
+	// The new tab is this client's own request, so its arrival must not read
+	// as another client's switch, which holds the keyboard on the old pane.
+	if m.archive.projectID != "" {
+		m.recordRequestedTab(m.archive.dest, m.archive.projectID, pendingTabCreateToken, "")
+	}
 	return m.sendArchive(m.archive.dest, ipc.MsgArchiveRestoreReq,
 		ipc.ArchiveRestoreReqPayload{ID: id, ProjectID: m.archive.projectID, CWD: folder}, gen, archiveActTimeout)
 }
 
-func (m *Model) applyArchiveList(msg archiveListMsg) {
+// forgetArchiveTab drops the tab request of a restore that made no tab.
+func (m *Model) forgetArchiveTab() {
+	key := requestedTabKey(m.archive.dest, m.archive.projectID)
+	if m.requestedTab[key].target == pendingTabCreateToken {
+		delete(m.requestedTab, key)
+	}
+}
+
+func (m *Model) applyArchiveList(msg archiveListMsg) tea.Cmd {
 	if msg.gen != m.archive.gen {
-		return
+		return nil
 	}
 	keep := m.archiveCursorID()
+	first := m.archive.loading
 	m.archive.loading = false
-	m.archive.err = msg.resp.Error
-	m.archive.sessions = msg.resp.Sessions
-	m.archive.truncated, m.archive.unreadable = msg.resp.Truncated, msg.resp.Unreadable
+	m.archive.truncated = msg.resp.Truncated
+	if msg.resp.Error != "" {
+		if first {
+			m.archive.err = msg.resp.Error
+		} else {
+			m.archive.truncated = true
+		}
+		return nil
+	}
+	m.archive.unreadable = msg.resp.Unreadable
+	var have []ipc.ArchivedSession
+	if !first {
+		have = m.archive.sessions
+	}
+	seen := make(map[string]bool, len(have))
+	for _, s := range have {
+		seen[s.ID] = true
+	}
+	// An archive made between two pages moves the rest down by one.
+	added := false
+	for _, s := range msg.resp.Sessions {
+		if !seen[s.ID] {
+			have, added = append(have, s), true
+		}
+	}
+	m.archive.sessions = have
 	m.archiveSeek(keep)
+	if msg.resp.Truncated && added && m.dialog == dialogArchive {
+		return m.requestArchivePage(len(have))
+	}
+	return nil
 }
 
 func (m *Model) applyArchiveRestore(msg archiveRestoreMsg) tea.Cmd {
@@ -252,6 +320,7 @@ func (m *Model) applyArchiveRestore(msg archiveRestoreMsg) tea.Cmd {
 		m.closeArchive()
 		return tea.ClearScreen
 	}
+	m.forgetArchiveTab()
 	m.archive.notice = "Not opened: " + msg.resp.Error
 	if msg.resp.FolderMissing && m.dialog == dialogArchive {
 		m.archive.folderFor = msg.resp.ID
@@ -284,6 +353,12 @@ func (m *Model) applyArchivePane(msg archivePaneMsg) tea.Cmd {
 	}
 	m.archivePaneGen = ""
 	switch {
+	case msg.resp.WorkUnknown && m.dialog == dialogNone && msg.resp.PaneID == m.archiveTarget.paneID:
+		// Only the user can say. Asked again, never assumed.
+		m.archiveTarget.stopUnknown = true
+		m.dialog, m.confirmKind, m.confirmID = dialogConfirm, confirmKindArchivePane, m.archiveTarget.paneID
+		m.resetConfirmWorktrees()
+		return tea.ClearScreen
 	case msg.resp.Error != "":
 		m.setErrorFlash("Not archived: " + sanitizeRemoteText(msg.resp.Error))
 	case msg.resp.Notice != "":
@@ -311,6 +386,9 @@ func (m *Model) applyArchiveFailure(typ, gen, text string) tea.Cmd {
 	default:
 		if gen == m.archive.actGen {
 			m.archive.actGen, m.archive.notice = "", text
+			if typ == ipc.MsgArchiveRestoreReq {
+				m.forgetArchiveTab()
+			}
 		}
 	}
 	return nil
@@ -416,7 +494,8 @@ func (m Model) handleArchiveKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		cmd := m.requestArchiveList()
 		return m, cmd
 	case "enter", "d":
-		if m.archive.actGen != "" || m.archive.cursor >= len(rows) {
+		// Never on a row that is not on the screen.
+		if m.archive.loading || m.archive.err != "" || m.archive.actGen != "" || m.archive.cursor >= len(rows) {
 			return m, nil
 		}
 		id := rows[m.archive.cursor].ID
@@ -434,15 +513,15 @@ func (m Model) handleArchiveKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 // handleArchiveFolderKey edits the folder a session is opened in when its own
-// is gone. A paste lands in dialogInput through the generic dialogEdit arm.
+// is gone. The path is sent as typed: a folder name can end in a space.
 func (m Model) handleArchiveFolderKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.dialogEdit, m.dialogInput = false, ""
 		m.archive.folderFor, m.archive.notice = "", ""
 	case "enter":
-		folder := strings.TrimSpace(m.dialogInput)
-		if folder == "" {
+		folder := m.dialogInput
+		if strings.TrimSpace(folder) == "" {
 			return m, nil
 		}
 		id := m.archive.folderFor
@@ -455,12 +534,20 @@ func (m Model) handleArchiveFolderKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 			m.dialogInput = string(r[:len(r)-1])
 		}
 	default:
-		if t := msg.Text; t != "" && isPrintableText(t) &&
-			len([]rune(m.dialogInput))+len([]rune(t)) <= archiveFolderMax {
-			m.dialogInput += t
+		if t := msg.Text; t != "" && isPrintableText(t) {
+			m.appendArchiveFolder(t)
 		}
 	}
 	return m, nil
+}
+
+// appendArchiveFolder adds typed or pasted text, up to archiveFolderMax. Text
+// that does not fit is refused whole: half a path names another folder.
+func (m *Model) appendArchiveFolder(text string) {
+	text = sanitizeDialogInput(text)
+	if len([]rune(m.dialogInput))+len([]rune(text)) <= archiveFolderMax {
+		m.dialogInput += text
+	}
 }
 
 func (m Model) renderArchiveDialog() string {
@@ -516,12 +603,13 @@ func (m Model) renderArchiveDialog() string {
 		b.WriteString(dialogWarn.Render(truncateToWidth(
 			fmt.Sprintf("⚠ Entries that cannot be read: %d", m.archive.unreadable), inner)) + "\n")
 	case m.archive.truncated:
-		b.WriteString(dialogSubtle.Render(truncateToWidth("Only the newest sessions are shown.", inner)) + "\n")
+		b.WriteString(dialogSubtle.Render(truncateToWidth("Not all sessions are shown. Press r to read them again.", inner)) + "\n")
 	}
 	b.WriteByte('\n')
 	if m.dialogEdit {
 		// The END of a long path is what the user is typing.
-		in := []rune(m.dialogInput)
+		in := []rune(sanitizeRemoteText(m.dialogInput))
+		in = in[max(0, len(in)-2*inner):]
 		for len(in) > 0 && lipgloss.Width("Folder: ")+lipgloss.Width(string(in))+1 > inner {
 			in = in[1:]
 		}

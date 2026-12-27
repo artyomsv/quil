@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,6 +46,9 @@ func newArchiveFixture(t *testing.T, agent string) *archiveFixture {
 	f := &archiveFixture{d: newTestDaemon(t), cwd: t.TempDir()}
 	registerShippedPlugins(t, f.d)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	shortenArchiveSettle(t)
 	prev := newSessionFn
 	newSessionFn = func(cols, rows int) apty.Session {
 		s := newLiveFakeSession()
@@ -73,7 +78,7 @@ func newArchiveFixture(t *testing.T, agent string) *archiveFixture {
 	}
 	f.pane = pane
 	if agent == "codex" {
-		f.transcript = filepath.Join(t.TempDir(), "rollout-TEST-"+archiveTestSession+".jsonl")
+		f.transcript = filepath.Join(codexHome, "sessions", "TEST", "rollout-TEST-"+archiveTestSession+".jsonl")
 		if err := codexhook.WritePersistedSession(config.QuilDir(), pane.ID, archiveTestSession, f.transcript); err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +102,27 @@ func newArchiveFixture(t *testing.T, agent string) *archiveFixture {
 	return f
 }
 
+// shortenArchiveSettle keeps every restore from waiting its full two seconds.
+func shortenArchiveSettle(t *testing.T) {
+	t.Helper()
+	prev := archiveResumeSettle
+	archiveResumeSettle = 30 * time.Millisecond
+	t.Cleanup(func() { archiveResumeSettle = prev })
+}
+
+func (f *archiveFixture) archive() error {
+	_, err := f.d.archivePane(context.Background(), f.pane.ID, true)
+	return err
+}
+
+func (f *archiveFixture) restore(cwd string) (string, error) {
+	return f.d.restoreArchived(context.Background(), ipc.ArchiveRestoreReqPayload{ID: f.pane.ID, CWD: cwd})
+}
+
+func (f *archiveFixture) listed() []ipc.ArchivedSession {
+	return f.d.archiveList(context.Background(), 0).Sessions
+}
+
 func fileThere(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
@@ -116,7 +142,7 @@ func TestArchive_RoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := f.d.archivePane(id); err != nil {
+			if err := f.archive(); err != nil {
 				t.Fatalf("archive: %v", err)
 			}
 			if f.d.session.Pane(id) != nil {
@@ -125,12 +151,12 @@ func TestArchive_RoundTrip(t *testing.T) {
 			if fileThere(f.transcript) {
 				t.Error("the original session file is still there")
 			}
-			list := f.d.archiveList()
-			if len(list.Sessions) != 1 || list.Sessions[0].ID != id || list.Sessions[0].LastPrompt != "TEST prompt" {
+			list := f.listed()
+			if len(list) != 1 || list[0].ID != id || list[0].LastPrompt != "TEST prompt" {
 				t.Fatalf("list = %+v", list)
 			}
 
-			tabID, err := f.d.restoreArchived(ipc.ArchiveRestoreReqPayload{ID: id})
+			tabID, err := f.restore("")
 			if err != nil {
 				t.Fatalf("restore: %v", err)
 			}
@@ -153,8 +179,8 @@ func TestArchive_RoundTrip(t *testing.T) {
 			if n, _ := persist.LoadNotes(config.NotesDir(), id); n != "TEST note" {
 				t.Errorf("note = %q", n)
 			}
-			if list := f.d.archiveList(); len(list.Sessions) != 0 {
-				t.Errorf("the entry is still listed: %+v", list.Sessions)
+			if list := f.listed(); len(list) != 0 {
+				t.Errorf("the entry is still listed: %+v", list)
 			}
 		})
 	}
@@ -191,7 +217,7 @@ func TestArchive_Refusals(t *testing.T) {
 			if tt.name == "working" {
 				tt.set(f)
 			}
-			_, err := f.d.archivePane(f.pane.ID)
+			err := f.archive()
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("err = %v, want %q", err, tt.want)
 			}
@@ -201,20 +227,35 @@ func TestArchive_Refusals(t *testing.T) {
 			if !running || archiving {
 				t.Errorf("running=%v archiving=%v after a refusal", running, archiving)
 			}
-			if len(f.d.archiveList().Sessions) != 0 {
+			if len(f.listed()) != 0 {
 				t.Error("a refused archive stored an entry")
 			}
 		})
 	}
 }
 
-// A store that cannot be written must cost nothing but the agent's process.
-func TestArchive_FailedCopyKeepsThePaneAndTheFile(t *testing.T) {
+// An archive folder that cannot be made is found before the agent is stopped.
+func TestArchive_NoFolderLeavesTheAgentRunning(t *testing.T) {
 	f := newArchiveFixture(t, "claude-code")
 	if err := os.WriteFile(config.ArchiveDir(), []byte("TEST"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.archivePane(f.pane.ID); err == nil {
+	if err := f.archive(); err == nil {
+		t.Fatal("the archive reported success")
+	}
+	f.pane.PluginMu.Lock()
+	defer f.pane.PluginMu.Unlock()
+	if f.pane.PTY == nil || f.pane.archiving || f.pane.SpawnError != "" {
+		t.Errorf("the pane was touched: archiving=%v SpawnError=%q", f.pane.archiving, f.pane.SpawnError)
+	}
+}
+
+// A copy that fails after the stop costs nothing but the agent's process.
+func TestArchive_FailedCopyKeepsThePaneAndTheFile(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.d.archivePane(ctx, f.pane.ID, true); err == nil {
 		t.Fatal("the archive reported success")
 	}
 	if f.d.session.Pane(f.pane.ID) == nil || !fileThere(f.transcript) {
@@ -239,11 +280,26 @@ func TestArchive_StopTimeoutKeepsTheFile(t *testing.T) {
 	f.pane.PTY = stuck
 	f.pane.PluginMu.Unlock()
 
-	if _, err := f.d.archivePane(f.pane.ID); err == nil || !strings.Contains(err.Error(), "did not stop") {
+	if err := f.archive(); err == nil || !strings.Contains(err.Error(), "did not stop") {
 		t.Fatalf("err = %v", err)
 	}
-	if !fileThere(f.transcript) || len(f.d.archiveList().Sessions) != 0 {
+	if !fileThere(f.transcript) || len(f.listed()) != 0 {
 		t.Error("the session was touched while its agent was alive")
+	}
+	// A retry must not copy beside the agent that still runs.
+	if err := f.archive(); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Errorf("a retry while the agent runs: %v", err)
+	}
+	stuck.liveFakeSession.Close()
+	if !waitUntilTrue(t, func() bool {
+		f.pane.PluginMu.Lock()
+		defer f.pane.PluginMu.Unlock()
+		return !f.pane.archiving
+	}, 5*time.Second) {
+		t.Fatal("the pane stayed reserved after its agent exited")
+	}
+	if err := f.archive(); err != nil {
+		t.Errorf("a retry after the agent exited: %v", err)
 	}
 }
 
@@ -258,21 +314,21 @@ func TestRestoreArchived_MissingFolderThenAnother(t *testing.T) {
 	f.pane.WorktreeOwned, f.pane.WorktreePath = true, f.cwd
 	f.pane.PluginMu.Unlock()
 	id := f.pane.ID
-	if _, err := f.d.archivePane(id); err != nil {
+	if err := f.archive(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.RemoveAll(f.cwd); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.restoreArchived(ipc.ArchiveRestoreReqPayload{ID: id}); err == nil || !strings.Contains(err.Error(), errFolderMissing.Error()) {
+	if _, err := f.restore(""); err == nil || !strings.Contains(err.Error(), errFolderMissing.Error()) {
 		t.Fatalf("err = %v, want a missing folder", err)
 	}
-	if len(f.d.archiveList().Sessions) != 1 {
+	if len(f.listed()) != 1 {
 		t.Fatal("a refused restore lost the entry")
 	}
 
 	other := t.TempDir()
-	if _, err := f.d.restoreArchived(ipc.ArchiveRestoreReqPayload{ID: id, CWD: other}); err != nil {
+	if _, err := f.restore(other); err != nil {
 		t.Fatalf("restore in another folder: %v", err)
 	}
 	pane := f.d.session.Pane(id)
@@ -291,19 +347,19 @@ func TestRestoreArchived_MissingFolderThenAnother(t *testing.T) {
 func TestRestoreArchived_ConflictKeepsBoth(t *testing.T) {
 	f := newArchiveFixture(t, "claude-code")
 	id := f.pane.ID
-	if _, err := f.d.archivePane(id); err != nil {
+	if err := f.archive(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(f.transcript, []byte("TEST other\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.restoreArchived(ipc.ArchiveRestoreReqPayload{ID: id}); err == nil || !strings.Contains(err.Error(), archive.ErrConflict.Error()) {
+	if _, err := f.restore(""); err == nil || !strings.Contains(err.Error(), archive.ErrConflict.Error()) {
 		t.Fatalf("err = %v, want a conflict", err)
 	}
 	if b, _ := os.ReadFile(f.transcript); string(b) != "TEST other\n" {
 		t.Error("the file in the way was changed")
 	}
-	if f.d.session.Pane(id) != nil || len(f.d.archiveList().Sessions) != 1 {
+	if f.d.session.Pane(id) != nil || len(f.listed()) != 1 {
 		t.Error("a refused restore opened a pane or lost the entry")
 	}
 }
@@ -327,11 +383,148 @@ func TestEnsurePaneSpawned_SkipsAPaneBeingArchived(t *testing.T) {
 func TestRunArchiveOp_OneAtATime(t *testing.T) {
 	d := newTestDaemon(t)
 	gate := make(chan struct{})
-	if !d.runArchiveOp(func() { <-gate }) {
+	if !d.runArchiveOp(func(context.Context) { <-gate }) {
 		t.Fatal("the first action was refused")
 	}
-	if d.runArchiveOp(func() {}) {
+	if d.runArchiveOp(func(context.Context) {}) {
 		t.Error("a second action ran beside the first")
 	}
 	close(gate)
+}
+
+func TestArchive_UnknownWorkStateNeedsTheUsersWord(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	if _, err := f.d.archivePane(context.Background(), f.pane.ID, false); !errors.Is(err, errWorkUnknown) {
+		t.Fatalf("err = %v, want errWorkUnknown", err)
+	}
+	if len(f.listed()) != 0 {
+		t.Error("the session was archived anyway")
+	}
+}
+
+// The path is written by the pane's child and names a file that gets deleted.
+func TestArchive_FileOutsideTheAgentsFolderIsRefused(t *testing.T) {
+	f := newArchiveFixture(t, "codex")
+	outside := filepath.Join(t.TempDir(), "rollout-TEST-"+archiveTestSession+".jsonl")
+	if err := os.WriteFile(outside, []byte("TEST\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := codexhook.WritePersistedSession(config.QuilDir(), f.pane.ID, archiveTestSession, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.archive(); !errors.Is(err, errOutsideSessions) {
+		t.Fatalf("err = %v, want errOutsideSessions", err)
+	}
+	if !fileThere(outside) {
+		t.Error("the file was deleted")
+	}
+}
+
+// Codex moved its home between the archive and the restore: the session goes
+// where codex looks for it now.
+func TestRestoreArchived_FollowsAMovedCodexHome(t *testing.T) {
+	f := newArchiveFixture(t, "codex")
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	if _, err := f.restore(""); err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, "sessions", "TEST", filepath.Base(f.transcript)); !fileThere(want) {
+		t.Errorf("no session file at %s", want)
+	}
+}
+
+// An agent that exits at once did not open the session, so the entry stays.
+func TestRestoreArchived_AgentThatExitsKeepsTheEntry(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	archiveResumeSettle = 5 * time.Second // restored by the fixture
+	live := newSessionFn
+	newSessionFn = func(cols, rows int) apty.Session {
+		s := live(cols, rows)
+		s.Close()
+		return s
+	}
+	if _, err := f.restore(""); err == nil || !strings.Contains(err.Error(), "stopped at once") {
+		t.Fatalf("err = %v", err)
+	}
+	newSessionFn = live
+	if f.d.session.Pane(f.pane.ID) != nil || len(f.listed()) != 1 {
+		t.Fatal("the failed restore left a pane or lost the entry")
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Errorf("a retry: %v", err)
+	}
+}
+
+// The next daemon must find what this one promised: the pane gone after an
+// archive, and there again before the entry is deleted.
+func TestArchive_WorkspaceIsOnDiskBeforeAnythingIsDeleted(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	saved := func() bool {
+		b, err := os.ReadFile(config.WorkspacePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(b), f.pane.ID)
+	}
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	if saved() {
+		t.Error("the saved workspace still names the archived pane")
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Fatal(err)
+	}
+	if !saved() {
+		t.Error("the entry is gone and the saved workspace has no pane")
+	}
+}
+
+func TestArchive_UnsavedWorkspaceKeepsBothCopies(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	// A directory in the way makes every save fail.
+	if err := os.MkdirAll(filepath.Join(config.WorkspacePath()+".tmp", "TEST"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := f.d.archivePane(context.Background(), f.pane.ID, true)
+	if err != nil || !strings.Contains(notice, "original session file is kept") {
+		t.Fatalf("notice = %q, err = %v", notice, err)
+	}
+	if !fileThere(f.transcript) {
+		t.Error("the original is gone")
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.listed()) != 1 {
+		t.Error("the entry was deleted before the pane was saved")
+	}
+}
+
+// The old child's stream can finish after the pane is back under the same id.
+func TestRestoreArchived_OldChildCannotEndTheNewOne(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	f.pane.PluginMu.Lock()
+	old := f.pane.ptyGen
+	f.pane.PluginMu.Unlock()
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Fatal(err)
+	}
+	pane := f.d.session.Pane(f.pane.ID)
+	f.d.onPaneExitGeneration(pane, 0, old)
+	pane.PluginMu.Lock()
+	defer pane.PluginMu.Unlock()
+	if pane.ExitCode != nil {
+		t.Error("the old child's exit was taken for the new one's")
+	}
 }

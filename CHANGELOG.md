@@ -40,6 +40,9 @@ version section here and deletes them.
   until SignPath approves the project. Every release is now also checked against
   its own `checksums.txt` before it becomes public.
 
+### Contributors
+- @SiteRelEnby (artyomsv/quil#312)
+
 ## [1.105.1] - 2026-12-19
 
 ### Fixed

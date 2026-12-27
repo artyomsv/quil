@@ -52,6 +52,11 @@ FRAGMENT_TYPES='added changed deprecated removed fixed security internal'
 # deliberately: neither is addressed to users.
 HIGHLIGHT_TYPES='added changed deprecated removed fixed security'
 
+# Markdown bullets naming this release's outside contributors, written by
+# scripts/changelog-contributors.sh. Optional: unset, missing or empty means the
+# section is left out, because a missing credit must never stop a release.
+CONTRIBUTORS="${CHANGELOG_CONTRIBUTORS_FILE:-}"
+
 # The slug must start alphanumeric so `fixed--x.md` and `fixed-.md` are refused
 # rather than silently producing an odd-looking but valid-ish name.
 NAME_RE='^(added|changed|deprecated|removed|fixed|security|internal|none)-[A-Za-z0-9][A-Za-z0-9._-]*\.md$'
@@ -556,6 +561,13 @@ promote() {
   # goreleaser job already recognises (it falls through to generated notes).
   if [ ! -s "$body" ]; then
     printf '%s\n' "$SENTINEL" > "$body"
+  fi
+
+  # Last, and after the sentinel test: a list of names is not a user-facing
+  # change, so it must not hide the sentinel.
+  if [ -n "$CONTRIBUTORS" ] && [ -s "$CONTRIBUTORS" ]; then
+    printf '\n### Contributors\n' >> "$body"
+    tr -d '\r' < "$CONTRIBUTORS" | trim_blank_lines >> "$body"
   fi
 
   anchor=$(grep -n '^## \[Unreleased\]' "$CHANGELOG" | head -1 | cut -d: -f1)

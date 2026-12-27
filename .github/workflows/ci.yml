@@ -149,6 +149,9 @@ jobs:
       - name: changelog promoter regression test
         run: sh scripts/test-promote-changelog.sh
 
+      - name: changelog contributors regression test
+        run: sh scripts/test-changelog-contributors.sh
+
       # sandbox-image.sh must hand docker build an EXACT agent version, or a
       # rebuild reuses the cached install layer and the agent never updates.
       # A stub docker stands in, so this needs neither Docker nor the network.

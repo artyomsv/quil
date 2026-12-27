@@ -420,6 +420,11 @@ func TestPaste_ScanningLists_DropThePaste(t *testing.T) {
 		if spent, _ := m.pasteIntoListFilter("deploy"); !spent || m.listFilter != (listFilter{}) {
 			t.Errorf("%s: spent = %v, filter = %+v; want it dropped", name, spent, m.listFilter)
 		}
+		// "/" works during the scan; a paste after it is still dropped.
+		m = lfType(t, m, "a")
+		if spent, _ := m.pasteIntoListFilter("deploy"); !spent || m.listFilter.query != "a" {
+			t.Errorf("%s, typing: spent = %v, filter = %+v; want it dropped", name, spent, m.listFilter)
+		}
 	}
 }
 
@@ -453,5 +458,46 @@ func TestDirBrowse_LateFailureKeepsAnotherListsFilter(t *testing.T) {
 		if got.listFilter.query != "release" {
 			t.Errorf("%s: query = %q, want release kept", name, got.listFilter.query)
 		}
+	}
+}
+
+// While the setup dialog looks for its opening folder, the answer would replace
+// the folder a paste asked for, so the paste is dropped, by Ctrl+V too.
+func TestDirBrowsePaste_SetupFolderScanDropsIt(t *testing.T) {
+	clipboardReadText = func() (string, error) { return "/srv/work", nil }
+	t.Cleanup(func() { clipboardReadText = clipboard.Read })
+	scans := map[string]func(m *Model){
+		"git": func(m *Model) {
+			m.repoScan = repoScanState{cwd: "/home/u", purpose: repoScanPickList, gen: "g1"}
+		},
+		"recent": func(m *Model) { m.recentScan = recentScanState{gen: "g1", asked: []string{"/a"}} },
+	}
+	for name, start := range scans {
+		t.Run(name, func(t *testing.T) {
+			m := lfBrowseDialogs(t)["setup"]
+			m.cwdBrowseEntries = nil // what the dialog shows before the answer
+			start(&m)
+			for _, text := range []string{"/srv/work", "src/", "src"} {
+				if got := lfPasteDir(t, m, text); got.browse.pending || got.listFilter != (listFilter{}) {
+					t.Errorf("paste %q: browse = %+v, filter = %+v; want both unchanged", text, got.browse, got.listFilter)
+				}
+			}
+			next, _ := m.handleDialogKey(tea.KeyPressMsg{Code: 'v', Mod: tea.ModCtrl})
+			if got := next.(Model); got.browse.pending {
+				t.Errorf("Ctrl+V: browse = %+v, want no request", got.browse)
+			}
+
+			m.repoScan, m.recentScan = repoScanState{}, recentScanState{}
+			if got := lfPasteDir(t, m, "/srv/work"); got.browse.path != "/srv/work" {
+				t.Errorf("after the scan: browse = %+v, want /srv/work", got.browse)
+			}
+
+			// The same scan, left behind by a closed setup dialog.
+			other := lfBrowseDialogs(t)["project"]
+			start(&other)
+			if got := lfPasteDir(t, other, "/srv/work"); got.browse.path != "/srv/work" {
+				t.Errorf("project form: browse = %+v, want /srv/work", got.browse)
+			}
+		})
 	}
 }

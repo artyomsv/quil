@@ -185,7 +185,9 @@ func (m *Model) pasteIntoListFilter(text string) (bool, tea.Cmd) {
 	if scope == scopeSidebar && m.sidebarYieldsKeys() {
 		return false, nil
 	}
-	if !m.listFilter.typing && !m.listFilterReady(scope) {
+	// Also while typing: "/" works during a scan, and the scan line hides what
+	// a paste would add to the query.
+	if !m.listFilterReady(scope) {
 		return true, nil
 	}
 	if ops, ok := m.dirBrowseOpsForScope(); ok {
@@ -211,11 +213,11 @@ func (m *Model) startFilterWith(text string) bool {
 	return true
 }
 
-// listFilterReady reports whether a paste may start a filter in the list named
-// by scope right now. A list that is loading or in error has nothing to
+// listFilterReady reports whether a paste may go into the filter of the list
+// named by scope right now, typing or not. A list that is loading or in error has nothing to
 // narrow, and a filter would hide the line that says so. The session detail
-// panel covers its list. The directory browser has its own check
-// (dirBrowsePaste), because it refuses a paste while typing too.
+// panel covers its list. The directory browser has its own check in
+// dirBrowsePaste, because its Ctrl+V does not come through here.
 func (m Model) listFilterReady(scope string) bool {
 	switch scope {
 	case scopeHistory:

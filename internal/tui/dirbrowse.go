@@ -285,9 +285,11 @@ func isRootedPath(p string) bool {
 //
 // Dropped while a listing is on its way: a jump would race the request in
 // flight (the daemon lists one directory at a time and refuses the second),
-// and a relative path would be matched against the previous level.
+// and a relative path would be matched against the previous level. Dropped too
+// while the setup dialog still looks for its opening folder: that answer sets
+// the folder field and would replace the one the paste asked for.
 func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
-	if m.browse.pending {
+	if m.browse.pending || m.setupFolderScanning() {
 		return nil
 	}
 	m.cwdInputError = ""
@@ -318,6 +320,18 @@ func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
 	m.listFilter.typing = true
 	m.listFilter.query = query
 	return m.dirBrowseTypeAhead()
+}
+
+// setupFolderScanning reports whether the setup dialog waits for the answer that
+// fills its folder field: git discovery, or the check of the recent folders.
+// Both have a timeout, so this always ends. The dialog is checked because a scan
+// outlives the dialog that started it, and must not block another browser.
+func (m Model) setupFolderScanning() bool {
+	if m.dialog != dialogCreatePaneSetup {
+		return false
+	}
+	return m.recentScan.gen != "" ||
+		(m.repoScan.gen != "" && m.repoScan.purpose == repoScanPickList)
 }
 
 // handleDirBrowseKey is the directory browser's key handler, shared by the

@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,7 +76,7 @@ func TestPutRemoveExtract_RoundTrip(t *testing.T) {
 	if len(e.Files) != 2 {
 		t.Fatalf("files = %+v, want the transcript and one sidecar file", e.Files)
 	}
-	if err := RemoveOriginals(e, srcs); err != nil {
+	if err := RemoveOriginals(context.Background(), e, srcs); err != nil {
 		t.Fatal(err)
 	}
 	sidecar := filepath.Join(filepath.Dir(tr), "TEST-session")
@@ -96,7 +99,7 @@ func TestPutRemoveExtract_RoundTrip(t *testing.T) {
 	if err := s.Extract(context.Background(), got, at(tr), Place{}); err != nil {
 		t.Errorf("a second restore over the same content: %v", err)
 	}
-	if err := s.Remove(testID); err != nil {
+	if err := s.Remove(context.Background(), testID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(testID); !errors.Is(err, ErrNotFound) {
@@ -151,7 +154,7 @@ func TestRemoveOriginals_KeepsAFileThatGrew(t *testing.T) {
 	if err := Unchanged(e, srcs); !errors.Is(err, ErrChanged) {
 		t.Errorf("Unchanged = %v, want ErrChanged", err)
 	}
-	if err := RemoveOriginals(e, srcs); !errors.Is(err, ErrChanged) {
+	if err := RemoveOriginals(context.Background(), e, srcs); !errors.Is(err, ErrChanged) {
 		t.Errorf("RemoveOriginals = %v, want ErrChanged", err)
 	}
 	if !exists(tr) {
@@ -181,7 +184,7 @@ func TestRecover_PutsBackAnEntryWhoseReplacementNeverLanded(t *testing.T) {
 	if err := os.Rename(final, filepath.Join(s.root, tempPrefix+testID+"-123-old")); err != nil {
 		t.Fatal(err)
 	}
-	s.Recover()
+	s.Recover(context.Background())
 	if _, err := s.Get(testID); err != nil {
 		t.Errorf("the entry was lost: %v", err)
 	}
@@ -214,7 +217,7 @@ func TestIDsAreChecked(t *testing.T) {
 	if _, err := s.Put(context.Background(), Entry{ID: "../x"}, nil); err == nil {
 		t.Error("Put accepted a traversal id")
 	}
-	if err := s.Remove(".."); !errors.Is(err, ErrNotFound) {
+	if err := s.Remove(context.Background(), ".."); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Remove(..) = %v", err)
 	}
 }
@@ -261,7 +264,7 @@ func TestPublish_NeverReplacesAFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if err := publish(context.Background(), r, "from", "to"); !errors.Is(err, ErrConflict) {
+	if err := publish(r, dir, "from", "to"); !errors.Is(err, ErrConflict) {
 		t.Errorf("err = %v, want ErrConflict", err)
 	}
 	if read(t, filepath.Join(dir, "to")) != "newer\n" {
@@ -275,7 +278,7 @@ func TestExtract_StaysInTheAgentsDirectory(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	tr := session(t)
 	e, srcs := put(t, s, tr)
-	if err := RemoveOriginals(e, srcs); err != nil {
+	if err := RemoveOriginals(context.Background(), e, srcs); err != nil {
 		t.Fatal(err)
 	}
 	other := tr + ".quil-restore.tmp"
@@ -340,36 +343,185 @@ func TestPut_StopsWhenTheContextEnds(t *testing.T) {
 	}
 }
 
-func TestPublishCopy_WithoutHardLinks(t *testing.T) {
+// The way to publish on a disk without hard links must not replace either.
+func TestRenameNoReplace(t *testing.T) {
 	dir := t.TempDir()
 	r, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	from, to := filepath.Join(dir, "from"), filepath.Join(dir, "to")
+	from, to := filepath.Join(dir, "sub", "from"), filepath.Join(dir, "sub", "to")
 	write(t, from, "archived\n")
-
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := publishCopy(cancelled, r, "from", "to"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want Canceled", err)
-	}
-	if exists(to) || !exists(from) {
-		t.Fatal("a stopped copy left half a file, or took the source")
-	}
-	if err := publishCopy(context.Background(), r, "from", "to"); err != nil {
+	if err := renameNoReplace(r, dir, filepath.Join("sub", "from"), filepath.Join("sub", "to")); err != nil {
 		t.Fatal(err)
 	}
 	if read(t, to) != "archived\n" || exists(from) {
-		t.Error("the file did not move")
+		t.Fatal("the file did not move")
 	}
 	write(t, from, "second\n")
-	if err := publishCopy(context.Background(), r, "from", "to"); !errors.Is(err, ErrConflict) {
-		t.Errorf("err = %v, want ErrConflict", err)
+	if err := renameNoReplace(r, dir, filepath.Join("sub", "from"), filepath.Join("sub", "to")); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("err = %v, want ErrExist", err)
 	}
-	if read(t, to) != "archived\n" {
-		t.Error("the existing file was replaced")
+	if read(t, to) != "archived\n" || read(t, from) != "second\n" {
+		t.Error("a refused rename changed a file")
+	}
+}
+
+// Another process that holds the file open can still write to it, so the
+// session stays whole and at its name, as the same file.
+func TestRemoveOriginals_KeepsASessionThatIsOpenElsewhere(t *testing.T) {
+	tr := session(t)
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	e, srcs := put(t, s, tr)
+	before, err := os.Stat(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This test binary again, with the file as its input.
+	child := exec.Command(os.Args[0], "-test.run=^TestHelperHoldsItsInput$")
+	child.Env = append(os.Environ(), "QUIL_TEST_HOLD=1")
+	child.Stdin = held
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := func() { _ = child.Process.Kill(); _ = child.Wait() }
+	defer stop()
+	held.Close()
+	if _, err := io.ReadFull(out, make([]byte, 2)); err != nil {
+		t.Fatalf("the helper did not start: %v", err)
+	}
+
+	if err := RemoveOriginals(context.Background(), e, srcs); !errors.Is(err, ErrInUse) {
+		t.Fatalf("err = %v, want ErrInUse", err)
+	}
+	after, err := os.Stat(tr)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the open file is not back at its name: %v", err)
+	}
+	if !exists(filepath.Join(filepath.Dir(tr), "TEST-session", "subagents", "a.jsonl")) {
+		t.Error("a part of the session was deleted")
+	}
+	stop()
+	if err := RemoveOriginals(context.Background(), e, srcs); err != nil {
+		t.Errorf("after the other process ended: %v", err)
+	}
+	if exists(tr) {
+		t.Error("the original is still there")
+	}
+}
+
+func TestHelperHoldsItsInput(t *testing.T) {
+	if os.Getenv("QUIL_TEST_HOLD") == "" {
+		t.Skip("only runs as a child process")
+	}
+	_, _ = os.Stdout.WriteString("ok")
+	time.Sleep(time.Minute)
+}
+
+// "Cannot tell" must read as "in use", and an ended context as "stop".
+func TestRemoveOriginals_KeepsEverythingWhenItCannotCheck(t *testing.T) {
+	prev := openElsewhereFn
+	t.Cleanup(func() { openElsewhereFn = prev })
+	tr := session(t)
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	e, srcs := put(t, s, tr)
+	kept := func(what string, err, want error) {
+		t.Helper()
+		if !errors.Is(err, want) {
+			t.Errorf("%s: err = %v, want %v", what, err, want)
+		}
+		if read(t, tr) != "line one\nline two\n" {
+			t.Errorf("%s: the original changed", what)
+		}
+		des, _ := os.ReadDir(filepath.Dir(tr))
+		if len(des) != 2 {
+			t.Errorf("%s: left behind: %v", what, des)
+		}
+	}
+	openElsewhereFn = func(context.Context, []string) (bool, error) { return false, errors.New("TEST") }
+	kept("no answer", RemoveOriginals(context.Background(), e, srcs), ErrInUse)
+	ctx, cancel := context.WithCancel(context.Background())
+	openElsewhereFn = func(context.Context, []string) (bool, error) { cancel(); return false, nil }
+	kept("ended during the check", RemoveOriginals(ctx, e, srcs), context.Canceled)
+	kept("ended before", RemoveOriginals(ctx, e, srcs), context.Canceled)
+}
+
+// A link inside the agent's own tree is still a way into another session.
+func TestExtract_LinkIntoAnotherSessionIsRefused(t *testing.T) {
+	for _, linked := range []string{"TEST-session", filepath.Join("TEST-session", "subagents")} {
+		s := NewStore(filepath.Join(t.TempDir(), "archive"))
+		tr := session(t)
+		e, srcs := put(t, s, tr)
+		if err := RemoveOriginals(context.Background(), e, srcs); err != nil {
+			t.Fatal(err)
+		}
+		other := filepath.Join(filepath.Dir(filepath.Dir(tr)), "other")
+		link := filepath.Join(filepath.Dir(tr), linked)
+		if err := errors.Join(os.MkdirAll(other, 0o700), os.MkdirAll(filepath.Dir(link), 0o700)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(other, link); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		if err := s.Extract(context.Background(), e, at(tr), Place{}); err == nil {
+			t.Errorf("%s: the restore followed the link", linked)
+		}
+		if des, _ := os.ReadDir(other); len(des) != 0 || exists(tr) {
+			t.Errorf("%s: a refused restore wrote", linked)
+		}
+	}
+}
+
+// Another agent can have opened a published file, so a later failure leaves it
+// for the next try.
+func TestExtract_FailureKeepsWhatIsPublished(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	e, _ := put(t, s, session(t))
+	side := filepath.Join(s.root, testID, filesDir, "session", "subagents", "a.jsonl")
+	write(t, side, "bad\n")
+	dst := filepath.Join(t.TempDir(), "p", "TEST-session.jsonl")
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); err == nil {
+		t.Fatal("a damaged file was restored")
+	}
+	write(t, dst, read(t, dst)+"continued\n")
+	write(t, side, "sub\n")
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(read(t, dst), "continued\n") {
+		t.Error("the new lines are gone")
+	}
+}
+
+func TestExtract_WritesTheHistory(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	hist := filepath.Join(t.TempDir(), "history", "TEST.jsonl")
+	write(t, hist, "TEST prompt\n")
+	srcs, err := Sources(at(tr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs = append(srcs, Source{Place: at(hist), Name: HistoryName})
+	e, err := s.Put(context.Background(), Entry{ID: testID, Pane: json.RawMessage(`{}`)}, srcs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back := filepath.Join(t.TempDir(), "new", "history", "TEST.jsonl")
+	if err := s.Extract(context.Background(), e, at(tr), at(back)); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, back) != "TEST prompt\n" {
+		t.Error("the history differs")
 	}
 }
 
@@ -389,7 +541,7 @@ func TestStore_UnknownEntry(t *testing.T) {
 		if _, err := s.Get(id); err == nil {
 			t.Errorf("Get(%q) succeeded", id)
 		}
-		if err := s.Remove(id); !errors.Is(err, ErrNotFound) {
+		if err := s.Remove(context.Background(), id); !errors.Is(err, ErrNotFound) {
 			t.Errorf("Remove(%q) = %v, want ErrNotFound", id, err)
 		}
 	}

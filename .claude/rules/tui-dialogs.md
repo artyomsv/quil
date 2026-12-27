@@ -508,7 +508,9 @@ An `error` reply for any of the four requests becomes `archiveRefusedMsg`
 `d` arms a delete that only `y` completes, and no key acts while the list
 loads: its row is not on the screen. The pages are fetched one after another, so
 the filter covers all of them. `archiveTarget` holds the confirmed pane as
-destination + id. A restore records `pendingTabCreateToken`, as a new tab does. The pane-menu row is LEFT OUT, not
+destination + id + name. A restore records `pendingTabCreateToken`, as a new tab
+does, and `archiveTabs` drops it by generation when the restore fails, also after
+the dialog closed. The pane-menu row is LEFT OUT, not
 greyed, where it does not apply or under `ctxArchiveMinHeight`: one more row
 stops the menu from opening on a 19-row terminal.
 

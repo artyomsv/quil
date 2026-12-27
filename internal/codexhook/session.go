@@ -57,6 +57,18 @@ func sessionIDFile(quilDir, paneID string) string {
 	return filepath.Join(quilDir, "sessions", "codex-"+paneID+".id")
 }
 
+// SessionFile is the pane's record, for the daemon to flush to the disk.
+func SessionFile(quilDir, paneID string) string { return sessionIDFile(quilDir, paneID) }
+
+// transcriptFile is the sidecar for a rollout path that came after
+// SessionStart. It is a separate file for claudehook's reason: hooks are
+// processes with no lock between them, so a late Stop that rewrote the record
+// could put back the id of a session the user already left. A lost race here
+// only leaves a sidecar that names another session, and that one is ignored.
+func transcriptFile(quilDir, paneID string) string {
+	return filepath.Join(quilDir, "sessions", "codex-"+paneID+".transcript")
+}
+
 // SessionRecord is what the hook persists for a pane: the live codex session
 // id and the absolute path of its rollout file (empty when SessionStart carried
 // none — "unknown", never "missing").
@@ -123,6 +135,14 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	}
 	rec := parseSessionRecord(string(buf))
 	rec.ModTime = info.ModTime()
+	if rec.TranscriptPath == "" {
+		// Used only when it names THIS session; see transcriptFile.
+		if b, err := os.ReadFile(transcriptFile(quilDir, paneID)); err == nil && len(b) <= maxRecordBytes {
+			if side := parseSessionRecord(string(b)); side.ID == rec.ID {
+				rec.TranscriptPath = side.TranscriptPath
+			}
+		}
+	}
 	return rec, nil
 }
 
@@ -164,8 +184,10 @@ func RemovePersistedSession(quilDir, paneID string) error {
 	if err := validatePaneID(paneID); err != nil {
 		return err
 	}
-	if err := os.Remove(sessionIDFile(quilDir, paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, path := range []string{sessionIDFile(quilDir, paneID), transcriptFile(quilDir, paneID)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -206,18 +228,20 @@ func writeSessionFile(env HookEnv, sessionID, transcriptPath string) error {
 	return nil
 }
 
-// completeSessionRecord adds the rollout path to a record that has none: codex
-// can start a session before its rollout exists, and SessionStart then carries
-// no path. A record of another session, or one with a path, is left alone.
-func completeSessionRecord(env HookEnv, sessionID, transcriptPath string) {
-	if sessionID == "" || transcriptPath == "" {
+// recordTranscriptPath stores the rollout path for a record that has none:
+// codex can start a session before its rollout exists, and SessionStart then
+// carries no path. It never touches the record itself.
+func recordTranscriptPath(env HookEnv, sessionID, transcriptPath string) {
+	if !IsValidSessionID(sessionID) || transcriptPath == "" || strings.ContainsAny(transcriptPath, "\r\n") {
 		return
 	}
 	rec, err := ReadPersistedSession(env.QuilDir, env.PaneID)
 	if err != nil || rec.ID != sessionID || rec.TranscriptPath != "" {
 		return
 	}
-	_ = writeSessionFile(env, sessionID, transcriptPath) // logs its own failure
+	if err := atomicWrite(transcriptFile(env.QuilDir, env.PaneID), []byte(sessionID+"\n"+transcriptPath+"\n"), 0o600); err != nil {
+		hookLog(env.QuilDir, env.PaneID, "write transcript path failed: "+err.Error())
+	}
 }
 
 // atomicWrite writes via a temp file in the same directory and a rename, so a

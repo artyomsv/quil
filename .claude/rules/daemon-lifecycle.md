@@ -721,9 +721,19 @@ id, so nothing is translated. A field added to `PaneState` must go through
 - **Order is the safety.** Stop the agent, copy, read back, compare, flush,
   publish by rename, close the pane, `saveWorkspaceNow`, and only then delete the
   session records and originals. An earlier failure keeps the pane, with the
-  reason in `SpawnError`; a failed save keeps the originals. A restore mirrors it:
-  extract, spawn, live for `archiveResumeSettle`, `saveWorkspaceNow`, delete the
-  entry. `requestSnapshot` is no substitute: it only queues a save.
+  reason in `SpawnError`; a failed save keeps the originals. A restore is:
+  extract, spawn, live for `archiveResumeSettle`, answer. `requestSnapshot` is no
+  substitute for `saveWorkspaceNow`: it only queues a save.
+- **Only the agent's own report ends an entry.** `removeWhenResumed` waits for a
+  SessionStart record of this session that is newer than the start, then flushes
+  the codex record and the workspace, then deletes. A live process proves
+  nothing. With no report the entry stays, which is safe: it cannot be opened
+  twice, and archiving the pane again replaces it.
+- **Originals go all together or not at all** (`RemoveOriginals`): moved aside,
+  then checked for another process that has one open (`openElsewhere`: `/proc`,
+  `lsof`, an exclusive open on Windows), then deleted. Codex keeps its rollout
+  open, so a codex in another terminal would write into a deleted file. "Cannot
+  tell" counts as open.
 - `workspaceSaveMu` covers "read the session, write workspace.json" for both
   `snapshot` and `saveWorkspaceNow`, so an older view cannot land last.
 - `Pane.archiving` makes restart, plugin fix and the lazy spawn refuse: a child
@@ -737,18 +747,23 @@ id, so nothing is translated. A field added to `PaneState` must go through
   `agentSessionRoot` with links resolved. `internal/archive` takes a `Place`
   (root + relative path) and does every access through `os.Root`. The manifest
   stores the relative path, so a moved `CODEX_HOME` still restores.
-- Nothing is ever replaced on a restore: `publish` hard-links into place, with an
-  exclusive create where links do not exist. A file that STARTS with the archived
+- Nothing is ever replaced on a restore: `publish` hard-links into place, or
+  renames with the no-replace flag, or fails; it never copies to the real name. A
+  failed restore leaves what it published: an agent can have opened it. The
+  directory beside the session file is an `os.Root` of its own. A file that STARTS with the archived
   content is the same session, continued, and is kept.
 - Only the FIRST resume candidate is archived. A later one is an older session.
 - Codex needs its hook record written before the spawn (`codexResumeTemplate`
-  reads nothing else); Claude resumes from `PluginState`. A codex `Stop` fills in
-  a rollout path that `SessionStart` did not have.
+  reads nothing else); Claude resumes from `PluginState`. A codex `Stop` puts
+  a rollout path that `SessionStart` did not have in `codex-<pane>.transcript`,
+  never in the record, for the reason claudehook has a sidecar.
 - The restored pane continues the old `ptyGen` (`archivedGens`): the old child's
   stream is matched by pane id and number.
 - One archive action at a time (`archiveBusy`), bounded by `archiveOpTimeout`;
   listing has its own slot, pages of `MaxArchiveList` and `archiveListTimeout`.
-  A disk call that never returns keeps its slot, on purpose.
+  A disk call that never returns loses its slot `archiveSlotGrace` after the
+  deadline (`holdArchiveSlot`), at most `maxArchiveStuck` times; so every step
+  that deletes checks its context first. A listing waits for `archiveReady`.
 
 ## Events and idle
 

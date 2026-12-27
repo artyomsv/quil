@@ -53,8 +53,16 @@ type archiveView struct {
 // question, when the daemon does not know whether the agent works.
 type archiveTarget struct {
 	dest, paneID string
+	name         string
 	ahead        int // commits not pushed, for the warning
 	stopUnknown  bool
+}
+
+// archiveTabRequest is the tab request a restore recorded. It is kept beside
+// the dialog's state, because the answer can come after the dialog closed.
+type archiveTabRequest struct {
+	key   string
+	token pendingSwitch
 }
 
 type archiveListMsg struct {
@@ -176,7 +184,7 @@ func (m Model) openArchivePaneConfirm() (tea.Model, tea.Cmd) {
 	m.confirmKind = confirmKindArchivePane
 	m.confirmID = pane.ID
 	m.confirmName = paneDisplayName(pane)
-	m.archiveTarget = archiveTarget{dest: m.rightsDest(), paneID: pane.ID}
+	m.archiveTarget = archiveTarget{dest: m.rightsDest(), paneID: pane.ID, name: m.confirmName}
 	if pane.GitUpstream {
 		m.archiveTarget.ahead = pane.GitAhead
 	}
@@ -199,7 +207,7 @@ func (m Model) sendArchivePane() (tea.Model, tea.Cmd) {
 // renderArchivePaneConfirm is the confirm's text.
 func (m Model) renderArchivePaneConfirm(b *strings.Builder) {
 	b.WriteString("  " + dialogNormal.Render(fmt.Sprintf("Archive pane %q?",
-		truncateToWidth(sanitizeRemoteText(m.confirmName), confirmDetailCap))))
+		truncateToWidth(sanitizeRemoteText(m.archiveTarget.name), confirmDetailCap))))
 	b.WriteString("\n\n")
 	if m.archiveTarget.stopUnknown {
 		b.WriteString("  " + dialogWarn.Render("⚠ Quil cannot see whether this agent is working."))
@@ -254,16 +262,28 @@ func (m *Model) restoreArchived(id, folder string) tea.Cmd {
 	// as another client's switch, which holds the keyboard on the old pane.
 	if m.archive.projectID != "" {
 		m.recordRequestedTab(m.archive.dest, m.archive.projectID, pendingTabCreateToken, "")
+		if m.archiveTabs == nil {
+			m.archiveTabs = map[string]archiveTabRequest{}
+		}
+		key := requestedTabKey(m.archive.dest, m.archive.projectID)
+		m.archiveTabs[gen] = archiveTabRequest{key: key, token: m.requestedTab[key]}
 	}
 	return m.sendArchive(m.archive.dest, ipc.MsgArchiveRestoreReq,
 		ipc.ArchiveRestoreReqPayload{ID: id, ProjectID: m.archive.projectID, CWD: folder}, gen, archiveActTimeout)
 }
 
-// forgetArchiveTab drops the tab request of a restore that made no tab.
-func (m *Model) forgetArchiveTab() {
-	key := requestedTabKey(m.archive.dest, m.archive.projectID)
-	if m.requestedTab[key].target == pendingTabCreateToken {
-		delete(m.requestedTab, key)
+// settleArchiveTab ends the tab request of the restore gen, also when the
+// dialog is closed by now. One that made no tab must not stay: the next tab of
+// another client would pass for ours and take the user's keys. A newer request
+// for the same project is not touched.
+func (m *Model) settleArchiveTab(gen string, opened bool) {
+	req, ok := m.archiveTabs[gen]
+	if !ok {
+		return
+	}
+	delete(m.archiveTabs, gen)
+	if !opened && m.requestedTab[req.key] == req.token {
+		delete(m.requestedTab, req.key)
 	}
 }
 
@@ -308,6 +328,7 @@ func (m *Model) applyArchiveList(msg archiveListMsg) tea.Cmd {
 }
 
 func (m *Model) applyArchiveRestore(msg archiveRestoreMsg) tea.Cmd {
+	m.settleArchiveTab(msg.gen, msg.resp.Error == "")
 	if msg.gen != m.archive.actGen {
 		return nil
 	}
@@ -320,7 +341,6 @@ func (m *Model) applyArchiveRestore(msg archiveRestoreMsg) tea.Cmd {
 		m.closeArchive()
 		return tea.ClearScreen
 	}
-	m.forgetArchiveTab()
 	m.archive.notice = "Not opened: " + msg.resp.Error
 	if msg.resp.FolderMissing && m.dialog == dialogArchive {
 		m.archive.folderFor = msg.resp.ID
@@ -356,6 +376,7 @@ func (m *Model) applyArchivePane(msg archivePaneMsg) tea.Cmd {
 	case msg.resp.WorkUnknown && m.dialog == dialogNone && msg.resp.PaneID == m.archiveTarget.paneID:
 		// Only the user can say. Asked again, never assumed.
 		m.archiveTarget.stopUnknown = true
+		m.confirmName = m.archiveTarget.name
 		m.dialog, m.confirmKind, m.confirmID = dialogConfirm, confirmKindArchivePane, m.archiveTarget.paneID
 		m.resetConfirmWorktrees()
 		return tea.ClearScreen
@@ -384,11 +405,9 @@ func (m *Model) applyArchiveFailure(typ, gen, text string) tea.Cmd {
 			return m.flashCmd()
 		}
 	default:
+		m.settleArchiveTab(gen, false)
 		if gen == m.archive.actGen {
 			m.archive.actGen, m.archive.notice = "", text
-			if typ == ipc.MsgArchiveRestoreReq {
-				m.forgetArchiveTab()
-			}
 		}
 	}
 	return nil

@@ -277,3 +277,48 @@ func TestArchive_ListErrors(t *testing.T) {
 		t.Errorf("sessions %d, truncated %v, err %q", len(m.archive.sessions), m.archive.truncated, m.archive.err)
 	}
 }
+
+// The answer can come after Esc. The token must go then too, or another
+// client's next tab passes for ours and takes the user's keys.
+func TestArchive_FailedRestoreForgetsItsTabAfterTheDialogClosed(t *testing.T) {
+	key := requestedTabKey("", "proj-a")
+	for _, how := range []string{"refused", "no answer"} {
+		m, _ := archiveModel(archived("pane-00000001", "one"))
+		m, _ = archivePress(m, "enter")
+		gen := m.archive.actGen
+		m.closeArchive()
+		if how == "refused" {
+			m.applyArchiveRestore(archiveRestoreMsg{gen: gen, resp: ipc.ArchiveRestoreRespPayload{Error: "TEST"}})
+		} else {
+			m.applyArchiveFailure(ipc.MsgArchiveRestoreReq, gen, errArchiveNoAnswer)
+		}
+		if _, there := m.requestedTab[key]; there || len(m.archiveTabs) != 0 {
+			t.Errorf("%s: the tab request is still there", how)
+		}
+	}
+	// A tab the user asked for since then is another request.
+	m, _ := archiveModel(archived("pane-00000001", "one"))
+	m, _ = archivePress(m, "enter")
+	gen := m.archive.actGen
+	m.recordRequestedTab("", "proj-a", "tab-0000aaaa", "")
+	m.applyArchiveRestore(archiveRestoreMsg{gen: gen, resp: ipc.ArchiveRestoreRespPayload{Error: "TEST"}})
+	if m.requestedTab[key].target != "tab-0000aaaa" {
+		t.Error("a newer request was dropped")
+	}
+}
+
+// Another confirm between the two questions must not lend its name.
+func TestArchivePane_SecondQuestionNamesItsOwnPane(t *testing.T) {
+	m, _ := archiveModel()
+	m.dialog = dialogNone
+	mdl, _ := m.openArchivePaneConfirm()
+	mdl, _ = mdl.(Model).handleConfirmKey(keyPressFor("enter"))
+	m = mdl.(Model)
+	m.confirmName = "TEST other"
+	m.applyArchivePane(archivePaneMsg{gen: m.archivePaneGen, resp: ipc.ArchivePaneRespPayload{
+		PaneID: "pane-0000aaaa", Error: "TEST", WorkUnknown: true}})
+	out := stripANSI(m.renderConfirmDialog())
+	if !strings.Contains(out, "TEST pane") || strings.Contains(out, "TEST other") {
+		t.Errorf("the question names another pane:\n%s", out)
+	}
+}

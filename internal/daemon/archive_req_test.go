@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/artyomsv/quil/internal/claudesessions"
 	"github.com/artyomsv/quil/internal/ipc"
@@ -15,6 +16,7 @@ import (
 func TestArchiveRequests_OverIPC(t *testing.T) {
 	d, client := mcpTestDaemon(t)
 	shortenArchiveSettle(t)
+	t.Cleanup(d.archiveWatch.Wait) // the test deletes the pane that it watches
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	d.registry.Get("claude-code").Available = true
 	cwd := t.TempDir()
@@ -122,6 +124,19 @@ func TestArchiveRequests_RefusalsAreAnswered(t *testing.T) {
 		t.Error("a second listing was not refused")
 	}
 	d.archiveListing.Store(false)
+
+	// A list from before the recovery is done could miss an entry.
+	ready := make(chan struct{})
+	d.archiveReady = ready
+	time.AfterFunc(50*time.Millisecond, func() {
+		if !d.archiveListing.Load() {
+			t.Error("the listing did not wait for the recovery")
+		}
+		close(ready)
+	})
+	if got := ask(ipc.MsgArchiveListReq, ipc.MsgArchiveListResp, struct{}{}); got != "" {
+		t.Errorf("a listing after the recovery: %q", got)
+	}
 }
 
 // Two panes on one session: archiving one would take the file from the other.

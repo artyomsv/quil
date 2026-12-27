@@ -69,6 +69,8 @@ var (
 	ErrChanged = errors.New("the session file changed while it was being archived")
 	// ErrConflict: a different file already exists where a restore would write.
 	ErrConflict = errors.New("a different file already exists there")
+	// ErrInUse: another process has an original open, or that is not known.
+	ErrInUse = errors.New("another program has the session file open")
 	// ErrNotFound: no readable entry has that id.
 	ErrNotFound = errors.New("no such archived session")
 )
@@ -372,65 +374,106 @@ func Unchanged(e Entry, sources []Source) error {
 	return nil
 }
 
-// RemoveOriginals deletes the archived originals. A file that changed since it
-// was copied is kept and reported, and a directory goes only once it is empty.
-func RemoveOriginals(e Entry, sources []Source) error {
+// RemoveOriginals deletes the archived originals, all of them or none: a session
+// that another agent still has open must stay whole.
+//
+// The files are moved aside first and checked THERE. After the move nothing can
+// open one by its name, so when no process has it open either, nobody can write
+// to it any more. A file that changed, or that is open somewhere (a codex that
+// the user started in another terminal keeps its session file open), goes back
+// to its name as the same file, and that agent goes on writing to it.
+func RemoveOriginals(ctx context.Context, e Entry, sources []Source) error {
 	byName := make(map[string]File, len(e.Files))
 	for _, f := range e.Files {
 		byName[f.Name] = f
 	}
-	var errs []error
+	roots := map[string]*os.Root{}
+	defer closeRoots(roots)
+	type moved struct {
+		src   Source
+		root  *os.Root
+		aside string
+	}
+	var done []moved
+	putBack := func(cause error) error {
+		errs := []error{cause}
+		for _, m := range done {
+			if err := publish(m.root, m.src.Root, m.aside, m.src.Rel); err != nil {
+				errs = append(errs, fmt.Errorf("%s is now at %s: %w", m.src.Path(), filepath.Join(m.src.Root, m.aside), err))
+			}
+		}
+		return errors.Join(errs...)
+	}
 	for _, src := range sources {
 		f, ok := byName[src.Name]
 		if !ok {
-			errs = append(errs, fmt.Errorf("kept %s: it was not archived", src.Path()))
+			return putBack(fmt.Errorf("%s was not archived", src.Path()))
+		}
+		r := roots[src.Root]
+		if r == nil {
+			var err error
+			if r, err = os.OpenRoot(src.Root); err != nil {
+				return putBack(err)
+			}
+			roots[src.Root] = r
+		}
+		if err := ctx.Err(); err != nil {
+			return putBack(err)
+		}
+		if !unchanged(r, src.Rel, f) {
+			return putBack(fmt.Errorf("%s: %w", src.Path(), ErrChanged))
+		}
+		aside := src.Rel + ".quil-archived-" + rand.Text()
+		if err := r.Rename(src.Rel, aside); err != nil {
+			return putBack(err)
+		}
+		done = append(done, moved{src: src, root: r, aside: aside})
+	}
+	paths := make([]string, len(done))
+	for i, m := range done {
+		paths[i] = filepath.Join(m.src.Root, m.aside)
+	}
+	if held, err := openElsewhereFn(ctx, paths); err != nil {
+		return putBack(fmt.Errorf("%w (%w)", ErrInUse, err))
+	} else if held {
+		return putBack(ErrInUse)
+	}
+	for _, m := range done {
+		if !unchanged(m.root, m.aside, byName[m.src.Name]) {
+			return putBack(fmt.Errorf("%s: %w", m.src.Path(), ErrChanged))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return putBack(err)
+	}
+	var errs []error
+	for _, m := range done {
+		if err := m.root.Remove(m.aside); err != nil {
+			errs = append(errs, err)
 			continue
 		}
-		if err := removeOriginal(src, f); err != nil {
-			errs = append(errs, fmt.Errorf("kept %s: %w", src.Path(), err))
+		if rel, ok := strings.CutPrefix(m.src.Name, sidecarPrefix); ok {
+			// Every level from the file up to the sidecar directory itself.
+			// Remove fails on a directory that still holds something.
+			d := filepath.Dir(m.src.Rel)
+			for range strings.Count(rel, "/") + 1 {
+				if m.root.Remove(d) != nil {
+					break
+				}
+				d = filepath.Dir(d)
+			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// removeOriginal moves the file aside first and checks it THERE, so an agent
-// that appends by name between the check and the delete starts a new file
-// instead of writing into one that is about to go. What remains is a process
-// that already holds the file open; the daemon stops its own agent first.
-func removeOriginal(src Source, f File) error {
-	r, err := os.OpenRoot(src.Root)
-	if err != nil {
-		return err
+// openElsewhereFn is a seam for tests.
+var openElsewhereFn = openElsewhere
+
+func closeRoots(roots map[string]*os.Root) {
+	for _, r := range roots {
+		r.Close()
 	}
-	defer r.Close()
-	if !unchanged(r, src.Rel, f) {
-		return ErrChanged
-	}
-	aside := src.Rel + ".quil-archived-" + rand.Text()
-	if err := r.Rename(src.Rel, aside); err != nil {
-		return err
-	}
-	if !unchanged(r, aside, f) {
-		if err := publish(context.Background(), r, aside, src.Rel); err != nil {
-			return fmt.Errorf("it changed and is now at %s: %w", filepath.Join(src.Root, aside), err)
-		}
-		return ErrChanged
-	}
-	if err := r.Remove(aside); err != nil {
-		return err
-	}
-	if rel, ok := strings.CutPrefix(src.Name, sidecarPrefix); ok {
-		// Every level from the file up to the sidecar directory itself. Remove
-		// fails on a directory that still holds something.
-		d := filepath.Dir(src.Rel)
-		for range strings.Count(rel, "/") + 1 {
-			if r.Remove(d) != nil {
-				break
-			}
-			d = filepath.Dir(d)
-		}
-	}
-	return nil
 }
 
 // List returns up to limit readable entries from offset on, newest first,
@@ -486,7 +529,10 @@ func (s *Store) Get(id string) (Entry, error) {
 
 // Remove deletes one entry. The rename first means a half-deleted entry is
 // never listed.
-func (s *Store) Remove(id string) error {
+func (s *Store) Remove(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !entryIDRe.MatchString(id) {
 		return ErrNotFound
 	}
@@ -500,92 +546,134 @@ func (s *Store) Remove(id string) error {
 }
 
 // Extract writes the entry's files back: the session file at transcript, its
-// directory beside it, and the input history at history.
+// directory beside it, and the input history at history. When it returns nil,
+// every file and every new directory name is on the disk.
 //
 // A file already there that starts with the archived content is kept: it is the
 // same session, restored before and maybe continued since. Any other file is
 // ErrConflict and is never replaced, not even one that appears during the copy.
-// A failure removes what this call wrote. The entry stays in the archive; the
+//
+// A failure leaves the files already written. Another agent can have opened one
+// by then, and the next try keeps them. The entry stays in the archive; the
 // caller removes it once the session is open.
-func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place) (err error) {
+func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place) error {
 	roots := map[string]*os.Root{}
-	defer func() {
-		for _, r := range roots {
-			r.Close()
+	defer closeRoots(roots)
+	open := func(dir string) (*os.Root, error) {
+		if r := roots[dir]; r != nil {
+			return r, nil
 		}
-	}()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		r, err := os.OpenRoot(dir)
+		if err == nil {
+			roots[dir] = r
+		}
+		return r, err
+	}
+	agent, err := open(transcript.Root)
+	if err != nil {
+		return err
+	}
 	type job struct {
-		f    File
-		root *os.Root
-		dst  Place
+		f     File
+		root  *os.Root
+		dir   string // the path of root
+		rel   string
+		there bool
 	}
 	var jobs []job
 	for _, f := range e.Files {
-		dst, err := target(f.Name, transcript, history)
-		if err != nil {
+		if err := checkName(f.Name); err != nil {
 			return err
 		}
-		r := roots[dst.Root]
-		if r == nil {
-			if err := os.MkdirAll(dst.Root, 0o700); err != nil {
+		j := job{f: f, root: agent, dir: transcript.Root, rel: transcript.Rel}
+		switch f.Name {
+		case TranscriptName:
+		case HistoryName:
+			if j.root, err = open(history.Root); err != nil {
 				return err
 			}
-			if r, err = os.OpenRoot(dst.Root); err != nil {
-				return err
+			j.dir, j.rel = history.Root, history.Rel
+		default:
+			// The directory beside the session file is a root of its own, so a
+			// link in it cannot lead into another session's files.
+			dir := sidecarDir(transcript.Rel)
+			if dir == "" {
+				return fmt.Errorf("session file %q has no .jsonl name", transcript.Rel)
 			}
-			roots[dst.Root] = r
-		}
-		there, err := holds(ctx, r, dst.Rel, f)
-		if err != nil {
-			return fmt.Errorf("%s: %w", dst.Path(), err)
-		}
-		if !there {
-			jobs = append(jobs, job{f: f, root: r, dst: dst})
-		}
-	}
-	var written []job
-	defer func() {
-		if err == nil {
-			return
-		}
-		for _, w := range written {
-			if there, herr := holds(context.Background(), w.root, w.dst.Rel, w.f); there && herr == nil {
-				if fi, serr := w.root.Lstat(w.dst.Rel); serr == nil && fi.Size() == w.f.Size {
-					_ = w.root.Remove(w.dst.Rel)
+			key := filepath.Join(transcript.Root, dir)
+			if roots[key] == nil {
+				if roots[key], err = openPlainDir(agent, dir); err != nil {
+					delete(roots, key)
+					return err
 				}
 			}
+			j.root, j.dir = roots[key], key
+			j.rel = filepath.FromSlash(strings.TrimPrefix(f.Name, sidecarPrefix))
 		}
-	}()
+		if j.there, err = holds(ctx, j.root, j.rel, f); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Join(j.dir, j.rel), err)
+		}
+		jobs = append(jobs, j)
+	}
 	for _, j := range jobs {
-		src := filepath.Join(s.root, e.ID, filesDir, filepath.FromSlash(j.f.Name))
-		wrote, err := extractFile(ctx, src, j.root, j.dst.Rel, j.f)
-		if err != nil {
-			return fmt.Errorf("%s: %w", j.dst.Path(), err)
+		if j.there {
+			continue
 		}
-		if wrote {
-			written = append(written, j)
+		src := filepath.Join(s.root, e.ID, filesDir, filepath.FromSlash(j.f.Name))
+		if err := extractFile(ctx, src, j.root, j.dir, j.rel, j.f); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Join(j.dir, j.rel), err)
+		}
+	}
+	// The caller deletes the archive next, so the names must be on the disk.
+	// Those of files that were already there too: an earlier try can have been
+	// killed before this point.
+	synced := map[string]bool{}
+	for _, j := range jobs {
+		if err := syncUp(filepath.Join(j.dir, filepath.Dir(j.rel)), synced); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// target is where a stored file goes.
-func target(name string, transcript, history Place) (Place, error) {
-	if err := checkName(name); err != nil {
-		return Place{}, err
+// openPlainDir opens the directory rel below r, and makes it when it is not
+// there. A link in its place is refused.
+func openPlainDir(r *os.Root, rel string) (*os.Root, error) {
+	if err := r.MkdirAll(rel, 0o700); err != nil {
+		return nil, err
 	}
-	switch name {
-	case TranscriptName:
-		return transcript, nil
-	case HistoryName:
-		return history, nil
+	named, err := r.Lstat(rel)
+	if err != nil {
+		return nil, err
 	}
-	dir := sidecarDir(transcript.Rel)
-	if dir == "" {
-		return Place{}, fmt.Errorf("session file %q has no .jsonl name", transcript.Rel)
+	if !named.IsDir() {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(r.Name(), rel), ErrConflict)
 	}
-	rel := strings.TrimPrefix(name, sidecarPrefix)
-	return Place{Root: transcript.Root, Rel: filepath.Join(dir, filepath.FromSlash(rel))}, nil
+	sub, err := r.OpenRoot(rel)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := sub.Stat("."); err != nil || !os.SameFile(named, fi) {
+		sub.Close()
+		return nil, fmt.Errorf("%s: %w", filepath.Join(r.Name(), rel), ErrConflict)
+	}
+	return sub, nil
+}
+
+// syncUp flushes dir and every directory above it, because any of them can be
+// new. One that this account cannot open or write holds no name of ours.
+func syncUp(dir string, synced map[string]bool) error {
+	for !synced[dir] {
+		if err := syncDir(dir); err != nil && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+			return err
+		}
+		synced[dir] = true
+		dir = filepath.Dir(dir)
+	}
+	return nil
 }
 
 // holds reports whether rel is a regular file that starts with f's content.
@@ -617,100 +705,76 @@ func holds(ctx context.Context, r *os.Root, rel string, f File) (bool, error) {
 }
 
 // extractFile copies src to a temporary name beside rel and publishes it, so an
-// agent never sees half a session file. wrote is false when the same content
-// appeared there first.
-func extractFile(ctx context.Context, src string, r *os.Root, rel string, f File) (wrote bool, err error) {
+// agent never sees half a session file. The same content that appeared there
+// first is success.
+func extractFile(ctx context.Context, src string, r *os.Root, dir, rel string, f File) error {
 	in, err := os.Open(src)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer in.Close()
-	dir := filepath.Dir(rel)
-	if dir != "." {
-		if err := r.MkdirAll(dir, 0o700); err != nil {
-			return false, err
+	if parent := filepath.Dir(rel); parent != "." {
+		if err := r.MkdirAll(parent, 0o700); err != nil {
+			return err
 		}
 	}
 	tmp := rel + ".quil-restore-" + rand.Text() + ".tmp"
 	out, err := r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer r.Remove(tmp) // this call's own file; already gone after a publish
 	size, sum, err := copyTo(ctx, in, out)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if size != f.Size || sum != f.SHA256 {
-		return false, fmt.Errorf("archived file %s is damaged", f.Name)
+		return fmt.Errorf("archived file %s is damaged", f.Name)
 	}
-	if err := publish(ctx, r, tmp, rel); errors.Is(err, ErrConflict) {
+	if err := publish(r, dir, tmp, rel); errors.Is(err, ErrConflict) {
 		_, err = holds(ctx, r, rel, f)
-		return false, err
+		return err
 	} else if err != nil {
-		return false, err
+		return err
 	}
-	// The caller deletes the archive next, so the new names must be on disk.
-	for ; ; dir = filepath.Dir(dir) {
-		d, err := r.Open(dir)
-		if err != nil {
-			return true, err
-		}
-		err = syncOpenDir(d)
-		d.Close()
-		if err != nil || dir == "." {
-			return true, err
-		}
-	}
+	return nil
 }
 
-// publish gives the complete file from the name to, and fails with ErrConflict
-// when to exists. A rename would replace it without a word on Unix.
-func publish(ctx context.Context, r *os.Root, from, to string) error {
+// publish gives the complete file from the name to, in the same directory, and
+// fails with ErrConflict when to exists. An ordinary rename would replace it
+// without a word on Unix. A disk that has neither hard links nor a rename that
+// refuses to replace is an error: a copy could be cut off halfway, under the
+// real name. dir is the path r was opened at.
+func publish(r *os.Root, dir, from, to string) error {
 	err := r.Link(from, to)
 	if err == nil {
 		_ = r.Remove(from)
 		return nil
 	}
-	if errors.Is(err, fs.ErrExist) {
-		return ErrConflict
+	if !errors.Is(err, fs.ErrExist) {
+		err = renameNoReplace(r, dir, from, to)
 	}
-	return publishCopy(ctx, r, from, to)
-}
-
-// publishCopy is publish without hard links (exFAT, some network shares): an
-// exclusive create has the same guarantee, and only a crash can leave it half
-// written.
-func publishCopy(ctx context.Context, r *os.Root, from, to string) error {
-	in, err := r.Open(from)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := r.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) {
 		return ErrConflict
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("this disk cannot place a file safely: %w", err)
 	}
-	if _, _, err := copyTo(ctx, in, out); err != nil {
-		_ = r.Remove(to)
-		return err
-	}
-	_ = r.Remove(from)
 	return nil
 }
 
 // Recover removes what a crash left behind. A leftover "-old" is a complete
 // previous entry whose replacement never landed, so it is put back instead.
 // Never call it while a Put runs: that one's own "-old" looks the same.
-func (s *Store) Recover() {
+func (s *Store) Recover(ctx context.Context) {
 	des, err := os.ReadDir(s.root)
 	if err != nil {
 		return
 	}
 	for _, de := range des {
+		if ctx.Err() != nil {
+			return
+		}
 		if !strings.HasPrefix(de.Name(), tempPrefix) {
 			continue
 		}

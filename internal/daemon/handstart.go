@@ -491,6 +491,7 @@ func paneSessionRecordNames(paneID string) []string {
 		paneID + ".settings.json",
 		"opencode-" + paneID + ".id",
 		"codex-" + paneID + ".id",
+		"codex-" + paneID + ".transcript",
 	}
 }
 

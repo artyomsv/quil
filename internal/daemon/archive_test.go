@@ -58,6 +58,11 @@ func newArchiveFixture(t *testing.T, agent string) *archiveFixture {
 		return s
 	}
 	t.Cleanup(func() {
+		// removeWhenResumed ends with its pane.
+		if f.pane != nil {
+			_ = f.d.session.DestroyPane(f.pane.ID)
+		}
+		f.d.archiveWatch.Wait()
 		newSessionFn = prev
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -107,7 +112,9 @@ func shortenArchiveSettle(t *testing.T) {
 	t.Helper()
 	prev := archiveResumeSettle
 	archiveResumeSettle = 30 * time.Millisecond
-	t.Cleanup(func() { archiveResumeSettle = prev })
+	prevPoll := archiveConfirmPoll
+	archiveConfirmPoll = 5 * time.Millisecond
+	t.Cleanup(func() { archiveResumeSettle, archiveConfirmPoll = prev, prevPoll })
 }
 
 func (f *archiveFixture) archive() error {
@@ -117,6 +124,36 @@ func (f *archiveFixture) archive() error {
 
 func (f *archiveFixture) restore(cwd string) (string, error) {
 	return f.d.restoreArchived(context.Background(), ipc.ArchiveRestoreReqPayload{ID: f.pane.ID, CWD: cwd})
+}
+
+// agentReports does what the agent's SessionStart hook does.
+func (f *archiveFixture) agentReports(t *testing.T, session string) {
+	t.Helper()
+	id := f.pane.ID
+	if f.pane.Type == "codex" {
+		if err := codexhook.WritePersistedSession(config.QuilDir(), id, session, f.transcript); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	path := filepath.Join(config.SessionsDir(), id+".id")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(session+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *archiveFixture) entryGoes() bool {
+	end := time.Now().Add(5 * time.Second)
+	for time.Now().Before(end) {
+		if len(f.listed()) == 0 {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 func (f *archiveFixture) listed() []ipc.ArchivedSession {
@@ -179,8 +216,15 @@ func TestArchive_RoundTrip(t *testing.T) {
 			if n, _ := persist.LoadNotes(config.NotesDir(), id); n != "TEST note" {
 				t.Errorf("note = %q", n)
 			}
-			if list := f.listed(); len(list) != 0 {
-				t.Errorf("the entry is still listed: %+v", list)
+			// A running process is no proof; only the agent's own report is.
+			f.agentReports(t, "00000000-0000-4000-8000-00000000aaaa")
+			time.Sleep(50 * time.Millisecond)
+			if len(f.listed()) != 1 {
+				t.Fatal("the entry went before the agent opened the session")
+			}
+			f.agentReports(t, archiveTestSession)
+			if !f.entryGoes() {
+				t.Error("the entry is still listed after the agent opened the session")
 			}
 		})
 	}
@@ -511,6 +555,10 @@ func TestArchive_WorkspaceIsOnDiskBeforeAnythingIsDeleted(t *testing.T) {
 	if _, err := f.restore(""); err != nil {
 		t.Fatal(err)
 	}
+	f.agentReports(t, archiveTestSession)
+	if !f.entryGoes() {
+		t.Fatal("the entry stays")
+	}
 	if !saved() {
 		t.Error("the entry is gone and the saved workspace has no pane")
 	}
@@ -532,8 +580,9 @@ func TestArchive_UnsavedWorkspaceKeepsBothCopies(t *testing.T) {
 	if _, err := f.restore(""); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.listed()) != 1 {
-		t.Error("the entry was deleted before the pane was saved")
+	err = f.d.removeRestored(context.Background(), f.d.session.Pane(f.pane.ID), archive.Entry{ID: f.pane.ID, Agent: "claude-code"})
+	if err == nil || len(f.listed()) != 1 {
+		t.Errorf("the entry was deleted before the pane was saved: %v", err)
 	}
 }
 
@@ -597,5 +646,77 @@ func TestRestoreArchived_RefusesASessionThatIsOpen(t *testing.T) {
 	}
 	if len(f.listed()) != 1 {
 		t.Error("the entry is gone")
+	}
+}
+
+// Without its record on the disk a codex pane starts a new session after a
+// power cut, so no record means no delete.
+func TestRemoveRestored_CodexNeedsItsRecord(t *testing.T) {
+	f := newArchiveFixture(t, "codex")
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.restore(""); err != nil {
+		t.Fatal(err)
+	}
+	pane, e := f.d.session.Pane(f.pane.ID), archive.Entry{ID: f.pane.ID, Agent: "codex"}
+	if err := codexhook.RemovePersistedSession(config.QuilDir(), f.pane.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.removeRestored(context.Background(), pane, e); err == nil || len(f.listed()) != 1 {
+		t.Errorf("err = %v, %d entries", err, len(f.listed()))
+	}
+	if err := f.d.removeRestored(context.Background(), f.pane, e); err == nil {
+		t.Error("the entry of another pane was deleted")
+	}
+}
+
+func TestEntryRel_OlderEntryHasOnlyTheFullPath(t *testing.T) {
+	root := t.TempDir()
+	in := filepath.Join("TEST", "s.jsonl")
+	if got := entryRel(archive.Entry{Transcript: filepath.Join(root, in)}, root); got != in {
+		t.Errorf("rel = %q, want %q", got, in)
+	}
+	if got := entryRel(archive.Entry{Transcript: filepath.Join(filepath.Dir(root), "s.jsonl")}, root); got != "" {
+		t.Errorf("a file outside the root gave %q", got)
+	}
+	if got := entryRel(archive.Entry{Rel: "TEST/s.jsonl", Transcript: "/elsewhere"}, root); got != in {
+		t.Errorf("rel = %q, want the stored one", got)
+	}
+}
+
+// A disk call that never returns must not close the archive for good, and dead
+// calls must not pile up without end.
+func TestHoldArchiveSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
+	d := newTestDaemon(t)
+	prev := archiveSlotGrace
+	archiveSlotGrace = time.Millisecond
+	t.Cleanup(func() { archiveSlotGrace = prev })
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	var releases []func()
+	for range maxArchiveStuck {
+		if !d.archiveBusy.CompareAndSwap(false, true) {
+			t.Fatal("the slot is taken")
+		}
+		releases = append(releases, d.holdArchiveSlot(ended, &d.archiveBusy))
+		if !waitUntilTrue(t, func() bool { return !d.archiveBusy.Load() }, 5*time.Second) {
+			t.Fatal("the slot did not come back")
+		}
+	}
+	if d.runArchiveOp(func(context.Context) {}) {
+		t.Error("another action ran beside the maximum of stuck ones")
+	}
+	d.archiveBusy.Store(true) // a new owner
+	releases[0]()
+	if !d.archiveBusy.Load() {
+		t.Error("a stuck call that returned took the slot from its new owner")
+	}
+	d.archiveBusy.Store(false)
+	for _, release := range releases[1:] {
+		release()
+	}
+	if n := d.archiveStuck.Load(); n != 0 {
+		t.Errorf("stuck = %d after all returned", n)
 	}
 }

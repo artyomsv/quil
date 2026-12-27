@@ -762,11 +762,12 @@ type Model struct {
 	// agentWT is the Worktrees… view (agentwt_dialog.go).
 	agentWT        agentWTView
 	archive        archiveView
-	archivePaneGen string           // the archive_pane_req in flight, "" when none
-	archiveTarget  archiveTarget    // the pane the archive confirm is about
-	upgradeQueue   []upgradePrompt  // hosts waiting to be ASKED about provisioning; see enqueueUpgradePrompt
-	devMode        bool             // true when QUIL_HOME is set
-	pluginRegistry *plugin.Registry // plugin registry (shared with daemon)
+	archivePaneGen string                       // the archive_pane_req in flight, "" when none
+	archiveTarget  archiveTarget                // the pane the archive confirm is about
+	archiveTabs    map[string]archiveTabRequest // by restore generation
+	upgradeQueue   []upgradePrompt              // hosts waiting to be ASKED about provisioning; see enqueueUpgradePrompt
+	devMode        bool                         // true when QUIL_HOME is set
+	pluginRegistry *plugin.Registry             // plugin registry (shared with daemon)
 	// destAvail records what each REMOTE daemon said about its OWN registry,
 	// keyed by destination. Absent means "that machine has not answered for
 	// itself" and falls back to the local registry's own detection — see

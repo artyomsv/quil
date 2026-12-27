@@ -101,6 +101,10 @@ func TestRunHook_Stop_CompletesARecordWithoutAPath(t *testing.T) {
 		run(t, env, `{"hook_event_name":"Stop","session_id":"`+id+`","transcript_path":"`+transcript+`"}`, 2)
 	}
 	run(t, env, `{"hook_event_name":"SessionStart","session_id":"`+sid+`","transcript_path":null}`, 1)
+	record, err := os.ReadFile(sessionIDFile(dir, "pane-abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	stop("00000000-0000-4000-8000-00000000aaaa", "/TEST/other.jsonl")
 	if got := path(); got != "" {
 		t.Errorf("another session's path was taken: %q", got)
@@ -109,6 +113,22 @@ func TestRunHook_Stop_CompletesARecordWithoutAPath(t *testing.T) {
 	stop(sid, "/TEST/two.jsonl")
 	if got := path(); got != "/TEST/one.jsonl" {
 		t.Errorf("path = %q", got)
+	}
+	// Only SessionStart may write the record: a late Stop could put an old id
+	// back.
+	if now, err := os.ReadFile(sessionIDFile(dir, "pane-abc")); err != nil || string(now) != string(record) {
+		t.Errorf("Stop rewrote the record: %q, %v", now, err)
+	}
+	const next = "00000000-0000-4000-8000-00000000bbbb"
+	run(t, env, `{"hook_event_name":"SessionStart","session_id":"`+next+`","transcript_path":null}`, 3)
+	if rec, err := ReadPersistedSession(dir, "pane-abc"); err != nil || rec.ID != next || rec.TranscriptPath != "" {
+		t.Errorf("the next session = %+v, %v", rec, err)
+	}
+	if err := RemovePersistedSession(dir, "pane-abc"); err != nil {
+		t.Fatal(err)
+	}
+	if des, _ := os.ReadDir(filepath.Join(dir, "sessions")); len(des) != 0 {
+		t.Errorf("left behind: %v", des)
 	}
 }
 

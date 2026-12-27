@@ -761,9 +761,10 @@ id, so nothing is translated. A field added to `PaneState` must go through
   stream is matched by pane id and number.
 - One archive action at a time (`archiveBusy`), bounded by `archiveOpTimeout`;
   listing has its own slot, pages of `MaxArchiveList` and `archiveListTimeout`.
-  A disk call that never returns loses its slot `archiveSlotGrace` after the
-  deadline (`holdArchiveSlot`), at most `maxArchiveStuck` times; so every step
-  that deletes checks its context first. A listing waits for `archiveReady`.
+  In a disk call that never returns, a LISTING loses its slot `archiveSlotGrace`
+  after the deadline (`holdListingSlot`), at most `maxArchiveStuck` times. A
+  CHANGE keeps its slot until the call returns: a late rename beside a second
+  writer could take away a newer entry, the only copy. A listing waits for `archiveReady`.
 
 ## Terminal queries (`queries.go`)
 

@@ -207,8 +207,8 @@ type Daemon struct {
 	// restore, delete); archiveListing is the one for reading its list.
 	archiveBusy    atomic.Bool
 	archiveListing atomic.Bool
-	// archiveStuck counts actions and listings that outlived their deadline in
-	// a disk call and gave their slot back. archiveReady closes when a crash's
+	// archiveStuck counts listings that outlived their deadline in a disk call
+	// and gave their slot back. archiveReady closes when a crash's
 	// leftovers are put right; nil in a daemon that was not started.
 	// archiveWatch counts removeWhenResumed.
 	archiveStuck atomic.Int32

@@ -685,9 +685,9 @@ func TestEntryRel_OlderEntryHasOnlyTheFullPath(t *testing.T) {
 	}
 }
 
-// A disk call that never returns must not close the archive for good, and dead
+// A disk call that never returns must not close the list for good, and dead
 // calls must not pile up without end.
-func TestHoldArchiveSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
+func TestHoldListingSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
 	d := newTestDaemon(t)
 	prev := archiveSlotGrace
 	archiveSlotGrace = time.Millisecond
@@ -696,27 +696,46 @@ func TestHoldArchiveSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
 	cancel()
 	var releases []func()
 	for range maxArchiveStuck {
-		if !d.archiveBusy.CompareAndSwap(false, true) {
+		if !d.archiveListing.CompareAndSwap(false, true) {
 			t.Fatal("the slot is taken")
 		}
-		releases = append(releases, d.holdArchiveSlot(ended, &d.archiveBusy))
-		if !waitUntilTrue(t, func() bool { return !d.archiveBusy.Load() }, 5*time.Second) {
+		releases = append(releases, d.holdListingSlot(ended))
+		if !waitUntilTrue(t, func() bool { return !d.archiveListing.Load() }, 5*time.Second) {
 			t.Fatal("the slot did not come back")
 		}
 	}
-	if d.runArchiveOp(func(context.Context) {}) {
-		t.Error("another action ran beside the maximum of stuck ones")
-	}
-	d.archiveBusy.Store(true) // a new owner
+	d.archiveListing.Store(true) // a new owner
 	releases[0]()
-	if !d.archiveBusy.Load() {
+	if !d.archiveListing.Load() {
 		t.Error("a stuck call that returned took the slot from its new owner")
 	}
-	d.archiveBusy.Store(false)
+	d.archiveListing.Store(false)
 	for _, release := range releases[1:] {
 		release()
 	}
 	if n := d.archiveStuck.Load(); n != 0 {
 		t.Errorf("stuck = %d after all returned", n)
+	}
+}
+
+// A change that hangs past its deadline can still complete later. A second one
+// beside it could lose the newer entry.
+func TestRunArchiveOp_KeepsTheSlotPastTheDeadline(t *testing.T) {
+	d := newTestDaemon(t)
+	prev := archiveOpTimeout
+	archiveOpTimeout = time.Millisecond
+	t.Cleanup(func() { archiveOpTimeout = prev })
+	gate, ended := make(chan struct{}), make(chan struct{})
+	if !d.runArchiveOp(func(ctx context.Context) { <-ctx.Done(); close(ended); <-gate }) {
+		t.Fatal("the action was refused")
+	}
+	<-ended
+	if d.runArchiveOp(func(context.Context) {}) {
+		t.Error("a second writer ran beside one that can still change the archive")
+	}
+	close(gate)
+	waitCreateWorkers(t, d)
+	if d.archiveBusy.Load() {
+		t.Error("the slot is still taken after the action returned")
 	}
 }

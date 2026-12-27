@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/artyomsv/quil/internal/archive"
@@ -44,9 +43,8 @@ const (
 var (
 	// archiveOpTimeout bounds one change of the archive, archiveListTimeout one
 	// listing. Both also end with the daemon. A disk call that never returns
-	// cannot be cancelled, so archiveSlotGrace after the deadline the slot is
-	// given back without it. When the call does return, the action finds its
-	// context ended before it deletes anything.
+	// cannot be cancelled. A listing gives its slot back without it, after
+	// archiveSlotGrace. A change keeps its slot until the call returns.
 	archiveOpTimeout   = 10 * time.Minute
 	archiveListTimeout = 5 * time.Second
 	archiveSlotGrace   = 5 * time.Second
@@ -57,7 +55,7 @@ var (
 	archiveConfirmPoll = time.Second
 )
 
-// maxArchiveStuck bounds the goroutines parked in dead disk calls.
+// maxArchiveStuck bounds the listings parked in dead disk calls.
 const maxArchiveStuck = 3
 
 // archiveStopTimeout bounds the wait for a stopped agent. Close has no
@@ -68,23 +66,27 @@ func (d *Daemon) archiveStore() *archive.Store { return archive.NewStore(config.
 
 // runArchiveOp runs f on a worker while it holds the daemon's one slot for
 // changing the archive, or reports false when the slot is taken.
+//
+// The slot is held until f returns, also past the deadline. A rename that hangs
+// on a dead disk can still complete later, and beside a second writer it could
+// then take away a newer entry of the same pane: the only copy of a session.
 func (d *Daemon) runArchiveOp(f func(context.Context)) bool {
-	if d.archiveStuck.Load() >= maxArchiveStuck || !d.archiveBusy.CompareAndSwap(false, true) {
+	if !d.archiveBusy.CompareAndSwap(false, true) {
 		return false
 	}
 	d.goCreateWorker(func() {
+		defer d.archiveBusy.Store(false)
 		ctx, cancel := d.archiveContext(archiveOpTimeout)
 		defer cancel()
-		defer d.holdArchiveSlot(ctx, &d.archiveBusy)()
 		f(ctx)
 	})
 	return true
 }
 
-// holdArchiveSlot returns the release of a slot already taken. When the work
-// outlives ctx by archiveSlotGrace the slot is released without it, and the
-// work counts as stuck until it returns.
-func (d *Daemon) holdArchiveSlot(ctx context.Context, slot *atomic.Bool) (release func()) {
+// holdListingSlot returns the release of the listing slot, already taken. When
+// the listing outlives ctx by archiveSlotGrace the slot is released without it,
+// and it counts as stuck until it returns. Only for reading.
+func (d *Daemon) holdListingSlot(ctx context.Context) (release func()) {
 	var mu sync.Mutex
 	finished, abandoned := false, false
 	done := make(chan struct{})
@@ -105,8 +107,8 @@ func (d *Daemon) holdArchiveSlot(ctx context.Context, slot *atomic.Bool) (releas
 			if !finished {
 				abandoned = true
 				d.archiveStuck.Add(1)
-				slot.Store(false)
-				log.Printf("archive: a disk call does not return; its slot is free again")
+				d.archiveListing.Store(false)
+				log.Printf("archive: a listing hangs in a disk call; its slot is free again")
 			}
 		}
 	}()
@@ -118,7 +120,7 @@ func (d *Daemon) holdArchiveSlot(ctx context.Context, slot *atomic.Bool) (releas
 		if abandoned {
 			d.archiveStuck.Add(-1)
 		} else {
-			slot.Store(false)
+			d.archiveListing.Store(false)
 		}
 	}
 }
@@ -274,7 +276,7 @@ func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown boo
 		return "Archived. The workspace was not saved, so the original session file is kept.", nil
 	}
 	if err := ctx.Err(); err != nil {
-		// The slot can be free by now, and the session open again.
+		// Out of time: keep more rather than less.
 		log.Printf("archive pane %s: %v; the original files are kept", paneID, err)
 		return "Archived. The original session file is kept.", nil
 	}
@@ -620,7 +622,7 @@ func (d *Daemon) handleArchiveListReq(conn *ipc.Conn, msg *ipc.Message) {
 		ctx, cancel := d.archiveContext(archiveListTimeout)
 		defer cancel()
 		done := make(chan ipc.ArchiveListRespPayload, 1)
-		release := d.holdArchiveSlot(ctx, &d.archiveListing)
+		release := d.holdListingSlot(ctx)
 		go func() {
 			var resp ipc.ArchiveListRespPayload
 			// Released ahead of the answer: the client asks for the next page

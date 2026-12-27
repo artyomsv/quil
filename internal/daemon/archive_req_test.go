@@ -124,6 +124,11 @@ func TestArchiveRequests_RefusalsAreAnswered(t *testing.T) {
 		t.Error("a second listing was not refused")
 	}
 	d.archiveListing.Store(false)
+	d.archiveStuck.Store(maxArchiveStuck)
+	if got := ask(ipc.MsgArchiveListReq, ipc.MsgArchiveListResp, struct{}{}); got == "" {
+		t.Error("a listing ran beside the maximum of stuck ones")
+	}
+	d.archiveStuck.Store(0)
 
 	// A list from before the recovery is done could miss an entry.
 	ready := make(chan struct{})

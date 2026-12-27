@@ -34,9 +34,11 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/artyomsv/quil/internal/fsync"
@@ -476,6 +478,9 @@ func RemoveOriginals(ctx context.Context, e Entry, sources []Source) error {
 		}
 		aside := src.Rel + ".quil-archived-" + rand.Text()
 		if err := r.Rename(src.Rel, aside); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, sharingViolation) {
+				err = fmt.Errorf("%w (%w)", ErrInUse, err)
+			}
 			return putBack(err)
 		}
 		done = append(done, moved{src: src, root: r, aside: aside})
@@ -517,6 +522,10 @@ func RemoveOriginals(ctx context.Context, e Entry, sources []Source) error {
 	}
 	return errors.Join(errs...)
 }
+
+// sharingViolation is how Windows refuses to rename a file that another program
+// has open. The number means something else on other systems.
+const sharingViolation = syscall.Errno(32)
 
 // openElsewhereFn is a seam for tests.
 var openElsewhereFn = openElsewhere

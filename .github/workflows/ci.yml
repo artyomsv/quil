@@ -176,6 +176,18 @@ jobs:
   # PR editing the same anchor line made the second of two parallel PRs conflict
   # with the first as soon as it merged. Git has no conflict concept for two
   # distinct ADDED paths.
+  # These two packages decide whether the only other copy of a session may be
+  # deleted, and their Windows half is system calls that Linux cannot run.
+  windows-archive:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
+        with:
+          go-version: '1.25'
+      - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/...
+
   changelog:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

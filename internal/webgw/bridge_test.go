@@ -376,7 +376,7 @@ func TestBridge_ControlQueueOverflowClosesTooSlow(t *testing.T) {
 	_, d := startBridgeAt(t, lim, time.Now, p)
 	for i := 0; i < 5; i++ {
 		m, _ := ipc.NewMessage(ipc.MsgWorkspaceState, struct{}{})
-		d.in <- m
+		d.feed(m) // the bridge can close the fake before the last one
 	}
 	waitFor(t, "close 4002", func() bool { return p.closeCode() == CloseTooSlow })
 	waitFor(t, "detach", func() bool {

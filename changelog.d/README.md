@@ -103,6 +103,14 @@ adds those. Write the same prose you would have written in `CHANGELOG.md`:
 A fragment may hold several bullets, and one PR may add several fragments — including
 more than one of the same type. Within a section they are concatenated in filename order.
 
+## Contributors
+
+Do not write your name in the fragment. At release time
+`scripts/changelog-contributors.sh` finds the pull request that added each fragment and
+lists its author under `### Contributors` in `CHANGELOG.md`. The release notes are copied
+from there, except for a release with only `none-*` fragments, which gets GitHub's
+generated notes. The repository owner and bots are left out.
+
 ## Nothing user-facing?
 
 Say so explicitly. Add a `none-<slug>.md` fragment — its contents are ignored, and if it

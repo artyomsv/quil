@@ -59,6 +59,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write  # commit + tag version bump
+      pull-requests: read  # changelog-contributors.sh looks up PR authors
     # Skip release commits to prevent infinite loop
     if: "!startsWith(github.event.head_commit.message, 'chore(release):')"
     outputs:
@@ -300,8 +301,19 @@ jobs:
         if: steps.bump.outputs.skip != 'true' && inputs.publish_tag == ''
         env:
           VERSION: ${{ steps.bump.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "$VERSION" > VERSION
+
+          # Outside contributors, for the `### Contributors` section. Must run
+          # before the promoter, which deletes the fragments it reads. A
+          # failure or a hang only costs the credit, never the release.
+          CHANGELOG_CONTRIBUTORS_FILE=$(mktemp)
+          export CHANGELOG_CONTRIBUTORS_FILE
+          if ! timeout 60 sh scripts/changelog-contributors.sh > "$CHANGELOG_CONTRIBUTORS_FILE"; then
+            echo "::warning::Could not list the contributors of v${VERSION}. Add a Contributors section by hand if someone outside contributed."
+            : > "$CHANGELOG_CONTRIBUTORS_FILE"
+          fi
 
           # Collect changelog.d/*.md into a new version section below the
           # [Unreleased] anchor, then delete the consumed fragments. The

@@ -33,6 +33,8 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must name the repository as owner/r
 # Seconds. Overridable for scripts/test-changelog-contributors.sh.
 LOOKUP_TIMEOUT="${CONTRIBUTORS_LOOKUP_TIMEOUT:-10}"
 BUDGET="${CONTRIBUTORS_BUDGET:-45}"
+# Taken before the git work, which counts against the same 60 seconds.
+started=$(date +%s)
 
 warn() {
   printf '::warning::changelog contributors: %s\n' "$1" >&2
@@ -61,7 +63,6 @@ done < "$work/fragments"
 # One lookup per commit: a squash-merged pull request adds all its fragments in one.
 awk '!seen[$1]++' "$work/added" > "$work/commits"
 
-started=$(date +%s)
 : > "$work/pulls"
 while read -r sha path; do
   if [ $(($(date +%s) - started)) -ge "$BUDGET" ]; then

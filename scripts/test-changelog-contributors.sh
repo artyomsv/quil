@@ -46,7 +46,15 @@ fi
 [ "$3" = --jq ] || exit 1
 jq -r "$4" "$FAKE_ANSWERS/$sha"
 EOF
-chmod +x "$WORK/bin/gh"
+# git, with a delay on `git log` while $SLOW_GIT_LOG is set.
+REAL_GIT=$(command -v git)
+export REAL_GIT
+cat > "$WORK/bin/git" <<'EOF'
+#!/bin/sh
+if [ "$1" = log ] && [ -n "${SLOW_GIT_LOG:-}" ]; then sleep "$SLOW_GIT_LOG"; fi
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x "$WORK/bin/gh" "$WORK/bin/git"
 PATH="$WORK/bin:$PATH"
 export PATH
 
@@ -188,6 +196,16 @@ unset CONTRIBUTORS_BUDGET
 grep -q '^::warning::.*out of time' "$CASE/err" || fail 'case 12: no warning'
 [ ! -e "$FAKE_ANSWERS/calls" ] || fail 'case 12: a lookup started after the budget was spent'
 ok '12 no lookup starts once the budget is spent, and the script still succeeds'
+
+setup slow_history
+merged fixed-a.md helper User 9
+SLOW_GIT_LOG=3
+CONTRIBUTORS_BUDGET=2
+export SLOW_GIT_LOG CONTRIBUTORS_BUDGET
+assert_output 'case 13' ''
+unset SLOW_GIT_LOG CONTRIBUTORS_BUDGET
+[ ! -e "$FAKE_ANSWERS/calls" ] || fail 'case 13: time spent in git did not count against the budget'
+ok '13 time spent reading the git history counts against the budget'
 
 cd "$WORK"
 printf '\nPASS: %s changelog-contributors checks\n' "$PASSED"

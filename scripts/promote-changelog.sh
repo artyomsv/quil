@@ -568,7 +568,7 @@ promote() {
   if [ -n "$CONTRIBUTORS" ] && [ -s "$CONTRIBUTORS" ]; then
     # Read first, on its own: a failed read inside a pipeline is not seen, and
     # would leave a heading with nothing under it.
-    if names=$(cat "$CONTRIBUTORS"); then
+    if names=$(cat < "$CONTRIBUTORS"); then
       names=$(printf '%s\n' "$names" | tr -d '\r' | trim_blank_lines)
       [ -z "$names" ] || printf '\n### Contributors\n%s\n' "$names" >> "$body"
     else

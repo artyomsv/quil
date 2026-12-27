@@ -217,7 +217,7 @@ func TestArchive_RoundTrip(t *testing.T) {
 				t.Errorf("note = %q", n)
 			}
 			// A running process is no proof; only the agent's own report is.
-			f.agentReports(t, "00000000-0000-4000-8000-00000000aaaa")
+			f.agentReports(t, "00000000-0000-4000-8000-00000000cccc")
 			time.Sleep(50 * time.Millisecond)
 			if len(f.listed()) != 1 {
 				t.Fatal("the entry went before the agent opened the session")

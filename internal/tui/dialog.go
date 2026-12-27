@@ -4327,6 +4327,7 @@ func (m *Model) nextBrowseCandidate() tea.Cmd {
 func (m *Model) applyBrowseResponse(resp ipc.BrowseDirRespPayload, gen string) tea.Cmd {
 	switch m.applyBrowseDir(resp, gen) {
 	case browseFailed:
+		m.dropBrowseAhead()
 		return m.advanceBrowseCandidates(resp.Path)
 	case browseFilled:
 		m.browseCandidates = nil // a candidate answered; the chain is done

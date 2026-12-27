@@ -212,5 +212,6 @@ func (m *Model) applyBrowseTimeout(path, child, gen string) tea.Cmd {
 	}
 	m.browse.pending = false
 	m.browse.err = "directory listing timed out"
+	m.dropBrowseAhead()
 	return nil
 }

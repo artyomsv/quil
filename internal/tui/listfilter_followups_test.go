@@ -2,11 +2,14 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/artyomsv/quil/internal/clipboard"
 	"github.com/artyomsv/quil/internal/config"
+	"github.com/artyomsv/quil/internal/ipc"
 )
 
 // lfPaste delivers a terminal paste through Update and returns the new Model.
@@ -54,7 +57,13 @@ func TestPaste_ListNotFiltering_StartsTheFilter(t *testing.T) {
 	m.listFilterOwner = m.listFilterScope()
 
 	// An empty paste is how a terminal reports an image on the clipboard.
-	m = lfPaste(t, m, "")
+	// Handed back, it would return a command that reads the clipboard and
+	// pastes into the pane later, so the command is what must be checked.
+	next, cmd := m.Update(tea.PasteMsg{Content: ""})
+	m = next.(Model)
+	if cmd != nil {
+		t.Error("an empty paste returned a command; it must not start a clipboard read")
+	}
 	lfNoPaneInput(t, m)
 	if m.listFilter != (listFilter{}) {
 		t.Errorf("filter = %+v after an empty paste, want it not started", m.listFilter)
@@ -269,7 +278,162 @@ func TestPaste_SidebarFollowsTheKeys(t *testing.T) {
 		t.Errorf("spent = %v, filter = %+v; want the paste left to the rename", spent, m.listFilter)
 	}
 	m.renamingPane = false
+	// A filter already being typed does not change who has the keys.
+	filtering := m
+	filtering.listFilter = listFilter{typing: true, query: "y"}
+	filtering.renamingPane = true
+	if spent, _ := filtering.pasteIntoListFilter("x"); spent || filtering.listFilter.query != "y" {
+		t.Errorf("spent = %v, filter = %+v; want the paste left to the rename", spent, filtering.listFilter)
+	}
 	if spent, _ := m.pasteIntoListFilter("x"); !spent || m.listFilter.query != "x" {
 		t.Errorf("spent = %v, filter = %+v; want the paste in the filter", spent, m.listFilter)
+	}
+}
+
+// "../" is the parent even when a folder's name starts with two dots.
+func TestDirBrowseFilter_DotDotIsNeverAName(t *testing.T) {
+	for name, m := range lfBrowseDialogs(t) {
+		t.Run(name, func(t *testing.T) {
+			m.cwdBrowseEntries = []string{"..", "..cache", "repos"}
+			typed := lfPress(t, lfType(t, m, ".."), "down", "/")
+			if typed.browse.path != "/home" || typed.browse.child != "" {
+				t.Errorf("typed with ..cache highlighted: browse = %+v, want a request for /home", typed.browse)
+			}
+
+			// A Unix root: no parent, no ".." row.
+			m.cwdBrowseDir, m.cwdBrowseParent = "/", ""
+			m.cwdBrowseEntries = []string{"..cache", "etc"}
+			if got := lfPress(t, lfType(t, m, ".."), "/"); got.browse.pending || got.listFilter.query != "" {
+				t.Errorf("typed at the root: browse = %+v, filter = %+v; want to stay", got.browse, got.listFilter)
+			}
+			if got := lfPasteDir(t, m, "../"); got.browse.pending {
+				t.Errorf("pasted at the root: browse = %+v, want no request", got.browse)
+			}
+			if got := lfPasteDir(t, m, "../etc/"); got.browse.path != "/" || got.browse.child != "etc" {
+				t.Errorf("pasted ../etc/ at the root: browse = %+v, want child etc of /", got.browse)
+			}
+		})
+	}
+}
+
+// A path that is too long is refused: a cut one names a different folder.
+func TestDirBrowsePaste_TooLongIsRefused(t *testing.T) {
+	m := lfPasteDir(t, lfBrowseDialogs(t)["project"], "repos/"+strings.Repeat("a/", pastedPathCap))
+	if m.browse.pending || m.listFilter != (listFilter{}) {
+		t.Errorf("browse = %+v, filter = %+v; want nothing changed", m.browse, m.listFilter)
+	}
+	if !strings.Contains(stripANSI(m.renderDialog()), "pasted path is too long") {
+		t.Error("the dialog does not say why nothing happened")
+	}
+	if m = lfPasteDir(t, m, "rep"); m.cwdInputError != "" {
+		t.Errorf("error %q stayed after a good paste", m.cwdInputError)
+	}
+}
+
+// A paste while a listing is on its way changes neither the request nor the
+// filter.
+func TestDirBrowsePaste_PendingIsDropped(t *testing.T) {
+	for _, text := range []string{"/srv/work", "src/", "src"} {
+		m := lfPress(t, lfType(t, lfBrowseDialogs(t)["project"], "rep"), "/")
+		request, filter := m.browse, m.listFilter
+		m = lfPasteDir(t, m, text)
+		if m.browse != request || m.listFilter != filter {
+			t.Errorf("paste %q: browse = %+v, filter = %+v; want both unchanged", text, m.browse, m.listFilter)
+		}
+	}
+}
+
+// A pasted name is looked up as it is, and drawn without its control runes.
+func TestDirBrowsePaste_KeepsATabInAName(t *testing.T) {
+	m := lfBrowseDialogs(t)["project"]
+	m.cwdBrowseEntries = []string{"..", "my\tfolder", "myfolder"}
+	if got := lfPasteDir(t, m, "my\tfolder/src/"); got.browse.child != "my\tfolder" {
+		t.Errorf("child = %q, want the name with its tab", got.browse.child)
+	}
+	f := listFilter{typing: true, query: "a\tb"}
+	if strings.Contains(f.line(40), "\t") || strings.Contains(filterNotFound(f.query, 40), "\t") {
+		t.Error("a tab from the query is drawn")
+	}
+}
+
+// A lone space is text: it joins what is typed before and after it.
+func TestDirBrowsePaste_LoneSpaceIsKept(t *testing.T) {
+	m := lfPasteDir(t, lfType(t, lfBrowseDialogs(t)["project"], "my"), " ")
+	if m = lfPress(t, m, "f"); m.listFilter.query != "my f" {
+		t.Errorf("query = %q, want %q", m.listFilter.query, "my f")
+	}
+}
+
+// The rest of a path is dropped when its next folder does not open, by error
+// and by timeout, so the next paste starts clean.
+func TestDirBrowsePaste_FailedLevelDropsTheRest(t *testing.T) {
+	fail := map[string]func(m *Model){
+		"error": func(m *Model) {
+			m.applyBrowseResponse(ipc.BrowseDirRespPayload{
+				Path: m.browse.path, Child: m.browse.child, Error: "permission denied",
+			}, m.browse.gen)
+		},
+		"timeout": func(m *Model) { m.applyBrowseTimeout(m.browse.path, m.browse.child, m.browse.gen) },
+	}
+	for name, f := range fail {
+		t.Run(name, func(t *testing.T) {
+			m := lfPasteDir(t, lfBrowseDialogs(t)["project"], "repos/src/")
+			f(&m)
+			if m.browse.pending || m.listFilter.query != "" {
+				t.Fatalf("browse = %+v, filter = %+v; want no request and an empty query", m.browse, m.listFilter)
+			}
+			if m = lfPasteDir(t, m, "Documents/"); m.browse.child != "Documents" {
+				t.Errorf("child = %q, want Documents", m.browse.child)
+			}
+		})
+	}
+}
+
+// The browser's own Ctrl+V follows the same rule a terminal paste does.
+func TestDirBrowseCtrlV_RelativePathWalks(t *testing.T) {
+	clipboardReadText = func() (string, error) { return "repos/quil", nil }
+	t.Cleanup(func() { clipboardReadText = clipboard.Read })
+	for name, m := range lfBrowseDialogs(t) {
+		t.Run(name, func(t *testing.T) {
+			next, _ := m.handleDialogKey(tea.KeyPressMsg{Code: 'v', Mod: tea.ModCtrl})
+			got := next.(Model)
+			if got.browse.path != "/home/u" || got.browse.child != "repos" {
+				t.Errorf("browse = %+v, want child repos of /home/u", got.browse)
+			}
+			if got.listFilter.query != "quil" {
+				t.Errorf("query = %q, want quil left for the next level", got.listFilter.query)
+			}
+		})
+	}
+}
+
+// A list still being scanned takes no paste, and the paste is not handed back.
+func TestPaste_ScanningLists_DropThePaste(t *testing.T) {
+	kube := lfKubeModel(t)
+	kube.kubeScan.phase = kubeScanning
+	session := lfSessionModel(t)
+	session.sessionState = sessionScanning
+	for name, m := range map[string]Model{"kube": kube, "session": session} {
+		if m.listFilterScope() == "" {
+			t.Fatalf("%s: fixture: the list does not have the keyboard", name)
+		}
+		if spent, _ := m.pasteIntoListFilter("deploy"); !spent || m.listFilter != (listFilter{}) {
+			t.Errorf("%s: spent = %v, filter = %+v; want it dropped", name, spent, m.listFilter)
+		}
+	}
+}
+
+// A filter typed during the kube scan must not leave the cursor on the hidden
+// Default context row when the contexts arrive.
+func TestKubeFilter_ScanLandsUnderAFilter(t *testing.T) {
+	m := lfKubeModel(t)
+	m.kubeContexts = nil
+	m.kubeScan = kubeScanState{gen: "g1", phase: kubeScanning}
+	m = lfType(t, m, "west")
+	m.applyKubeContexts(ipc.KubeCtxRespPayload{Contexts: []ipc.KubeContextInfo{
+		{Name: "dev-east"}, {Name: "prod-west"},
+	}}, "g1")
+	if m.kubeCursor != 2 {
+		t.Errorf("kubeCursor = %d, want 2 (prod-west)", m.kubeCursor)
 	}
 }

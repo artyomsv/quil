@@ -22,7 +22,10 @@ type listFilter struct {
 	// typing is true after "/" until Esc, Shift+Enter or a pick: printable
 	// keys edit the query instead of acting on the list.
 	typing bool
-	// query holds printable runes only, at most listFilterCap of them.
+	// query holds printable runes only, at most listFilterCap of them. The one
+	// exception is a relative path pasted into the directory browser, which is
+	// kept as pasted up to pastedPathCap — so everything that draws the query
+	// strips it first (line, filterNotFound).
 	query string
 }
 
@@ -157,7 +160,7 @@ func (f listFilter) line(w int) string {
 	if !f.engaged() {
 		return ""
 	}
-	s := "/ " + f.query
+	s := "/ " + sanitizePaletteQuery(f.query)
 	if f.typing {
 		s += "│"
 	}
@@ -167,7 +170,7 @@ func (f listFilter) line(w int) string {
 // filterNotFound is the row a list shows in place of its rows when the query
 // matches nothing.
 func filterNotFound(query string, w int) string {
-	return truncateToWidth(`"`+query+`" not found`, w)
+	return truncateToWidth(`"`+sanitizePaletteQuery(query)+`" not found`, w)
 }
 
 // filterRank scores text against query, ignoring case: 2 for a prefix match,

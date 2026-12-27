@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -66,8 +67,8 @@ func (m Model) dirBrowseScope() string {
 
 // browseView is the directory listing as the filter leaves it: source indices
 // into cwdBrowseEntries. ".." is not a folder anyone searches for, so it is
-// hidden while a query is set — unless the query IS "..", which is how a typed
-// or pasted "../" goes up.
+// hidden while a query is set — unless the query IS "..", so that Enter can
+// take it.
 func (m Model) browseView() []int {
 	entries := m.cwdBrowseEntries
 	q := m.filterQueryFor(m.dirBrowseScope())
@@ -171,6 +172,13 @@ func (m *Model) dirBrowseFilterKey(msg tea.KeyPressMsg, ops dirBrowseOps) (bool,
 			m.snapBrowseCursor(true)
 			return true, nil
 		}
+		if m.listFilter.query == ".." {
+			// The parent, whatever row is highlighted: a folder named "..cache"
+			// matches the query too, and a filesystem root has no ".." row.
+			m.listFilter.query = ""
+			m.snapBrowseCursor(true)
+			return true, ops.up(m)
+		}
 		if m.listFilter.query == "" || posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
 			return true, nil
 		}
@@ -208,6 +216,17 @@ func (m *Model) dirBrowseTypeAhead() tea.Cmd {
 			m.listFilter.query = rest // "a//b" and "./a" name the same level
 			continue
 		}
+		if head == ".." {
+			// Never looked up by name; see dirBrowseFilterKey.
+			m.listFilter.query = rest
+			if cmd := ops.up(m); cmd != nil {
+				return cmd
+			}
+			// No request was needed: above a drive is the drive list, shown at
+			// once, and above "/" is "/" itself. No listing will land to
+			// continue the walk, so continue here.
+			continue
+		}
 		m.listFilter.query = head
 		m.snapBrowseCursor(true)
 		if posInView(m.browseView(), m.cwdBrowseCursor) < 0 {
@@ -215,17 +234,27 @@ func (m *Model) dirBrowseTypeAhead() tea.Cmd {
 		}
 		entry := m.cwdBrowseEntries[m.cwdBrowseCursor]
 		m.listFilter.query = rest
-		if cmd := m.dirBrowseDescend(entry, ops); cmd != nil {
-			return cmd
-		}
-		// No request was needed: going up from a drive shows the drive list at
-		// once. No listing will land to continue the walk, so continue here.
+		return m.dirBrowseDescend(entry, ops)
 	}
 }
 
+// dropBrowseAhead forgets the text meant for a folder that could not be
+// opened. The listing on screen is still the previous one, and the text left
+// in the query would be matched, or walked, against the wrong level.
+//
+// Not while the pre-fill chain still has candidates: the dialog is then only
+// looking for its opening folder, and the text is for whichever one answers.
+func (m *Model) dropBrowseAhead() {
+	if m.listFilter.query == "" || len(m.browseCandidates) > 0 {
+		return
+	}
+	m.listFilter.query = ""
+	m.snapBrowseCursor(false)
+}
+
 // pastedPathCap bounds a pasted relative path, in runes. Larger than
-// listFilterCap because the walk takes a level off it per listing: cutting it
-// at the cap of a typed filter would walk to a different folder.
+// listFilterCap because the walk takes a level off it per listing. A longer
+// path is refused, never cut: a cut path names a different folder.
 const pastedPathCap = 1024
 
 // isRootedPath reports whether a pasted path says where it starts: "/", "\",
@@ -251,16 +280,23 @@ func isRootedPath(p string) bool {
 // relative path walks from the folder on screen, one level at a time. Sent as
 // a jump, the daemon would resolve it against its OWN working directory, which
 // is a folder nobody is looking at.
+//
+// Dropped while a listing is on its way: a jump would race the request in
+// flight (the daemon lists one directory at a time and refuses the second),
+// and a relative path would be matched against the previous level.
 func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
-	path := sanitizePastedPath(text)
-	if path == "" {
+	if m.browse.pending {
 		return nil
 	}
+	m.cwdInputError = ""
+	path := sanitizePastedPath(text)
 	if isRootedPath(path) {
 		m.listFilter.reset()
 		return ops.to(m, path, "", "")
 	}
-	rel := strings.ReplaceAll(sanitizePaletteQuery(path), `\`, "/")
+	// Not reduced to printable runes: that would look up a different name than
+	// the one pasted. The filter line does it when it draws the query.
+	rel := strings.ReplaceAll(path, `\`, "/")
 	if rel == ".." || strings.HasSuffix(rel, "/..") {
 		rel += "/" // the last ".." is a step to take, not a name to look for
 	}
@@ -272,16 +308,13 @@ func (m *Model) dirBrowsePaste(text string, ops dirBrowseOps) tea.Cmd {
 		}
 		return nil
 	}
-	m.listFilter.typing = true
-	m.listFilter.query += rel
-	if r := []rune(m.listFilter.query); len(r) > pastedPathCap {
-		m.listFilter.query = string(r[:pastedPathCap])
-	}
-	if m.browse.pending {
-		// The rows on screen are the previous level. The walk starts when the
-		// listing lands.
+	query := m.listFilter.query + rel
+	if utf8.RuneCountInString(query) > pastedPathCap {
+		m.cwdInputError = "pasted path is too long"
 		return nil
 	}
+	m.listFilter.typing = true
+	m.listFilter.query = query
 	return m.dirBrowseTypeAhead()
 }
 

@@ -180,13 +180,13 @@ func (m *Model) pasteIntoListFilter(text string) (bool, tea.Cmd) {
 	if scope == "" {
 		return false, nil
 	}
-	if !m.listFilter.typing {
-		if scope == scopeSidebar && m.sidebarYieldsKeys() {
-			return false, nil
-		}
-		if !m.listFilterReady(scope) {
-			return true, nil
-		}
+	// Also while its filter is typed: an overlay can open over a sidebar that
+	// is being filtered, and the keys go to the overlay from then on.
+	if scope == scopeSidebar && m.sidebarYieldsKeys() {
+		return false, nil
+	}
+	if !m.listFilter.typing && !m.listFilterReady(scope) {
+		return true, nil
 	}
 	if ops, ok := m.dirBrowseOpsForScope(); ok {
 		return true, m.dirBrowsePaste(text, ops)
@@ -211,10 +211,11 @@ func (m *Model) startFilterWith(text string) bool {
 	return true
 }
 
-// listFilterReady reports whether "/" would start a filter in the list named
-// by scope right now. It mirrors the conditions the key handlers put in front
-// of filterKey: a list that is loading or in error has nothing to narrow, and
-// the session detail panel covers its list.
+// listFilterReady reports whether a paste may start a filter in the list named
+// by scope right now. A list that is loading or in error has nothing to
+// narrow, and a filter would hide the line that says so. The session detail
+// panel covers its list. The directory browser has its own check
+// (dirBrowsePaste), because it refuses a paste while typing too.
 func (m Model) listFilterReady(scope string) bool {
 	switch scope {
 	case scopeHistory:
@@ -224,7 +225,13 @@ func (m Model) listFilterReady(scope string) bool {
 	case scopeProcesses:
 		return m.proc.resp != nil
 	case scopeSetupSession:
+		switch m.sessionState {
+		case sessionScanning, sessionScanFailed, sessionScanTimedOut:
+			return false
+		}
 		return !m.sessionDetail.open
+	case scopeSetupKube:
+		return m.kubeScan.phase != kubeScanning && m.kubeScan.phase != kubeScanFailed
 	}
 	return true
 }

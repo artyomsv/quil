@@ -124,6 +124,18 @@ func TestRunHook_Stop_CompletesARecordWithoutAPath(t *testing.T) {
 	if rec, err := ReadPersistedSession(dir, "pane-abc"); err != nil || rec.ID != next || rec.TranscriptPath != "" {
 		t.Errorf("the next session = %+v, %v", rec, err)
 	}
+	// A Stop of the old session that was held up can still write its sidecar.
+	// The path of the current session must stay.
+	stop(next, "/TEST/next.jsonl")
+	if err := atomicWrite(transcriptFile(dir, "pane-abc", sid), []byte(sid+"\n/TEST/late.jsonl\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := ReadPersistedSession(dir, "pane-abc"); err != nil || rec.TranscriptPath != "/TEST/next.jsonl" {
+		t.Errorf("after a late Stop = %+v, %v", rec, err)
+	}
+	if n := TranscriptNames(dir, "pane-abc"); len(n) != 2 {
+		t.Errorf("sidecars = %v, want both sessions", n)
+	}
 	if err := RemovePersistedSession(dir, "pane-abc"); err != nil {
 		t.Fatal(err)
 	}

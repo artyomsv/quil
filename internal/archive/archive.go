@@ -34,11 +34,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/artyomsv/quil/internal/fsync"
 )
 
 const (
@@ -69,8 +71,12 @@ var (
 	ErrChanged = errors.New("the session file changed while it was being archived")
 	// ErrConflict: a different file already exists where a restore would write.
 	ErrConflict = errors.New("a different file already exists there")
+	// ErrMissing: a restored file went away while the others were written.
+	ErrMissing = errors.New("the file was removed during the restore; try again")
 	// ErrInUse: another process has an original open, or that is not known.
 	ErrInUse = errors.New("another program has the session file open")
+	// ErrStale: the id names a newer entry than the caller means.
+	ErrStale = errors.New("this session was archived again since the list was read; press r to read it again")
 	// ErrNotFound: no readable entry has that id.
 	ErrNotFound = errors.New("no such archived session")
 )
@@ -87,8 +93,11 @@ type File struct {
 
 // Entry is the manifest.
 type Entry struct {
-	Version   int    `json:"version"`
-	ID        string `json:"id"`
+	Version int    `json:"version"`
+	ID      string `json:"id"`
+	// Rev is new for every Put. The id is the pane's and comes back when the
+	// pane is archived again; see Revision.
+	Rev       string `json:"rev"`
 	Agent     string `json:"agent"`
 	SessionID string `json:"session_id"`
 	// Transcript is the absolute path the session file was archived from, for
@@ -114,6 +123,16 @@ type Entry struct {
 type Summary struct {
 	Entry
 	Bytes int64
+}
+
+// Revision names this one archiving of the pane. A request that a person
+// confirmed on a list must carry it, or it could hit a newer entry with the
+// same id. An entry from before Rev existed is told apart by its time.
+func (e Entry) Revision() string {
+	if e.Rev != "" {
+		return e.Rev
+	}
+	return strconv.FormatInt(e.Archived.UnixNano(), 10)
 }
 
 // Size is the total size of the stored files.
@@ -221,7 +240,20 @@ func sidecarDir(transcript string) string {
 }
 
 // Store is an archive on the local disk.
-type Store struct{ root string }
+type Store struct {
+	root string
+	// Commit, when set, is called once per change: after all long reads and
+	// copies, which only touch temporary names, and before the first step that
+	// others can see. An error stops the change there.
+	Commit func() error
+}
+
+func (s *Store) commit(ctx context.Context) error {
+	if s.Commit != nil {
+		return s.Commit()
+	}
+	return ctx.Err()
+}
 
 // NewStore returns the archive rooted at dir. The directory is created by the
 // first Put.
@@ -238,14 +270,13 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return Entry{}, err
 	}
-	s.Recover(ctx)
 	tmp, err := os.MkdirTemp(s.root, tempPrefix+e.ID+"-")
 	if err != nil {
 		return Entry{}, err
 	}
 	defer os.RemoveAll(tmp) // a no-op once the directory was renamed away
 
-	e.Version = FormatVersion
+	e.Version, e.Rev = FormatVersion, rand.Text()
 	e.Files = nil
 	for _, src := range sources {
 		f, err := storeFile(ctx, tmp, src)
@@ -274,6 +305,9 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	if err := Unchanged(e, sources); err != nil {
 		return Entry{}, err
 	}
+	if err := s.commit(ctx); err != nil {
+		return Entry{}, err
+	}
 
 	final := filepath.Join(s.root, e.ID)
 	old := ""
@@ -285,7 +319,7 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	}
 	err = os.Rename(tmp, final)
 	if err == nil {
-		if err = errors.Join(syncDir(s.root), syncDir(filepath.Dir(s.root))); err != nil {
+		if err = errors.Join(fsync.Dir(s.root), fsync.Dir(filepath.Dir(s.root))); err != nil {
 			_ = os.Rename(final, tmp)
 		}
 	}
@@ -527,14 +561,19 @@ func (s *Store) Get(id string) (Entry, error) {
 	return e, err
 }
 
-// Remove deletes one entry. The rename first means a half-deleted entry is
-// never listed.
-func (s *Store) Remove(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
+// Remove deletes the entry id when it still has the revision rev, and fails
+// with ErrStale when it is a newer one. The rename first means a half-deleted
+// entry is never listed.
+func (s *Store) Remove(ctx context.Context, id, rev string) error {
+	e, err := s.Get(id)
+	if err != nil {
 		return err
 	}
-	if !entryIDRe.MatchString(id) {
-		return ErrNotFound
+	if e.Revision() != rev {
+		return ErrStale
+	}
+	if err := s.commit(ctx); err != nil {
+		return err
 	}
 	gone := filepath.Join(s.root, fmt.Sprintf("%s%s-%d-del", tempPrefix, id, time.Now().UnixNano()))
 	if err := os.Rename(filepath.Join(s.root, id), gone); errors.Is(err, fs.ErrNotExist) {
@@ -553,7 +592,8 @@ func (s *Store) Remove(ctx context.Context, id string) error {
 // same session, restored before and maybe continued since. Any other file is
 // ErrConflict and is never replaced, not even one that appears during the copy.
 //
-// A failure leaves the files already written. Another agent can have opened one
+// All files are copied under temporary names first, and placed after that. A
+// failure leaves the files already placed. Another agent can have opened one
 // by then, and the next try keeps them. The entry stays in the archive; the
 // caller removes it once the session is open.
 func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place) error {
@@ -582,6 +622,7 @@ func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place)
 		dir   string // the path of root
 		rel   string
 		there bool
+		tmp   string // the finished copy, when the file is not there
 	}
 	var jobs []job
 	for _, f := range e.Files {
@@ -618,13 +659,47 @@ func (s *Store) Extract(ctx context.Context, e Entry, transcript, history Place)
 		}
 		jobs = append(jobs, j)
 	}
-	for _, j := range jobs {
+	defer func() {
+		for _, j := range jobs {
+			if j.tmp != "" {
+				_ = j.root.Remove(j.tmp) // already gone when it was placed
+			}
+		}
+	}()
+	for i := range jobs {
+		j := &jobs[i]
 		if j.there {
 			continue
 		}
 		src := filepath.Join(s.root, e.ID, filesDir, filepath.FromSlash(j.f.Name))
-		if err := extractFile(ctx, src, j.root, j.dir, j.rel, j.f); err != nil {
+		if j.tmp, err = stageFile(ctx, src, j.root, j.rel, j.f); err != nil {
 			return fmt.Errorf("%s: %w", filepath.Join(j.dir, j.rel), err)
+		}
+	}
+	if err := s.commit(ctx); err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if j.there {
+			continue
+		}
+		err := publish(j.root, j.dir, j.tmp, j.rel)
+		if errors.Is(err, ErrConflict) {
+			// The same content that appeared there first is success.
+			var same bool
+			if same, err = holds(ctx, j.root, j.rel, j.f); err == nil && !same {
+				err = ErrMissing
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", filepath.Join(j.dir, j.rel), err)
+		}
+	}
+	// A file found at the start can be gone by now, and the archive is about
+	// to be the only copy of it. The next try puts it back.
+	for _, j := range jobs {
+		if fi, err := j.root.Lstat(j.rel); err != nil || !fi.Mode().IsRegular() || fi.Size() < j.f.Size {
+			return fmt.Errorf("%s: %w", filepath.Join(j.dir, j.rel), ErrMissing)
 		}
 	}
 	// The caller deletes the archive next, so the names must be on the disk.
@@ -667,7 +742,7 @@ func openPlainDir(r *os.Root, rel string) (*os.Root, error) {
 // new. One that this account cannot open or write holds no name of ours.
 func syncUp(dir string, synced map[string]bool) error {
 	for !synced[dir] {
-		if err := syncDir(dir); err != nil && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+		if err := fsync.Dir(dir); err != nil && !errors.Is(err, fs.ErrPermission) && !errors.Is(err, syscall.EROFS) {
 			return err
 		}
 		synced[dir] = true
@@ -704,40 +779,33 @@ func holds(ctx context.Context, r *os.Root, rel string, f File) (bool, error) {
 	return true, nil
 }
 
-// extractFile copies src to a temporary name beside rel and publishes it, so an
-// agent never sees half a session file. The same content that appeared there
-// first is success.
-func extractFile(ctx context.Context, src string, r *os.Root, dir, rel string, f File) error {
+// stageFile copies src to a temporary name beside rel and checks the copy, so
+// an agent never sees half a session file.
+func stageFile(ctx context.Context, src string, r *os.Root, rel string, f File) (tmp string, err error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	if parent := filepath.Dir(rel); parent != "." {
 		if err := r.MkdirAll(parent, 0o700); err != nil {
-			return err
+			return "", err
 		}
 	}
-	tmp := rel + ".quil-restore-" + rand.Text() + ".tmp"
+	tmp = rel + ".quil-restore-" + rand.Text() + ".tmp"
 	out, err := r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer r.Remove(tmp) // this call's own file; already gone after a publish
 	size, sum, err := copyTo(ctx, in, out)
+	if err == nil && (size != f.Size || sum != f.SHA256) {
+		err = fmt.Errorf("archived file %s is damaged", f.Name)
+	}
 	if err != nil {
-		return err
+		_ = r.Remove(tmp)
+		return "", err
 	}
-	if size != f.Size || sum != f.SHA256 {
-		return fmt.Errorf("archived file %s is damaged", f.Name)
-	}
-	if err := publish(r, dir, tmp, rel); errors.Is(err, ErrConflict) {
-		_, err = holds(ctx, r, rel, f)
-		return err
-	} else if err != nil {
-		return err
-	}
-	return nil
+	return tmp, nil
 }
 
 // publish gives the complete file from the name to, in the same directory, and
@@ -765,8 +833,12 @@ func publish(r *os.Root, dir, from, to string) error {
 
 // Recover removes what a crash left behind. A leftover "-old" is a complete
 // previous entry whose replacement never landed, so it is put back instead.
-// Never call it while a Put runs: that one's own "-old" looks the same.
+// Call it at the start, never while a Put runs: that one's own "-old" looks the
+// same.
 func (s *Store) Recover(ctx context.Context) {
+	if s.commit(ctx) != nil {
+		return
+	}
 	des, err := os.ReadDir(s.root)
 	if err != nil {
 		return
@@ -890,28 +962,6 @@ func syncTree(dir string) error {
 		if err != nil || !de.IsDir() {
 			return err
 		}
-		return syncDir(p)
+		return fsync.Dir(p)
 	})
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return syncOpenDir(d)
-}
-
-// syncOpenDir flushes a directory's names. Windows has no such call for a
-// directory, and some network filesystems refuse it; neither is a failure.
-func syncOpenDir(d *os.File) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	err := d.Sync()
-	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) {
-		return nil
-	}
-	return err
 }

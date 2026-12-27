@@ -183,7 +183,7 @@ func TestArchiveDialog_KeysAndFilter(t *testing.T) {
 
 func TestArchiveDialog_FolderFieldEdits(t *testing.T) {
 	m, fake := archiveModel(archived("pane-00000001", "one"))
-	m.archive.folderFor, m.dialogEdit, m.dialogInput = "pane-00000001", true, "/a"
+	m.archive.folderFor, m.dialogEdit, m.dialogInput = archiveRef{id: "pane-00000001"}, true, "/a"
 	m, _ = archivePress(m, "/")
 	m, _ = archivePress(m, "d")
 	mdl, _ := m.handleArchiveKey(tea.KeyPressMsg{Code: tea.KeyBackspace})
@@ -194,7 +194,7 @@ func TestArchiveDialog_FolderFieldEdits(t *testing.T) {
 	if m, _ = archivePress(m, "enter"); !m.dialogEdit || len(fake.sent) != 0 {
 		t.Error("an empty folder was accepted")
 	}
-	if m, _ = archivePress(m, "esc"); m.dialogEdit || m.dialog != dialogArchive || m.archive.folderFor != "" {
+	if m, _ = archivePress(m, "esc"); m.dialogEdit || m.dialog != dialogArchive || m.archive.folderFor.id != "" {
 		t.Error("Esc did not go back to the list")
 	}
 }
@@ -320,5 +320,19 @@ func TestArchivePane_SecondQuestionNamesItsOwnPane(t *testing.T) {
 	out := stripANSI(m.renderConfirmDialog())
 	if !strings.Contains(out, "TEST pane") || strings.Contains(out, "TEST other") {
 		t.Errorf("the question names another pane:\n%s", out)
+	}
+}
+
+// The list can be read again between the two keys. The delete is for the row
+// the user saw, not for what now has its id.
+func TestArchiveDialog_DeleteKeepsTheRevisionTheUserSaw(t *testing.T) {
+	m, fake := archiveModel(archived("pane-00000001", "one"))
+	m, _ = archivePress(m, "d")
+	m.archive.sessions = []ipc.ArchivedSession{archived("pane-00000001", "newer")}
+	_, cmd := archivePress(m, "y")
+	runCmdNoWait(cmd)
+	var req ipc.ArchiveDeleteReqPayload
+	if !decodeSent(t, fake, ipc.MsgArchiveDeleteReq, &req) || req.Rev != "rev-one" {
+		t.Errorf("request = %+v, want the first revision", req)
 	}
 }

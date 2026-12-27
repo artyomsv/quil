@@ -132,7 +132,7 @@ func TestPaneSessionRecordNames_CoversEveryHookProducer(t *testing.T) {
 	got := paneSessionRecordNames("P")
 	want := map[string]bool{
 		"P.id": true, "P.transcript": true, "P.settings.json": true,
-		"opencode-P.id": true, "codex-P.id": true, "codex-P.transcript": true,
+		"opencode-P.id": true, "codex-P.id": true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("names = %v, want %d entries", got, len(want))

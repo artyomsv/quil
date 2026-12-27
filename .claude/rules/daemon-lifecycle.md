@@ -752,19 +752,24 @@ id, so nothing is translated. A field added to `PaneState` must go through
   failed restore leaves what it published: an agent can have opened it. The
   directory beside the session file is an `os.Root` of its own. A file that STARTS with the archived
   content is the same session, continued, and is kept.
+- **An entry's id is the pane's, so it comes back.** A restore and a delete carry
+  the `rev` of the row the user saw, and a newer entry is refused (`ErrStale`).
 - Only the FIRST resume candidate is archived. A later one is an older session.
 - Codex needs its hook record written before the spawn (`codexResumeTemplate`
   reads nothing else); Claude resumes from `PluginState`. A codex `Stop` puts
-  a rollout path that `SessionStart` did not have in `codex-<pane>.transcript`,
-  never in the record, for the reason claudehook has a sidecar.
+  a rollout path that `SessionStart` did not have in
+  `codex-<pane>.<session>.transcript`, never in the record: hooks have no lock,
+  and a late Stop of an older session must not touch the current one.
 - The restored pane continues the old `ptyGen` (`archivedGens`): the old child's
   stream is matched by pane id and number.
 - One archive action at a time (`archiveBusy`), bounded by `archiveOpTimeout`;
   listing has its own slot, pages of `MaxArchiveList` and `archiveListTimeout`.
-  In a disk call that never returns, a LISTING loses its slot `archiveSlotGrace`
-  after the deadline (`holdListingSlot`), at most `maxArchiveStuck` times. A
-  CHANGE keeps its slot until the call returns: a late rename beside a second
-  writer could take away a newer entry, the only copy. A listing waits for `archiveReady`.
+  A change does its long reads first, into temporary names, then commits
+  (`Store.Commit` → `commitArchive`), then changes what others see. Work that
+  hangs in a disk call before its commit loses the slot `archiveSlotGrace` after
+  the deadline, at most `maxArchiveStuck` times. After its commit it keeps the
+  slot until the call returns: a late rename beside a second writer could take
+  away a newer entry, the only copy. A listing waits for `archiveReady`.
 
 ## Terminal queries (`queries.go`)
 

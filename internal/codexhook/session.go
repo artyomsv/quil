@@ -63,10 +63,23 @@ func SessionFile(quilDir, paneID string) string { return sessionIDFile(quilDir, 
 // transcriptFile is the sidecar for a rollout path that came after
 // SessionStart. It is a separate file for claudehook's reason: hooks are
 // processes with no lock between them, so a late Stop that rewrote the record
-// could put back the id of a session the user already left. A lost race here
-// only leaves a sidecar that names another session, and that one is ignored.
-func transcriptFile(quilDir, paneID string) string {
-	return filepath.Join(quilDir, "sessions", "codex-"+paneID+".transcript")
+// could put back the id of a session the user already left. Its name has the
+// session too, so a late Stop cannot replace the path of the current one.
+func transcriptFile(quilDir, paneID, sessionID string) string {
+	return filepath.Join(quilDir, "sessions", "codex-"+paneID+"."+sessionID+".transcript")
+}
+
+// TranscriptNames lists the pane's sidecars, as names in the sessions
+// directory, for whoever deletes the pane's records.
+func TranscriptNames(quilDir, paneID string) []string {
+	des, _ := os.ReadDir(filepath.Join(quilDir, "sessions"))
+	var names []string
+	for _, de := range des {
+		if strings.HasPrefix(de.Name(), "codex-"+paneID+".") && strings.HasSuffix(de.Name(), ".transcript") {
+			names = append(names, de.Name())
+		}
+	}
+	return names
 }
 
 // SessionRecord is what the hook persists for a pane: the live codex session
@@ -116,8 +129,22 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	if err := validatePaneID(paneID); err != nil {
 		return SessionRecord{}, err
 	}
-	path := sessionIDFile(quilDir, paneID)
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	rec, err := readRecordFile(sessionIDFile(quilDir, paneID))
+	if err != nil {
+		return rec, err
+	}
+	if rec.TranscriptPath == "" && IsValidSessionID(rec.ID) {
+		if side, err := readRecordFile(transcriptFile(quilDir, paneID, rec.ID)); err == nil && side.ID == rec.ID {
+			rec.TranscriptPath = side.TranscriptPath
+		}
+	}
+	return rec, nil
+}
+
+// readRecordFile reads one record or sidecar. It never waits: the open does not
+// block on a pipe that somebody put there, and the read is bounded.
+func readRecordFile(path string) (SessionRecord, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow|oNonBlock, 0)
 	if err != nil {
 		return SessionRecord{}, err
 	}
@@ -135,14 +162,6 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	}
 	rec := parseSessionRecord(string(buf))
 	rec.ModTime = info.ModTime()
-	if rec.TranscriptPath == "" {
-		// Used only when it names THIS session; see transcriptFile.
-		if b, err := os.ReadFile(transcriptFile(quilDir, paneID)); err == nil && len(b) <= maxRecordBytes {
-			if side := parseSessionRecord(string(b)); side.ID == rec.ID {
-				rec.TranscriptPath = side.TranscriptPath
-			}
-		}
-	}
 	return rec, nil
 }
 
@@ -184,7 +203,11 @@ func RemovePersistedSession(quilDir, paneID string) error {
 	if err := validatePaneID(paneID); err != nil {
 		return err
 	}
-	for _, path := range []string{sessionIDFile(quilDir, paneID), transcriptFile(quilDir, paneID)} {
+	paths := []string{sessionIDFile(quilDir, paneID)}
+	for _, name := range TranscriptNames(quilDir, paneID) {
+		paths = append(paths, filepath.Join(quilDir, "sessions", name))
+	}
+	for _, path := range paths {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -239,7 +262,7 @@ func recordTranscriptPath(env HookEnv, sessionID, transcriptPath string) {
 	if err != nil || rec.ID != sessionID || rec.TranscriptPath != "" {
 		return
 	}
-	if err := atomicWrite(transcriptFile(env.QuilDir, env.PaneID), []byte(sessionID+"\n"+transcriptPath+"\n"), 0o600); err != nil {
+	if err := atomicWrite(transcriptFile(env.QuilDir, env.PaneID, sessionID), []byte(sessionID+"\n"+transcriptPath+"\n"), 0o600); err != nil {
 		hookLog(env.QuilDir, env.PaneID, "write transcript path failed: "+err.Error())
 	}
 }

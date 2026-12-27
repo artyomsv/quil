@@ -99,7 +99,7 @@ func TestPutRemoveExtract_RoundTrip(t *testing.T) {
 	if err := s.Extract(context.Background(), got, at(tr), Place{}); err != nil {
 		t.Errorf("a second restore over the same content: %v", err)
 	}
-	if err := s.Remove(context.Background(), testID); err != nil {
+	if err := s.Remove(context.Background(), testID, got.Revision()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(testID); !errors.Is(err, ErrNotFound) {
@@ -217,7 +217,7 @@ func TestIDsAreChecked(t *testing.T) {
 	if _, err := s.Put(context.Background(), Entry{ID: "../x"}, nil); err == nil {
 		t.Error("Put accepted a traversal id")
 	}
-	if err := s.Remove(context.Background(), ".."); !errors.Is(err, ErrNotFound) {
+	if err := s.Remove(context.Background(), "..", ""); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Remove(..) = %v", err)
 	}
 }
@@ -481,24 +481,93 @@ func TestExtract_LinkIntoAnotherSessionIsRefused(t *testing.T) {
 	}
 }
 
-// Another agent can have opened a published file, so a later failure leaves it
-// for the next try.
-func TestExtract_FailureKeepsWhatIsPublished(t *testing.T) {
+// Another agent can have opened a placed file, so a later failure leaves it for
+// the next try. No temporary file stays.
+func TestExtract_FailureKeepsWhatIsPlaced(t *testing.T) {
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	e, _ := put(t, s, session(t))
-	side := filepath.Join(s.root, testID, filesDir, "session", "subagents", "a.jsonl")
-	write(t, side, "bad\n")
 	dst := filepath.Join(t.TempDir(), "p", "TEST-session.jsonl")
-	if err := s.Extract(context.Background(), e, at(dst), Place{}); err == nil {
-		t.Fatal("a damaged file was restored")
+	side := filepath.Join(filepath.Dir(dst), "TEST-session", "subagents", "a.jsonl")
+	s.Commit = func() error { write(t, side, "someone else's\n"); return nil }
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if des, _ := os.ReadDir(filepath.Dir(side)); len(des) != 1 {
+		t.Errorf("left behind: %v", des)
 	}
 	write(t, dst, read(t, dst)+"continued\n")
-	write(t, side, "sub\n")
+	if err := os.Remove(side); err != nil {
+		t.Fatal(err)
+	}
+	s.Commit = nil
 	if err := s.Extract(context.Background(), e, at(dst), Place{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(read(t, dst), "continued\n") {
-		t.Error("the new lines are gone")
+	if !strings.HasSuffix(read(t, dst), "continued\n") || read(t, side) != "sub\n" {
+		t.Error("the second try lost something")
+	}
+}
+
+// Nothing is visible before the commit, and a refused commit changes nothing.
+func TestStore_CommitComesBeforeEveryChange(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	e, srcs := put(t, s, tr)
+	no := errors.New("TEST")
+	s.Commit = func() error { return no }
+	if _, err := s.Put(context.Background(), Entry{ID: testID, Pane: json.RawMessage(`{}`)}, srcs); !errors.Is(err, no) {
+		t.Errorf("Put = %v", err)
+	}
+	if err := s.Remove(context.Background(), testID, e.Revision()); !errors.Is(err, no) {
+		t.Errorf("Remove = %v", err)
+	}
+	dst := filepath.Join(t.TempDir(), "p", "TEST-session.jsonl")
+	if err := s.Extract(context.Background(), e, at(dst), Place{}); !errors.Is(err, no) {
+		t.Errorf("Extract = %v", err)
+	}
+	if des, _ := os.ReadDir(filepath.Dir(dst)); exists(dst) || len(des) != 1 { // the empty sidecar directory
+		t.Errorf("Extract left %v", des)
+	}
+	if got, err := s.Get(testID); err != nil || got.Revision() != e.Revision() {
+		t.Errorf("the entry changed: %v", err)
+	}
+}
+
+// The pane id comes back when the pane is archived again. A delete that was
+// confirmed for the first entry must not take the second, the only copy.
+func TestRemove_RefusesANewerEntry(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	first, _ := put(t, s, tr)
+	second, _ := put(t, s, tr)
+	for _, rev := range []string{first.Revision(), ""} {
+		if err := s.Remove(context.Background(), testID, rev); !errors.Is(err, ErrStale) {
+			t.Errorf("Remove(%q) = %v, want ErrStale", rev, err)
+		}
+	}
+	if got, err := s.Get(testID); err != nil || got.Revision() != second.Revision() {
+		t.Errorf("the newer entry is gone: %v", err)
+	}
+	old := Entry{Archived: time.Unix(1, 0)}
+	if old.Revision() == "" || old.Revision() == (Entry{Archived: time.Unix(2, 0)}).Revision() {
+		t.Error("entries without a stored revision cannot be told apart")
+	}
+}
+
+// A file that was there at the start and went away during the copy is not
+// restored, so the archive must not be used up.
+func TestExtract_FileRemovedMeanwhileIsAnError(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	e, _ := put(t, s, tr)
+	side := filepath.Join(filepath.Dir(tr), "TEST-session", "subagents", "a.jsonl")
+	s.Commit = func() error { return os.Remove(side) }
+	if err := s.Extract(context.Background(), e, at(tr), Place{}); !errors.Is(err, ErrMissing) {
+		t.Fatalf("err = %v, want ErrMissing", err)
+	}
+	s.Commit = nil
+	if err := s.Extract(context.Background(), e, at(tr), Place{}); err != nil || read(t, side) != "sub\n" {
+		t.Errorf("the next try did not put it back: %v", err)
 	}
 }
 
@@ -541,7 +610,7 @@ func TestStore_UnknownEntry(t *testing.T) {
 		if _, err := s.Get(id); err == nil {
 			t.Errorf("Get(%q) succeeded", id)
 		}
-		if err := s.Remove(context.Background(), id); !errors.Is(err, ErrNotFound) {
+		if err := s.Remove(context.Background(), id, ""); !errors.Is(err, ErrNotFound) {
 			t.Errorf("Remove(%q) = %v, want ErrNotFound", id, err)
 		}
 	}

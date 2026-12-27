@@ -27,6 +27,7 @@ Client-daemon model:
 - `internal/persist/` — Atomic workspace/buffer persistence (JSON snapshots, binary ghost buffers)
 - `internal/archive/` — the local session archive: one directory per closed agent pane (manifest + session files), every copy read back and compared, published by rename. Knows no panes and no IPC; `internal/daemon/archive.go` decides what is stored and when originals go (`.claude/rules/daemon-lifecycle.md`)
 - `internal/atomicfile/` — the one safe write for every file quil rewrites (config, bindings, templates, instances, plugin files): a unique `<base>.*.tmp` temp + rename + one retry. The temp name keeps the target's stem so `ipc.IsQuilHomeEntry` accepts a crash leftover
+- `internal/fsync/` — flushes a directory's names to the disk, on Windows too. For a caller that deletes the only other copy next (the archive, `persist.Flush`)
 - `internal/logtail/` — reads the end of a log file (`Tail`, link-refusing) and joins the MCP logs (`JoinDir`); the TUI log viewer and the browser's Logs page share it
 - `internal/shellinit/` — Automatic OSC 7 + OSC 133 shell integration (embedded init scripts, `//go:embed`)
 - `internal/plugin/` — Pane plugin system (registry, built-ins, TOML loading, scraper)

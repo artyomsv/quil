@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/artyomsv/quil/internal/archive"
@@ -43,8 +44,7 @@ const (
 var (
 	// archiveOpTimeout bounds one change of the archive, archiveListTimeout one
 	// listing. Both also end with the daemon. A disk call that never returns
-	// cannot be cancelled. A listing gives its slot back without it, after
-	// archiveSlotGrace. A change keeps its slot until the call returns.
+	// cannot be cancelled; see holdArchiveSlot for what happens to its slot.
 	archiveOpTimeout   = 10 * time.Minute
 	archiveListTimeout = 5 * time.Second
 	archiveSlotGrace   = 5 * time.Second
@@ -55,40 +55,60 @@ var (
 	archiveConfirmPoll = time.Second
 )
 
-// maxArchiveStuck bounds the listings parked in dead disk calls.
+// maxArchiveStuck bounds the workers parked in dead disk calls.
 const maxArchiveStuck = 3
 
 // archiveStopTimeout bounds the wait for a stopped agent. Close has no
 // deadline of its own, and the copy must not start while the agent can write.
 var archiveStopTimeout = 10 * time.Second
 
-func (d *Daemon) archiveStore() *archive.Store { return archive.NewStore(config.ArchiveDir()) }
+// archiveStore is the archive for the work that ctx belongs to.
+func (d *Daemon) archiveStore(ctx context.Context) *archive.Store {
+	s := archive.NewStore(config.ArchiveDir())
+	s.Commit = func() error { return commitArchive(ctx) }
+	return s
+}
+
+// archiveCommitKey is the context key of the commit func of holdArchiveSlot.
+type archiveCommitKey struct{}
+
+// commitArchive claims the slot for good: from here on the work may change what
+// others see. It fails when the work is out of time.
+func commitArchive(ctx context.Context) error {
+	if commit, ok := ctx.Value(archiveCommitKey{}).(func() error); ok {
+		return commit()
+	}
+	return ctx.Err()
+}
 
 // runArchiveOp runs f on a worker while it holds the daemon's one slot for
 // changing the archive, or reports false when the slot is taken.
-//
-// The slot is held until f returns, also past the deadline. A rename that hangs
-// on a dead disk can still complete later, and beside a second writer it could
-// then take away a newer entry of the same pane: the only copy of a session.
 func (d *Daemon) runArchiveOp(f func(context.Context)) bool {
-	if !d.archiveBusy.CompareAndSwap(false, true) {
+	if d.archiveStuck.Load() >= maxArchiveStuck || !d.archiveBusy.CompareAndSwap(false, true) {
 		return false
 	}
 	d.goCreateWorker(func() {
-		defer d.archiveBusy.Store(false)
 		ctx, cancel := d.archiveContext(archiveOpTimeout)
 		defer cancel()
+		ctx, release := d.holdArchiveSlot(ctx, &d.archiveBusy)
+		defer release()
 		f(ctx)
 	})
 	return true
 }
 
-// holdListingSlot returns the release of the listing slot, already taken. When
-// the listing outlives ctx by archiveSlotGrace the slot is released without it,
-// and it counts as stuck until it returns. Only for reading.
-func (d *Daemon) holdListingSlot(ctx context.Context) (release func()) {
+// holdArchiveSlot returns the release of a slot already taken, and ctx with the
+// means to commit (commitArchive).
+//
+// Work that outlives ctx by archiveSlotGrace hangs in a disk call. Before its
+// commit it has only read, and written under names of its own, so the slot is
+// released without it, and its commit fails when the call returns after all.
+// After its commit it keeps the slot until it returns: a rename that completes
+// late, beside a second writer, could take away a newer entry of the same pane,
+// the only copy of a session.
+func (d *Daemon) holdArchiveSlot(ctx context.Context, slot *atomic.Bool) (_ context.Context, release func()) {
 	var mu sync.Mutex
-	finished, abandoned := false, false
+	committed, finished, abandoned := false, false, false
 	done := make(chan struct{})
 	grace := archiveSlotGrace
 	go func() {
@@ -104,15 +124,28 @@ func (d *Daemon) holdListingSlot(ctx context.Context) (release func()) {
 		case <-t.C:
 			mu.Lock()
 			defer mu.Unlock()
-			if !finished {
+			switch {
+			case finished:
+			case committed:
+				log.Printf("archive: a change hangs in a disk call; other changes wait for it")
+			default:
 				abandoned = true
 				d.archiveStuck.Add(1)
-				d.archiveListing.Store(false)
-				log.Printf("archive: a listing hangs in a disk call; its slot is free again")
+				slot.Store(false)
+				log.Printf("archive: a disk call does not return; its slot is free again")
 			}
 		}
 	}()
-	return func() {
+	commit := func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	return context.WithValue(ctx, archiveCommitKey{}, commit), func() {
 		mu.Lock()
 		defer mu.Unlock()
 		finished = true
@@ -120,7 +153,7 @@ func (d *Daemon) holdListingSlot(ctx context.Context) (release func()) {
 		if abandoned {
 			d.archiveStuck.Add(-1)
 		} else {
-			d.archiveListing.Store(false)
+			slot.Store(false)
 		}
 	}
 }
@@ -146,7 +179,7 @@ func (d *Daemon) recoverArchive() {
 	d.archiveReady = ready
 	d.runArchiveOp(func(ctx context.Context) {
 		defer close(ready)
-		d.archiveStore().Recover(ctx)
+		d.archiveStore(ctx).Recover(ctx)
 	})
 }
 
@@ -250,7 +283,7 @@ func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown boo
 	if err != nil {
 		return fail(err)
 	}
-	if entry, err = d.archiveStore().Put(ctx, entry, sources); err != nil {
+	if entry, err = d.archiveStore(ctx).Put(ctx, entry, sources); err != nil {
 		return fail(err)
 	}
 
@@ -622,7 +655,7 @@ func (d *Daemon) handleArchiveListReq(conn *ipc.Conn, msg *ipc.Message) {
 		ctx, cancel := d.archiveContext(archiveListTimeout)
 		defer cancel()
 		done := make(chan ipc.ArchiveListRespPayload, 1)
-		release := d.holdListingSlot(ctx)
+		_, release := d.holdArchiveSlot(ctx, &d.archiveListing)
 		go func() {
 			var resp ipc.ArchiveListRespPayload
 			// Released ahead of the answer: the client asks for the next page
@@ -650,7 +683,7 @@ func (d *Daemon) handleArchiveListReq(conn *ipc.Conn, msg *ipc.Message) {
 }
 
 func (d *Daemon) archiveList(ctx context.Context, offset int) ipc.ArchiveListRespPayload {
-	page, more, unreadable, err := d.archiveStore().List(ctx, offset, ipc.MaxArchiveList)
+	page, more, unreadable, err := d.archiveStore(ctx).List(ctx, offset, ipc.MaxArchiveList)
 	resp := ipc.ArchiveListRespPayload{Unreadable: unreadable, Truncated: more}
 	if err != nil {
 		resp.Error = err.Error()
@@ -658,7 +691,7 @@ func (d *Daemon) archiveList(ctx context.Context, offset int) ipc.ArchiveListRes
 	}
 	for _, e := range page {
 		resp.Sessions = append(resp.Sessions, ipc.ArchivedSession{
-			ID: e.ID, Agent: e.Agent, Title: e.Title, LastPrompt: e.LastPrompt, Name: e.Name,
+			ID: e.ID, Rev: e.Revision(), Agent: e.Agent, Title: e.Title, LastPrompt: e.LastPrompt, Name: e.Name,
 			CWD: e.CWD, Branch: e.Branch, ArchivedMs: e.Archived.UnixMilli(), SizeBytes: e.Bytes,
 		})
 	}
@@ -676,7 +709,7 @@ func (d *Daemon) handleArchiveDeleteReq(conn *ipc.Conn, msg *ipc.Message) {
 	}
 	resp.ID = req.ID
 	if !d.runArchiveOp(func(ctx context.Context) {
-		if err := d.archiveStore().Remove(ctx, req.ID); err != nil {
+		if err := d.archiveStore(ctx).Remove(ctx, req.ID, req.Rev); err != nil {
 			resp.Error = err.Error()
 		} else {
 			log.Printf("archived session deleted: %s", req.ID)
@@ -719,10 +752,13 @@ var errFolderMissing = errors.New("the folder does not exist on this machine")
 // entry: removeWhenResumed does, once the agent has said that it opened this
 // session. Until then every failure can be retried.
 func (d *Daemon) restoreArchived(ctx context.Context, req ipc.ArchiveRestoreReqPayload) (tabID string, err error) {
-	store := d.archiveStore()
+	store := d.archiveStore(ctx)
 	e, err := store.Get(req.ID)
 	if err != nil {
 		return "", err
+	}
+	if e.Revision() != req.Rev {
+		return "", archive.ErrStale
 	}
 	if d.session.Pane(e.ID) != nil {
 		return "", errors.New("this session is already open in a pane")
@@ -907,7 +943,7 @@ func (d *Daemon) removeRestored(ctx context.Context, pane *Pane, e archive.Entry
 	if err := d.saveWorkspaceNow(); err != nil {
 		return fmt.Errorf("save the workspace: %w", err)
 	}
-	return d.archiveStore().Remove(ctx, e.ID)
+	return d.archiveStore(ctx).Remove(ctx, e.ID, e.Revision())
 }
 
 // waitResumed watches a restored agent for archiveResumeSettle. A started

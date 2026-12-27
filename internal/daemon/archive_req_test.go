@@ -50,9 +50,17 @@ func TestArchiveRequests_OverIPC(t *testing.T) {
 		}
 		waitCreateWorkers(t, d) // the answer is sent before the slot is free
 	}
+	rev := func() string {
+		t.Helper()
+		got := list()
+		if len(got.Sessions) != 1 || got.Sessions[0].Rev == "" {
+			t.Fatalf("list = %+v, want one session with a revision", got)
+		}
+		return got.Sessions[0].Rev
+	}
 	restore := func(cwd string) ipc.ArchiveRestoreRespPayload {
 		got := decodeInto[ipc.ArchiveRestoreRespPayload](t, roundTrip(t, client, ipc.MsgArchiveRestoreReq,
-			ipc.MsgArchiveRestoreResp, ipc.ArchiveRestoreReqPayload{ID: pane.ID, CWD: cwd}))
+			ipc.MsgArchiveRestoreResp, ipc.ArchiveRestoreReqPayload{ID: pane.ID, Rev: rev(), CWD: cwd}))
 		waitCreateWorkers(t, d)
 		return got
 	}
@@ -74,9 +82,16 @@ func TestArchiveRequests_OverIPC(t *testing.T) {
 		t.Errorf("an unknown state answered %+v", asked)
 	}
 	waitCreateWorkers(t, d)
+	old := rev()
 	archivePane()
+	stale := decodeInto[ipc.ArchiveDeleteRespPayload](t, roundTrip(t, client, ipc.MsgArchiveDeleteReq,
+		ipc.MsgArchiveDeleteResp, ipc.ArchiveDeleteReqPayload{ID: pane.ID, Rev: old}))
+	if stale.Error == "" {
+		t.Error("a delete for the first entry took the second")
+	}
+	waitCreateWorkers(t, d)
 	del := decodeInto[ipc.ArchiveDeleteRespPayload](t, roundTrip(t, client, ipc.MsgArchiveDeleteReq,
-		ipc.MsgArchiveDeleteResp, ipc.ArchiveDeleteReqPayload{ID: pane.ID}))
+		ipc.MsgArchiveDeleteResp, ipc.ArchiveDeleteReqPayload{ID: pane.ID, Rev: rev()}))
 	if del.Error != "" || del.ID != pane.ID {
 		t.Fatalf("delete = %+v", del)
 	}

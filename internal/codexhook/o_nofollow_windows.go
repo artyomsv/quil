@@ -7,3 +7,6 @@ package codexhook
 // check in ReadPersistedSession still refuses anything that is not a file.
 // Mirrors internal/opencodehook.
 const oNoFollow = 0
+
+// oNonBlock has no use on Windows: a named pipe is no file in a directory.
+const oNonBlock = 0

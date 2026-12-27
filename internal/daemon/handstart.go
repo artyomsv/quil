@@ -474,7 +474,7 @@ func keepHandStartTail(buf []byte) []byte {
 // Shares its file list with cleanupPaneArtifacts by construction: a record kind
 // added there and missed here would be exactly the stale file this prevents.
 func retirePaneSessionRecords(paneID string) {
-	for _, name := range paneSessionRecordNames(paneID) {
+	for _, name := range append(paneSessionRecordNames(paneID), codexhook.TranscriptNames(config.QuilDir(), paneID)...) {
 		p := filepath.Join(config.SessionsDir(), name)
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("pane %s: retire stale session record %s: %v", paneID, name, err)
@@ -483,7 +483,8 @@ func retirePaneSessionRecords(paneID string) {
 }
 
 // paneSessionRecordNames is every per-pane session file the hook producers
-// write. One list, two callers.
+// write under a fixed name. codexhook.TranscriptNames has the ones whose name
+// also holds a session.
 func paneSessionRecordNames(paneID string) []string {
 	return []string{
 		paneID + ".id",
@@ -491,7 +492,6 @@ func paneSessionRecordNames(paneID string) []string {
 		paneID + ".settings.json",
 		"opencode-" + paneID + ".id",
 		"codex-" + paneID + ".id",
-		"codex-" + paneID + ".transcript",
 	}
 }
 

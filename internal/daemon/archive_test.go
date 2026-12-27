@@ -123,7 +123,9 @@ func (f *archiveFixture) archive() error {
 }
 
 func (f *archiveFixture) restore(cwd string) (string, error) {
-	return f.d.restoreArchived(context.Background(), ipc.ArchiveRestoreReqPayload{ID: f.pane.ID, CWD: cwd})
+	e, _ := f.d.archiveStore(context.Background()).Get(f.pane.ID)
+	return f.d.restoreArchived(context.Background(),
+		ipc.ArchiveRestoreReqPayload{ID: f.pane.ID, Rev: e.Revision(), CWD: cwd})
 }
 
 // agentReports does what the agent's SessionStart hook does.
@@ -685,9 +687,9 @@ func TestEntryRel_OlderEntryHasOnlyTheFullPath(t *testing.T) {
 	}
 }
 
-// A disk call that never returns must not close the list for good, and dead
+// A disk call that never returns must not close the archive for good, and dead
 // calls must not pile up without end.
-func TestHoldListingSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
+func TestHoldArchiveSlot_GivesTheSlotBackBeforeTheCommit(t *testing.T) {
 	d := newTestDaemon(t)
 	prev := archiveSlotGrace
 	archiveSlotGrace = time.Millisecond
@@ -696,20 +698,27 @@ func TestHoldListingSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
 	cancel()
 	var releases []func()
 	for range maxArchiveStuck {
-		if !d.archiveListing.CompareAndSwap(false, true) {
+		if !d.archiveBusy.CompareAndSwap(false, true) {
 			t.Fatal("the slot is taken")
 		}
-		releases = append(releases, d.holdListingSlot(ended))
-		if !waitUntilTrue(t, func() bool { return !d.archiveListing.Load() }, 5*time.Second) {
+		ctx, release := d.holdArchiveSlot(ended, &d.archiveBusy)
+		releases = append(releases, release)
+		if !waitUntilTrue(t, func() bool { return !d.archiveBusy.Load() }, 5*time.Second) {
 			t.Fatal("the slot did not come back")
 		}
+		if err := commitArchive(ctx); err == nil {
+			t.Error("work without its slot may still change the archive")
+		}
 	}
-	d.archiveListing.Store(true) // a new owner
+	if d.runArchiveOp(func(context.Context) {}) {
+		t.Error("another action ran beside the maximum of stuck ones")
+	}
+	d.archiveBusy.Store(true) // a new owner
 	releases[0]()
-	if !d.archiveListing.Load() {
+	if !d.archiveBusy.Load() {
 		t.Error("a stuck call that returned took the slot from its new owner")
 	}
-	d.archiveListing.Store(false)
+	d.archiveBusy.Store(false)
 	for _, release := range releases[1:] {
 		release()
 	}
@@ -718,24 +727,39 @@ func TestHoldListingSlot_GivesTheSlotBackFromAStuckCall(t *testing.T) {
 	}
 }
 
-// A change that hangs past its deadline can still complete later. A second one
+// A change that hangs after its commit can still complete later. A second one
 // beside it could lose the newer entry.
-func TestRunArchiveOp_KeepsTheSlotPastTheDeadline(t *testing.T) {
+func TestHoldArchiveSlot_KeepsTheSlotAfterTheCommit(t *testing.T) {
 	d := newTestDaemon(t)
-	prev := archiveOpTimeout
-	archiveOpTimeout = time.Millisecond
-	t.Cleanup(func() { archiveOpTimeout = prev })
-	gate, ended := make(chan struct{}), make(chan struct{})
-	if !d.runArchiveOp(func(ctx context.Context) { <-ctx.Done(); close(ended); <-gate }) {
-		t.Fatal("the action was refused")
+	prev := archiveSlotGrace
+	archiveSlotGrace = time.Millisecond
+	t.Cleanup(func() { archiveSlotGrace = prev })
+	d.archiveBusy.Store(true)
+	parent, cancel := context.WithCancel(context.Background())
+	ctx, release := d.holdArchiveSlot(parent, &d.archiveBusy)
+	if err := commitArchive(ctx); err != nil {
+		t.Fatal(err)
 	}
-	<-ended
+	cancel()
+	time.Sleep(50 * time.Millisecond)
 	if d.runArchiveOp(func(context.Context) {}) {
 		t.Error("a second writer ran beside one that can still change the archive")
 	}
-	close(gate)
-	waitCreateWorkers(t, d)
-	if d.archiveBusy.Load() {
-		t.Error("the slot is still taken after the action returned")
+	release()
+	if d.archiveBusy.Load() || d.archiveStuck.Load() != 0 {
+		t.Error("the slot is still taken after the change returned")
+	}
+}
+
+// Another client can restore and archive the pane again while this one still
+// shows the first entry.
+func TestRestoreArchived_RefusesANewerEntry(t *testing.T) {
+	f := newArchiveFixture(t, "claude-code")
+	if err := f.archive(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.d.restoreArchived(context.Background(), ipc.ArchiveRestoreReqPayload{ID: f.pane.ID, Rev: "TEST-old"})
+	if !errors.Is(err, archive.ErrStale) || f.d.session.Pane(f.pane.ID) != nil {
+		t.Errorf("err = %v, want ErrStale", err)
 	}
 }

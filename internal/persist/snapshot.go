@@ -6,7 +6,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
+
+	"github.com/artyomsv/quil/internal/fsync"
 )
 
 // Save writes workspace state as JSON to path atomically. state is typically
@@ -57,15 +58,10 @@ func Flush(path string) error {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil || runtime.GOOS == "windows" {
-		return err // Windows has no flush for a directory
-	}
-	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return fsync.Dir(filepath.Dir(path))
 }
 
 // Load reads workspace state from a JSON file.

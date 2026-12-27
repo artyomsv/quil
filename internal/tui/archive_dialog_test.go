@@ -22,7 +22,7 @@ func archiveModel(sessions ...ipc.ArchivedSession) (Model, *fakeSender) {
 }
 
 func archived(id, title string) ipc.ArchivedSession {
-	return ipc.ArchivedSession{ID: id, Agent: "claude-code", Title: title, CWD: "/TEST/" + title, Branch: "b-" + title}
+	return ipc.ArchivedSession{ID: id, Rev: "rev-" + title, Agent: "claude-code", Title: title, CWD: "/TEST/" + title, Branch: "b-" + title}
 }
 
 func archivePress(m Model, key string) (Model, tea.Cmd) {
@@ -39,7 +39,7 @@ func TestArchiveDialog_EnterRestoresTheRowUnderTheCursor(t *testing.T) {
 	if !decodeSent(t, fake, ipc.MsgArchiveRestoreReq, &req) {
 		t.Fatal("Enter sent no restore")
 	}
-	if req.ID != "pane-00000002" || req.ProjectID != "proj-a" || req.CWD != "" {
+	if req.ID != "pane-00000002" || req.Rev != "rev-two" || req.ProjectID != "proj-a" || req.CWD != "" {
 		t.Errorf("request = %+v", req)
 	}
 	m.applyArchiveRestore(archiveRestoreMsg{gen: m.archive.actGen})
@@ -63,7 +63,7 @@ func TestArchiveDialog_MissingFolderAsksForAnother(t *testing.T) {
 	m, cmd := archivePress(m, "enter")
 	runCmdNoWait(cmd)
 	var req ipc.ArchiveRestoreReqPayload
-	if !decodeSent(t, fake, ipc.MsgArchiveRestoreReq, &req) || req.CWD != "/TEST/new" || req.ID != "pane-00000001" {
+	if !decodeSent(t, fake, ipc.MsgArchiveRestoreReq, &req) || req.CWD != "/TEST/new" || req.ID != "pane-00000001" || req.Rev != "rev-one" {
 		t.Errorf("request = %+v", req)
 	}
 }
@@ -124,14 +124,14 @@ func TestArchiveDialog_NoActionWhileLoading(t *testing.T) {
 		m, cmd = archivePress(m, k)
 		runCmdNoWait(cmd)
 	}
-	if len(fake.sent) != 0 || m.archive.deleting != "" {
+	if len(fake.sent) != 0 || m.archive.deleting.id != "" {
 		t.Errorf("sent %d messages, deleting %q", len(fake.sent), m.archive.deleting)
 	}
 }
 
 func TestArchiveDialog_FolderFieldBoundsAPasteAndHidesControls(t *testing.T) {
 	m, _ := archiveModel(archived("pane-00000001", "one"))
-	m.archive.folderFor, m.dialogEdit, m.dialogInput = "pane-00000001", true, "/a "
+	m.archive.folderFor, m.dialogEdit, m.dialogInput = archiveRef{id: "pane-00000001"}, true, "/a "
 	m = archiveUpdate(m, tea.PasteMsg{Content: strings.Repeat("x", archiveFolderMax)})
 	if m.dialogInput != "/a " {
 		t.Errorf("a paste over the limit was taken: %d bytes", len(m.dialogInput))

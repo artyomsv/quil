@@ -207,8 +207,8 @@ type Daemon struct {
 	// restore, delete); archiveListing is the one for reading its list.
 	archiveBusy    atomic.Bool
 	archiveListing atomic.Bool
-	// archiveStuck counts listings that outlived their deadline in a disk call
-	// and gave their slot back. archiveReady closes when a crash's
+	// archiveStuck counts the work that outlived its deadline in a disk call
+	// and gave its slot back (holdArchiveSlot). archiveReady closes when a crash's
 	// leftovers are put right; nil in a daemon that was not started.
 	// archiveWatch counts removeWhenResumed.
 	archiveStuck atomic.Int32
@@ -3660,7 +3660,7 @@ func (d *Daemon) cleanupPaneRuntime(paneID string) {
 
 // removeSessionRecords deletes what the hooks recorded about the pane's session.
 func (d *Daemon) removeSessionRecords(paneID string) {
-	for _, name := range paneSessionRecordNames(paneID) {
+	for _, name := range append(paneSessionRecordNames(paneID), codexhook.TranscriptNames(config.QuilDir(), paneID)...) {
 		p := filepath.Join(config.SessionsDir(), name)
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("cleanup pane %s: remove session id %s: %v", paneID, name, err)

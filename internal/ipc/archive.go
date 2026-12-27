@@ -34,9 +34,11 @@ type ArchivePaneRespPayload struct {
 	WorkUnknown bool   `json:"work_unknown,omitempty"`
 }
 
-// ArchivedSession is one row of the listing.
+// ArchivedSession is one row of the listing. Rev goes back in a restore or a
+// delete: the id is the pane's, so it can name a newer entry by then.
 type ArchivedSession struct {
 	ID         string `json:"id"`
+	Rev        string `json:"rev"`
 	Agent      string `json:"agent"`
 	Title      string `json:"title,omitempty"`
 	LastPrompt string `json:"last_prompt,omitempty"`
@@ -65,6 +67,7 @@ type ArchiveListRespPayload struct {
 // (empty: the active project). CWD replaces the recorded folder when set.
 type ArchiveRestoreReqPayload struct {
 	ID        string `json:"id"`
+	Rev       string `json:"rev"`
 	ProjectID string `json:"project_id,omitempty"`
 	CWD       string `json:"cwd,omitempty"`
 }
@@ -79,7 +82,8 @@ type ArchiveRestoreRespPayload struct {
 }
 
 type ArchiveDeleteReqPayload struct {
-	ID string `json:"id"`
+	ID  string `json:"id"`
+	Rev string `json:"rev"`
 }
 
 type ArchiveDeleteRespPayload struct {

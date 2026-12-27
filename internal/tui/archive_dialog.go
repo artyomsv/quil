@@ -44,9 +44,14 @@ type archiveView struct {
 	gen             string // the list request in flight
 	actGen          string // the restore or delete in flight, "" when none
 	cursor          int
-	deleting        string // id that a `y` deletes
-	folderFor       string // id the typed folder (dialogInput) is for
+	deleting        archiveRef // what a `y` deletes
+	opening         archiveRef // what the last restore asked for
+	folderFor       archiveRef // what the typed folder (dialogInput) is for
 }
+
+// archiveRef is a row as it was on the screen. The revision goes with the id,
+// so the daemon can refuse when the pane was archived again since then.
+type archiveRef struct{ id, rev string }
 
 // archiveTarget names one pane on one daemon. The id alone is not enough: two
 // daemons can hold a pane with the same id. stopUnknown is set for the second
@@ -255,8 +260,9 @@ func (m *Model) requestArchivePage(offset int) tea.Cmd {
 }
 
 // restoreArchived asks the daemon to open one session, in folder when set.
-func (m *Model) restoreArchived(id, folder string) tea.Cmd {
+func (m *Model) restoreArchived(ref archiveRef, folder string) tea.Cmd {
 	gen := m.nextReqGen()
+	m.archive.opening = ref
 	m.archive.actGen, m.archive.notice = gen, "Opening the session…"
 	// The new tab is this client's own request, so its arrival must not read
 	// as another client's switch, which holds the keyboard on the old pane.
@@ -269,7 +275,7 @@ func (m *Model) restoreArchived(id, folder string) tea.Cmd {
 		m.archiveTabs[gen] = archiveTabRequest{key: key, token: m.requestedTab[key]}
 	}
 	return m.sendArchive(m.archive.dest, ipc.MsgArchiveRestoreReq,
-		ipc.ArchiveRestoreReqPayload{ID: id, ProjectID: m.archive.projectID, CWD: folder}, gen, archiveActTimeout)
+		ipc.ArchiveRestoreReqPayload{ID: ref.id, Rev: ref.rev, ProjectID: m.archive.projectID, CWD: folder}, gen, archiveActTimeout)
 }
 
 // settleArchiveTab ends the tab request of the restore gen, also when the
@@ -343,7 +349,7 @@ func (m *Model) applyArchiveRestore(msg archiveRestoreMsg) tea.Cmd {
 	}
 	m.archive.notice = "Not opened: " + msg.resp.Error
 	if msg.resp.FolderMissing && m.dialog == dialogArchive {
-		m.archive.folderFor = msg.resp.ID
+		m.archive.folderFor = m.archive.opening
 		m.dialogEdit, m.dialogInput = true, ""
 		for _, s := range m.archive.sessions {
 			if s.ID == msg.resp.ID {
@@ -466,15 +472,15 @@ func (m Model) handleArchiveKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleArchiveFolderKey(msg)
 	}
 	// An armed delete takes the next key: y deletes, anything else keeps it.
-	if id := m.archive.deleting; id != "" {
-		m.archive.deleting, m.archive.notice = "", ""
+	if ref := m.archive.deleting; ref.id != "" {
+		m.archive.deleting, m.archive.notice = archiveRef{}, ""
 		if msg.String() != "y" {
 			return m, nil
 		}
 		gen := m.nextReqGen()
 		m.archive.actGen, m.archive.notice = gen, "Deleting…"
 		cmd := m.sendArchive(m.archive.dest, ipc.MsgArchiveDeleteReq,
-			ipc.ArchiveDeleteReqPayload{ID: id}, gen, archiveActTimeout)
+			ipc.ArchiveDeleteReqPayload{ID: ref.id, Rev: ref.rev}, gen, archiveActTimeout)
 		return m, cmd
 	}
 	// The filter gets the key first, also while the list reloads: a typed
@@ -517,15 +523,15 @@ func (m Model) handleArchiveKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.archive.loading || m.archive.err != "" || m.archive.actGen != "" || m.archive.cursor >= len(rows) {
 			return m, nil
 		}
-		id := rows[m.archive.cursor].ID
+		ref := archiveRef{id: rows[m.archive.cursor].ID, rev: rows[m.archive.cursor].Rev}
 		m.listFilter.reset()
-		m.archiveSeek(id)
+		m.archiveSeek(ref.id)
 		if msg.String() == "d" {
-			m.archive.deleting = id
+			m.archive.deleting = ref
 			m.archive.notice = "Delete this session for good? y delete, any other key keeps it."
 			return m, nil
 		}
-		cmd := m.restoreArchived(id, "")
+		cmd := m.restoreArchived(ref, "")
 		return m, cmd
 	}
 	return m, nil
@@ -537,16 +543,16 @@ func (m Model) handleArchiveFolderKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 	switch msg.String() {
 	case "esc":
 		m.dialogEdit, m.dialogInput = false, ""
-		m.archive.folderFor, m.archive.notice = "", ""
+		m.archive.folderFor, m.archive.notice = archiveRef{}, ""
 	case "enter":
 		folder := m.dialogInput
 		if strings.TrimSpace(folder) == "" {
 			return m, nil
 		}
-		id := m.archive.folderFor
+		ref := m.archive.folderFor
 		m.dialogEdit, m.dialogInput = false, ""
-		m.archive.folderFor = ""
-		cmd := m.restoreArchived(id, folder)
+		m.archive.folderFor = archiveRef{}
+		cmd := m.restoreArchived(ref, folder)
 		return m, cmd
 	case "backspace":
 		if r := []rune(m.dialogInput); len(r) > 0 {

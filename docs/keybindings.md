@@ -350,14 +350,14 @@ Every long list takes a filter: the directory browser (new pane, new project, ne
 | `/` | Start filtering. The list narrows as you type |
 | any printable key | Add to the filter — including `j` `k` `h` `l` and every other letter the list normally acts on |
 | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` | Move through the rows that are left |
-| `Backspace` | Delete a character; on an empty filter, leave filter mode |
+| `Backspace` | Delete a character; on an empty filter, leave filter mode (in the directory browser: go up one folder and keep filtering) |
 | `Enter` | Act on the highlighted row as usual, then clear the filter |
 | `Shift+Enter` | Stop typing but keep the narrowed list, so the list's letter keys (`K`, `i`, `f`, `d`, …) work on it. `/` goes back to typing |
 | `Esc` | Clear the filter. With no filter, `Esc` does what it always did (back or close) |
 
-A row matches when it contains what you typed, ignoring case; rows that **start** with it come first. When nothing matches the list says `"<text>" not found`, and `Enter` and the list's action keys do nothing. A paste goes into the filter.
+A row matches when it contains what you typed, ignoring case; rows that **start** with it come first. When nothing matches the list says `"<text>" not found`, and `Enter` and the list's action keys do nothing. A paste goes into the filter, and starts it when you did not press `/` first.
 
-In the **directory browser**, typing `/` (or `\`) after some text goes into the highlighted folder and keeps filtering there, so `rep/qu` walks into `repos` and then narrows to `quil`. Pasting a whole path jumps to it.
+In the **directory browser**, typing `/` (or `\`) after some text goes into the highlighted folder and keeps filtering there, so `rep/qu` walks into `repos` and then narrows to `quil`. `../` goes up one folder. Pasting a path that starts with `/`, `~` or a Windows drive (`C:\`) jumps to it; any other pasted path starts from the folder on screen, as if you typed it.
 
 `Shift+Enter` needs a terminal that tells it apart from `Enter`. In one that does not, it acts as `Enter` — the filter is fully usable with the arrow keys and `Enter` alone.
 

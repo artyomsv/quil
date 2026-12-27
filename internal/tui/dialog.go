@@ -1560,6 +1560,18 @@ func (m Model) handleGitRepoPickKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		m.dialogCursor = moveInView(view, m.dialogCursor, 1)
 		return m, nil
+	case "pgup":
+		m.dialogCursor = moveInView(view, m.dialogCursor, -listPageRows)
+		return m, nil
+	case "pgdown":
+		m.dialogCursor = moveInView(view, m.dialogCursor, listPageRows)
+		return m, nil
+	case "home":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, false)
+		return m, nil
+	case "end":
+		m.dialogCursor = edgeInView(view, m.dialogCursor, true)
+		return m, nil
 	case "enter":
 		// posInView also refuses a filter that matches nothing.
 		if m.dialogCursor >= len(m.repoPickCandidates) || m.filterHides(view, m.dialogCursor) {
@@ -4543,8 +4555,10 @@ func (m *Model) applyBrowseListing(resolved string, entries []ipc.BrowseEntry, s
 	// the level a typed separator just descended into): the cursor must be on
 	// a row the filter shows, and the scroll counts those rows.
 	// A query typed while this listing was on its way was matched against the
-	// previous level; put the cursor on its best match here.
-	m.snapBrowseCursor(selectName == "" && m.filterQueryFor(m.dirBrowseScope()) != "")
+	// previous level; put the cursor on its best match here. That outranks
+	// selectName: after "../rep" the user asked for rep, not for the folder
+	// they came from.
+	m.snapBrowseCursor(m.filterQueryFor(m.dirBrowseScope()) != "")
 }
 
 // browserVisibleRows is the height of the directory browser viewport.
@@ -5096,6 +5110,22 @@ func (m Model) handleSetupPickKey(p *plugin.PanePlugin, key string) (tea.Model, 
 		move(moveInView(view, m.cwdBrowseCursor, 1))
 		return m, nil
 
+	case "pgup":
+		move(moveInView(view, m.cwdBrowseCursor, -listPageRows))
+		return m, nil
+
+	case "pgdown":
+		move(moveInView(view, m.cwdBrowseCursor, listPageRows))
+		return m, nil
+
+	case "home":
+		move(edgeInView(view, m.cwdBrowseCursor, false))
+		return m, nil
+
+	case "end":
+		move(edgeInView(view, m.cwdBrowseCursor, true))
+		return m, nil
+
 	case "enter":
 		// A filter that matches nothing leaves the cursor on a row that is
 		// not on screen; Enter must not open it.
@@ -5136,6 +5166,22 @@ func (m Model) handleSetupKubeKey(p *plugin.PanePlugin, key string) (tea.Model, 
 
 	case "down", "j":
 		m.kubeCursor = moveInView(view, m.kubeCursor, 1)
+		return m, nil
+
+	case "pgup":
+		m.kubeCursor = moveInView(view, m.kubeCursor, -listPageRows)
+		return m, nil
+
+	case "pgdown":
+		m.kubeCursor = moveInView(view, m.kubeCursor, listPageRows)
+		return m, nil
+
+	case "home":
+		m.kubeCursor = edgeInView(view, m.kubeCursor, false)
+		return m, nil
+
+	case "end":
+		m.kubeCursor = edgeInView(view, m.kubeCursor, true)
 		return m, nil
 
 	case "enter":

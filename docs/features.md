@@ -250,7 +250,7 @@ Press `/` in a long list and type: the list narrows to the rows that contain you
 
 `Enter` acts on the highlighted row and clears the filter; `Esc` clears it (a second `Esc` backs out as before); `Shift+Enter` keeps the narrowed list and hands the letter keys back to the list. Nothing matching shows `"<text>" not found`.
 
-- **Walk folders by typing.** In the directory browser `/` after some text goes into the highlighted folder and keeps filtering, so from your home directory `rep/qu` reaches `~/repos/quil` without scrolling past everything else in it.
+- **Walk folders by typing.** In the directory browser `/` after some text goes into the highlighted folder and keeps filtering, so from your home directory `rep/qu` reaches `~/repos/quil` without scrolling past everything else in it. `../`, or `Backspace` on an empty filter, goes up one folder. A pasted relative path walks the same way.
 - **Processes searches the whole tree**, expanded or not. Acting on a found process (`Enter`, `K`) first opens the tree to it, so what you see afterwards is the row you acted on.
 - **The notification sidebar** matches a card's title, message or pane name and keeps the cards in time order. `D` (dismiss all) is off while a filter is set, because it also reaches the cards the filter is hiding.
 

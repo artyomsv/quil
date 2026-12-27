@@ -166,23 +166,78 @@ func (m Model) dirBrowseOpsForScope() (dirBrowseOps, bool) {
 	return dirBrowseOps{}, false
 }
 
-// pasteIntoListFilter takes a paste while a filter is being typed. It reports
-// whether the paste is spent; when it is not, the caller routes the paste as
-// it always did.
+// pasteIntoListFilter takes every paste made while a filterable list has the
+// keyboard. It reports whether the paste is spent; when it is not, the caller
+// routes the paste as it always did.
 //
-// Without this a paste made in any of these lists fell through to
-// sendClipboardToPane and was typed into the pane behind the dialog, where a
-// trailing line break could run it.
+// The paste starts the filter when "/" was not pressed first. Without this it
+// fell through to sendClipboardToPane and was typed into the pane behind the
+// dialog, where a trailing line break could run it. For the same reason a
+// paste the list cannot use (empty, or the list is still loading) is dropped
+// rather than handed back.
 func (m *Model) pasteIntoListFilter(text string) (bool, tea.Cmd) {
-	if !m.listFilter.typing || m.listFilterScope() == "" {
+	scope := m.listFilterScope()
+	if scope == "" {
 		return false, nil
+	}
+	if !m.listFilter.typing {
+		if scope == scopeSidebar && m.sidebarYieldsKeys() {
+			return false, nil
+		}
+		if !m.listFilterReady(scope) {
+			return true, nil
+		}
 	}
 	if ops, ok := m.dirBrowseOpsForScope(); ok {
 		return true, m.dirBrowsePaste(text, ops)
 	}
-	m.listFilter.paste(text)
-	m.listFilterReposition()(m, true)
+	if m.startFilterWith(text) {
+		m.listFilterReposition()(m, true)
+	}
 	return true, nil
+}
+
+// startFilterWith adds pasted text to the query, starting the filter when it
+// is not being typed yet. It reports whether the query changed; when it did
+// not, the filter is left exactly as it was.
+func (m *Model) startFilterWith(text string) bool {
+	before := m.listFilter
+	m.listFilter.typing = true
+	m.listFilter.paste(text)
+	if m.listFilter.query == before.query {
+		m.listFilter = before
+		return false
+	}
+	return true
+}
+
+// listFilterReady reports whether "/" would start a filter in the list named
+// by scope right now. It mirrors the conditions the key handlers put in front
+// of filterKey: a list that is loading or in error has nothing to narrow, and
+// the session detail panel covers its list.
+func (m Model) listFilterReady(scope string) bool {
+	switch scope {
+	case scopeHistory:
+		return m.historyListShown()
+	case scopeAgentWT:
+		return !m.agentWT.loading && m.agentWT.err == ""
+	case scopeProcesses:
+		return m.proc.resp != nil
+	case scopeSetupSession:
+		return !m.sessionDetail.open
+	}
+	return true
+}
+
+// sidebarYieldsKeys reports whether something else takes the keys while the
+// sidebar still reads as focused: a visible overlay tool, a pane rename, or
+// the notes editor. A paste must follow the keys there, not the sidebar.
+func (m Model) sidebarYieldsKeys() bool {
+	if m.renamingPane || (m.notesMode && m.notesEditor != nil && !m.notesPaneFocused) {
+		return true
+	}
+	tab := m.activeTabModel()
+	return tab != nil && tab.overlayVisible && tab.overlayPane != nil
 }
 
 // onListFilterReset runs after the filter was dropped because its list lost

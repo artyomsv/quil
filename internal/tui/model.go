@@ -3273,8 +3273,8 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
-		// A list filter being typed owns the paste, ahead of every other
-		// route: it is only ever "typing" while its list has the keyboard.
+		// A list that has the keyboard owns the paste, ahead of every other
+		// route, whether or not its filter was started.
 		if spent, cmd := m.pasteIntoListFilter(msg.Content); spent {
 			m.cancelSequence()
 			return m, cmd

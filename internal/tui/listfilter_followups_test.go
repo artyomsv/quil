@@ -437,3 +437,21 @@ func TestKubeFilter_ScanLandsUnderAFilter(t *testing.T) {
 		t.Errorf("kubeCursor = %d, want 2 (prod-west)", m.kubeCursor)
 	}
 }
+
+// A folder that fails to open after the user moved to another list must not
+// clear that list's filter.
+func TestDirBrowse_LateFailureKeepsAnotherListsFilter(t *testing.T) {
+	m := lfType(t, lfSessionModel(t), "release")
+	m.browse = browseState{path: "/a", pending: true, gen: "g1"}
+	timedOut := m
+	timedOut.applyBrowseTimeout("/a", "", "g1")
+	m.applyBrowseResponse(ipc.BrowseDirRespPayload{Path: "/a", Error: "permission denied"}, "g1")
+	for name, got := range map[string]Model{"error": m, "timeout": timedOut} {
+		if got.browse.err == "" {
+			t.Fatalf("%s: fixture: the failure was not applied", name)
+		}
+		if got.listFilter.query != "release" {
+			t.Errorf("%s: query = %q, want release kept", name, got.listFilter.query)
+		}
+	}
+}

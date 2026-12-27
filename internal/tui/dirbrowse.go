@@ -245,7 +245,9 @@ func (m *Model) dirBrowseTypeAhead() tea.Cmd {
 // Not while the pre-fill chain still has candidates: the dialog is then only
 // looking for its opening folder, and the text is for whichever one answers.
 func (m *Model) dropBrowseAhead() {
-	if m.listFilter.query == "" || len(m.browseCandidates) > 0 {
+	// filterQueryFor, not the bare query: the answer can come after the user
+	// moved on to another list, and the filter is then that list's.
+	if m.filterQueryFor(m.dirBrowseScope()) == "" || len(m.browseCandidates) > 0 {
 		return
 	}
 	m.listFilter.query = ""

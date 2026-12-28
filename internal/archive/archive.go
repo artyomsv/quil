@@ -78,6 +78,9 @@ var (
 	// the disk cannot confirm that it would survive a power cut. The caller must
 	// not delete the other copy.
 	ErrNotDurable = errors.New("the disk cannot confirm that the files are stored")
+	// ErrKeepsOld: replacing an entry deletes the one from before, and this disk
+	// cannot confirm that the new one is stored.
+	ErrKeepsOld = errors.New("this disk cannot confirm that a copy is stored, so the older archived copy of this pane is not replaced; delete it in Archived sessions first")
 	// ErrInUse: another process has an original open, or that is not known.
 	ErrInUse = errors.New("another program has the session file open")
 	// ErrStale: the id names a newer entry than the caller means.
@@ -271,7 +274,8 @@ func NewStore(dir string) *Store { return &Store{root: dir, Flush: fsync.Up} }
 // meanwhile, and publishes the entry. Everything is flushed to the disk before
 // Put returns, because the caller deletes the originals next. With
 // ErrNotDurable the entry is stored, but that is not known. An entry already
-// stored under the same id is replaced only once the new one is in place.
+// stored under the same id is replaced only once the new one is known to be on
+// the disk; ErrKeepsOld when that cannot be known.
 func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, error) {
 	if !entryIDRe.MatchString(e.ID) {
 		return Entry{}, fmt.Errorf("invalid archive id %q", e.ID)
@@ -316,6 +320,10 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	if flushed != nil && !errors.Is(flushed, errors.ErrUnsupported) {
 		return Entry{}, flushed
 	}
+	final := filepath.Join(s.root, e.ID)
+	if _, err := os.Lstat(final); err == nil && flushed != nil {
+		return Entry{}, fmt.Errorf("%w (%w)", ErrKeepsOld, flushed)
+	}
 	if err := Unchanged(e, sources); err != nil {
 		return Entry{}, err
 	}
@@ -323,7 +331,6 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 		return Entry{}, err
 	}
 
-	final := filepath.Join(s.root, e.ID)
 	old := ""
 	if _, err := os.Lstat(final); err == nil {
 		old = tmp + oldSuffix
@@ -333,7 +340,7 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 	}
 	err = os.Rename(tmp, final)
 	if err == nil {
-		if err = s.Flush(s.root); errors.Is(err, errors.ErrUnsupported) {
+		if err = s.Flush(s.root); old == "" && errors.Is(err, errors.ErrUnsupported) {
 			flushed, err = err, nil
 		} else if err != nil {
 			_ = os.Rename(final, tmp)

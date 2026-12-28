@@ -8,17 +8,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The two rights to make names in a directory: files and folders, or folders
-// alone, which is what an ordinary account has on C:\.
+// The rights to make names in a directory. GENERIC_WRITE has both and more. An
+// access list can give one alone: an ordinary account may add folders to C:\
+// but no files.
 const (
-	addNames   = windows.GENERIC_WRITE
+	addFiles   = windows.FILE_WRITE_DATA | windows.SYNCHRONIZE
 	addFolders = windows.FILE_APPEND_DATA | windows.SYNCHRONIZE
 )
 
 func syncDir(path string) error {
-	err := flushWith(path, addNames)
-	if errors.Is(err, fs.ErrPermission) {
-		err = flushWith(path, addFolders)
+	var err error
+	for _, access := range []uint32{windows.GENERIC_WRITE, addFiles, addFolders} {
+		if err = flushWith(path, access); !errors.Is(err, fs.ErrPermission) {
+			break
+		}
 	}
 	return err
 }
@@ -55,6 +58,17 @@ func flushResult(err error) error {
 	return err
 }
 
-// writable reports whether this account can make names in path: syncDir asked
-// for exactly that.
-func writable(_ string, err error) bool { return !errors.Is(err, fs.ErrPermission) }
+// notOurs reports whether another account owns path. syncDir was refused every
+// right to make names there, but an owner can have changed that afterwards.
+func notOurs(path string) bool {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return false
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return false
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	return err == nil && !owner.Equals(user.User.Sid)
+}

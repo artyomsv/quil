@@ -177,9 +177,13 @@ jobs:
   # with the first as soon as it merged. Git has no conflict concept for two
   # distinct ADDED paths.
   # These two packages decide whether the only other copy of a session may be
-  # deleted, and their Windows half is system calls that Linux cannot run.
-  windows-archive:
-    runs-on: windows-latest
+  # deleted, and that is different system calls on each platform.
+  archive-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4

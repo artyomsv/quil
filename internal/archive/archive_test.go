@@ -636,6 +636,16 @@ func TestStore_ADiskThatCannotFlushIsReported(t *testing.T) {
 	tr := session(t)
 	first, srcs := put(t, s, tr)
 	s.Flush = func(...string) error { return errors.ErrUnsupported }
+	// The entry from before could be lost with its replacement.
+	if _, err := s.Put(context.Background(), Entry{ID: testID, Pane: json.RawMessage(`{}`)}, srcs); !errors.Is(err, ErrKeepsOld) {
+		t.Errorf("Put over an entry = %v, want ErrKeepsOld", err)
+	}
+	if got, err := s.Get(testID); err != nil || got.Revision() != first.Revision() {
+		t.Fatalf("the entry from before is gone: %v", err)
+	}
+	if err := s.Remove(context.Background(), testID, first.Revision()); err != nil {
+		t.Fatal(err)
+	}
 	e, err := s.Put(context.Background(), Entry{ID: testID, Transcript: tr, Archived: time.Now(), Pane: json.RawMessage(`{}`)}, srcs)
 	if !errors.Is(err, ErrNotDurable) {
 		t.Fatalf("Put = %v, want ErrNotDurable", err)

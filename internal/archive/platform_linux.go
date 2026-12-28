@@ -31,7 +31,12 @@ func openElsewhere(ctx context.Context, paths []string) (bool, error) {
 }
 
 func leaseRefused(path string) (bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	// Without O_NONBLOCK the open waits, up to 45 s a file, for someone else's
+	// lease to end.
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.EAGAIN) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}

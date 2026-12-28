@@ -732,14 +732,15 @@ id, so nothing is translated. A field added to `PaneState` must go through
 - **Originals go all together or not at all** (`RemoveOriginals`): moved aside,
   then checked for another process that has one open (`openElsewhere`: a write
   lease on Linux, which sees every account and container where `/proc` does not;
-  `lsof` plus "no other account may write to it" on macOS; an exclusive open on
-  Windows), then deleted. Codex keeps its rollout
+  on macOS `lsof`, which shows this account only, plus `othersCanWrite`: mode,
+  access list, an agent another account runs; an exclusive open on Windows), then deleted. Codex keeps its rollout
   open, so a codex in another terminal would write into a deleted file. "Cannot
   tell" counts as open.
 - **A disk that cannot flush a directory keeps both copies.** `fsync.Up` flushes a
   directory and all above it. When the filesystem has no such call, `Put` and
   `Extract` succeed with `ErrNotDurable`: the archive keeps the originals, and
-  the restore keeps the entry for good.
+  the restore keeps the entry for good. `Put` over an older entry is refused
+  there (`ErrKeepsOld`), because replacing deletes the older one.
 - `workspaceSaveMu` covers "read the session, write workspace.json" for both
   `snapshot` and `saveWorkspaceNow`, so an older view cannot land last.
 - `Pane.archiving` makes restart, plugin fix and the lazy spawn refuse: a child

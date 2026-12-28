@@ -59,7 +59,9 @@ func flushResult(err error) error {
 }
 
 // notOurs reports whether another account owns path. syncDir was refused every
-// right to make names there, but an owner can have changed that afterwards.
+// right to make names there, but an owner can have changed that afterwards. What
+// an administrator makes belongs to the Administrators group, so a group of this
+// account counts too, also one that is switched off until the account elevates.
 func notOurs(path string) bool {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -69,6 +71,19 @@ func notOurs(path string) bool {
 	if err != nil || owner == nil {
 		return false
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	return err == nil && !owner.Equals(user.User.Sid)
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil || owner.Equals(user.User.Sid) {
+		return false
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return false
+	}
+	for _, g := range groups.AllGroups() {
+		if owner.Equals(g.Sid) {
+			return false
+		}
+	}
+	return true
 }

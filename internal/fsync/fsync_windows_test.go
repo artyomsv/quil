@@ -38,6 +38,9 @@ func TestNotOurs(t *testing.T) {
 	if !notOurs(windir) {
 		t.Errorf("%s belongs to the system", windir)
 	}
+	if notOurs(t.TempDir()) {
+		t.Error("our own directory, maybe through a group")
+	}
 	if notOurs(filepath.Join(t.TempDir(), "missing")) {
 		t.Error("an unknown owner must not be skipped")
 	}

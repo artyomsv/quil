@@ -437,10 +437,10 @@ func TestRemoveOriginals_KeepsASessionThatIsOpenElsewhere(t *testing.T) {
 	}
 }
 
-// macOS cannot show the open files of other accounts, so it never says "free".
-func TestOpenElsewhere_HasNoAnswerOnMacOS(t *testing.T) {
+// Only Linux and Windows can say that nobody has a file open.
+func TestOpenElsewhere_WhoCanAnswer(t *testing.T) {
 	_, err := openElsewhere(context.Background(), nil)
-	if got := errors.Is(err, errors.ErrUnsupported); got != (runtime.GOOS == "darwin") {
+	if got := errors.Is(err, errors.ErrUnsupported); got == (runtime.GOOS == "linux" || runtime.GOOS == "windows") {
 		t.Errorf("err = %v on %s", err, runtime.GOOS)
 	}
 }

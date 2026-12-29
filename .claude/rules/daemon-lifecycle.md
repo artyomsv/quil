@@ -766,6 +766,8 @@ id, so nothing is translated. A field added to `PaneState` must go through
   content is the same session, continued, and is kept.
 - **An entry's id is the pane's, so it comes back.** A restore and a delete carry
   the `rev` of the row the user saw, and a newer entry is refused (`ErrStale`).
+  A NEW pane never gets an archived id (`mintPaneID`), or archiving it would
+  replace another conversation. Mint pane ids nowhere else.
 - Only the FIRST resume candidate is archived. A later one is an older session.
 - Codex needs its hook record written before the spawn (`codexResumeTemplate`
   reads nothing else); Claude resumes from `PluginState`. A codex `Stop` puts

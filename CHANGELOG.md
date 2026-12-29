@@ -11,6 +11,28 @@ version section here and deletes them.
 
 ## [Unreleased]
 
+## [1.106.0] - 2026-12-29
+
+### Added
+- **Archive a session.** *Archive pane…* (right-click menu, `Alt+A`, or the
+  command palette) stops the agent of a Claude Code or Codex pane, closes the
+  pane and keeps its session. Quil deletes the agent's own session file only
+  after it has read the stored copy back and compared it. On macOS it always
+  keeps that file.
+- **Open it again.** *Archived sessions…* in the command palette, or `a` in the
+  `Ctrl+N` dialog, lists what is kept: title, agent, folder, branch and age.
+  `Enter` opens the session in a new tab with its name, note and input history.
+  If the folder is gone, Quil asks for another one. `d` then `y` deletes a
+  session for good.
+- The archive is on this machine only and holds no code. It does not protect
+  you from a dead disk.
+
+### Internal
+- **Release notes credit outside contributors on their own.** The release job looks up
+  who wrote each change and adds a Contributors section to the changelog, which the
+  release notes are copied from. A release with only `none-*` fragments keeps GitHub's
+  generated notes. The section used to be added by hand after the release.
+
 ## [1.105.3] - 2026-12-27
 
 ### Fixed

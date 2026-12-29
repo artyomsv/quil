@@ -98,6 +98,8 @@ func dispatchHookEvent(env HookEnv, in codexStdin, nowMs int64) error {
 			truncate("Needs approval: "+in.ToolName, hookevents.MaxTitleBytes), hookevents.SeverityWarning,
 			map[string]string{"tool": truncate(in.ToolName, hookevents.MaxDataValueBytes)})
 	case "Stop":
+		// Ahead of the off check: the record is not a notification.
+		recordTranscriptPath(env, in.SessionID, in.TranscriptPath)
 		// Off mode is checked before the usage read so a disabled tier never
 		// pays the rollout retries for a line that will not be written.
 		if env.Mode == "off" {

@@ -109,6 +109,7 @@ var ErrNotQuilHome = errors.New("not a quil folder")
 
 // quilHomeNames are the top-level folders quil writes in QUIL_HOME.
 var quilHomeNames = map[string]bool{
+	"archive": true,
 	"buffers": true, "claudehook": true, "codexhook": true, "events": true,
 	"history": true, "mcp-logs": true, "notes": true, "notes-conflicts": true,
 	"opencodehook": true, "paste": true, "plugins": true, "sandbox": true,

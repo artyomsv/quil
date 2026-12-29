@@ -134,6 +134,11 @@ jobs:
           # the socket and tokens.json; vet type-checks their tests as well.
           GOOS=windows go build ./internal/ipc/...
           GOOS=windows go vet ./internal/ipc/...
+          # The archive deletes session files on the word of these per-OS files.
+          for os in windows darwin freebsd; do
+            GOOS=$os go build ./internal/archive/... ./internal/fsync/...
+            GOOS=$os go vet ./internal/archive/... ./internal/fsync/...
+          done
 
       - name: shellcheck
         run: shellcheck -S warning scripts/*.sh
@@ -174,6 +179,22 @@ jobs:
   # PR editing the same anchor line made the second of two parallel PRs conflict
   # with the first as soon as it merged. Git has no conflict concept for two
   # distinct ADDED paths.
+  # These two packages decide whether the only other copy of a session may be
+  # deleted, and that is different system calls on each platform.
+  archive-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
+        with:
+          go-version: '1.25'
+      - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/...
+
   changelog:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

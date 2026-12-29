@@ -203,6 +203,24 @@ type Daemon struct {
 	// goroutines until the daemon is starved.
 	sessionScanning atomic.Bool
 
+	// archiveBusy is the one slot for changing the session archive (archive,
+	// restore, delete); archiveListing is the one for reading its list.
+	archiveBusy    atomic.Bool
+	archiveListing atomic.Bool
+	// archiveStuck counts the work that outlived its deadline in a disk call
+	// and gave its slot back (holdArchiveSlot). archiveReady closes when a crash's
+	// leftovers are put right; nil in a daemon that was not started.
+	// archiveWatch counts removeWhenResumed.
+	archiveStuck atomic.Int32
+	archiveReady chan struct{}
+	archiveWatch sync.WaitGroup
+	// archivedGens is the PTY run number each archived pane ended with.
+	archivedGenMu sync.Mutex
+	archivedGens  map[string]uint64
+	// workspaceSaveMu makes "read the session, write workspace.json" one step,
+	// so an older view never lands on top of a newer one (saveWorkspaceNow).
+	workspaceSaveMu sync.Mutex
+
 	// pasteCopying is the single-flight guard for paste_image_req: each copy
 	// holds an image of up to ipc.MaxPasteImageBytes and two sbx calls, so
 	// an unguarded handler would let a looping client stack them.
@@ -570,6 +588,8 @@ func (d *Daemon) Start() error {
 		log.Printf("warning: %v — the TCP listener stays off", err)
 	}
 
+	d.recoverArchive()
+
 	sockPath := config.SocketPath()
 	d.server = ipc.NewServer(sockPath, d.handleMessage, d.onClientDisconnect)
 
@@ -851,18 +871,12 @@ func (d *Daemon) snapshot() {
 	// allowed a pane create/destroy between the two calls to slip through
 	// — the workspace.json said N panes while the buffer flush iterated
 	// N±1, surfacing as the "snapshot pane count oscillation" bug.
-	view := d.session.SnapshotView()
+	d.workspaceSaveMu.Lock()
+	view, state := d.diskState()
 	tabs, panesByTab := view.tabs, view.panesByTab
-	state := d.workspaceStateFromView(view, false)
-	// Written here explicitly, because workspaceStateFromView leaves it out
-	// (the broadcast adds its own in buildWorkspaceState): restoreWorkspace
-	// turns it into a short reservation so the previous size master gets its
-	// slot back after a restart, and the reattach resizes nothing.
-	if id := d.masterID(); id != "" {
-		state.SizeMaster = &id
-	}
-
-	if err := persist.Save(config.WorkspacePath(), state); err != nil {
+	err := persist.Save(config.WorkspacePath(), state)
+	d.workspaceSaveMu.Unlock()
+	if err != nil {
 		log.Printf("snapshot workspace: %v", err)
 	}
 
@@ -929,6 +943,33 @@ func (d *Daemon) snapshot() {
 	log.Printf("snapshot: %d tabs, %d panes, %d buffers (%d bytes), took %v",
 		len(tabs), len(activePaneIDs), len(buffers), totalBytes, time.Since(start).Round(time.Millisecond))
 	d.markSnapshotDone()
+}
+
+// diskState is one view of the session and the form it is saved in.
+func (d *Daemon) diskState() (sessionView, ipc.WorkspaceState) {
+	view := d.session.SnapshotView()
+	state := d.workspaceStateFromView(view, false)
+	// Written here explicitly, because workspaceStateFromView leaves it out
+	// (the broadcast adds its own in buildWorkspaceState): restoreWorkspace
+	// turns it into a short reservation so the previous size master gets its
+	// slot back after a restart, and the reattach resizes nothing.
+	if id := d.masterID(); id != "" {
+		state.SizeMaster = &id
+	}
+	return view, state
+}
+
+// saveWorkspaceNow writes workspace.json and flushes it to the disk before it
+// returns, for a caller whose next step deletes what the old file still needs.
+// Safe from any goroutine; ghost buffers are left to snapshot.
+func (d *Daemon) saveWorkspaceNow() error {
+	d.workspaceSaveMu.Lock()
+	defer d.workspaceSaveMu.Unlock()
+	_, state := d.diskState()
+	if err := persist.Save(config.WorkspacePath(), state); err != nil {
+		return err
+	}
+	return persist.Flush(config.WorkspacePath())
 }
 
 // markSnapshotDone records "a snapshot completed now" for snapshotWatchdog,
@@ -1104,185 +1145,7 @@ func (d *Daemon) restoreWorkspace() error {
 				if paneData == nil {
 					paneData = map[string]any{}
 				}
-				cwd, _ := paneData["cwd"].(string)
-				name, _ := paneData["name"].(string)
-				paneType, _ := paneData["type"].(string)
-				if paneType == "" {
-					paneType = "terminal" // backward compatible
-				}
-				instanceName, _ := paneData["instance_name"].(string)
-
-				// Restore plugin state
-				var pluginState map[string]string
-				if ps, ok := paneData["plugin_state"].(map[string]any); ok {
-					pluginState = make(map[string]string, len(ps))
-					for k, v := range ps {
-						if s, ok := v.(string); ok {
-							pluginState[k] = s
-						}
-					}
-				}
-
-				// Restore instance args
-				var instanceArgs []string
-				if ia, ok := paneData["instance_args"].([]any); ok {
-					for _, a := range ia {
-						if s, ok := a.(string); ok {
-							instanceArgs = append(instanceArgs, s)
-						}
-					}
-				}
-
-				// Restore last known size (JSON numbers decode as float64;
-				// absent on pre-size snapshots → stays 0 and respawn falls
-				// back to the default PTY dimensions).
-				cols, _ := paneData["cols"].(float64)
-				rows, _ := paneData["rows"].(float64)
-				// A snapshot written while the console-less-client bug was
-				// live holds 1x1 for every pane, and the PTY constructor is not
-				// the only reader of the pair: streamPTYOutput's first-output
-				// callback re-applies it through resizeKick the moment the
-				// child writes a byte, redrawKick jiggles with it on attach,
-				// and snapshot() writes it straight back out — so the poison
-				// outlives every restart and re-flows the transcript to one
-				// column however the PTY was sized. Normalising HERE, where the
-				// pair enters the daemon, disarms all of them at once.
-				//
-				// 0 is the field's documented "unknown" (see Pane.Cols): the
-				// respawn falls back to the default dimensions, resizeKick
-				// no-ops, and snapshot() persists only a positive pair — so the
-				// first real client resize establishes the truth.
-				if degenerateSize(int(cols), int(rows)) {
-					cols, rows = 0, 0
-				}
-				muted, _ := paneData["muted"].(bool)
-				convertedFrom, _ := paneData["converted_from"].(string)
-				adopted, _ := paneData["adopted"].(bool)
-				eager, _ := paneData["eager"].(bool)
-				pinnedAttention, _ := paneData["pinned_attention"].(bool)
-				markedForDeletion, _ := paneData["marked_for_deletion"].(bool)
-				// The two marks are mutually exclusive, and handleUpdatePane is
-				// not the only way a pane acquires them — a file can carry any
-				// pair of booleans. Applying the handler's tie-break here too
-				// makes the invariant structural rather than a property of the
-				// one code path that happens to enforce it, so a snapshot
-				// written by an older build, edited by hand, or produced by some
-				// later write path cannot restore a pane wearing both. Left
-				// unresolved the state renders INCONSISTENTLY — paneRow gives
-				// the pin the glyph and the mark the suffix while the border
-				// gives its colour to the mark — and nothing self-heals it.
-				if markedForDeletion {
-					pinnedAttention = false
-				}
-				unseen, _ := paneData["unseen"].(bool)
-				worktreeOwned, _ := paneData["worktree_owned"].(bool)
-				quilMCP, _ := paneData["quil_mcp"].(bool)
-				worktreePath, _ := paneData["worktree_path"].(string)
-				worktreeToken, _ := paneData["worktree_token"].(string)
-				worktreeInterrupted, _ := paneData["worktree_interrupted"].(bool)
-				sandboxImage, _ := paneData["sandbox_image"].(string)
-				sandboxAuth, _ := paneData["sandbox_auth"].(string)
-				sandboxClaudeConfig, _ := paneData["sandbox_claude_config"].(string)
-				sandboxBackend, _ := paneData["sandbox_backend"].(string)
-				sandboxName, _ := paneData["sandbox_name"].(string)
-				containerCWD, _ := paneData["container_cwd"].(string)
-				// note_rev absent (a pre-3b snapshot) with a note file present
-				// means the local TUI kept a note for this daemon's own pane:
-				// adopt it as rev 1 so it is served rather than shadowed.
-				noteRev, hasNoteRev := paneData["note_rev"].(float64)
-				// A corrupt value (negative, NaN) reads as absent: converting it
-				// to uint64 is undefined. A huge one is capped for the same
-				// reason; the cap still outranks any revision a client can have
-				// seen.
-				if noteRev < 0 || noteRev != noteRev {
-					noteRev, hasNoteRev = 0, false
-				}
-				if noteRev > maxPersistedNoteRev {
-					noteRev = maxPersistedNoteRev
-				}
-				if !hasNoteRev && noteFileExists(paneID) {
-					noteRev = 1
-				}
-				// The persisted type carries a sandbox prefix; strip it here
-				// so the registry lookup finds the plugin. spawnPane does the
-				// same, and re-derives "is this sandboxed" from either half —
-				// a snapshot written by a version that had only one of them
-				// still restores correctly.
-				paneType, _ = splitSandboxType(paneType)
-
-				pane := &Pane{
-					ID:           paneID,
-					TabID:        tabID,
-					CWD:          cwd,
-					Name:         name,
-					Type:         paneType,
-					Cols:         int(cols),
-					Rows:         int(rows),
-					PluginState:  pluginState,
-					InstanceName: instanceName,
-					InstanceArgs: instanceArgs,
-					OutputBuf:    ringbuf.NewRingBuffer(d.session.bufSize),
-					Muted:        muted,
-					Eager:        eager,
-
-					ConvertedFromTerminal: convertedFrom,
-					Adopted:               adopted,
-
-					SandboxImage: sandboxImage,
-					// Absent on a pre-choice snapshot → empty, which follows
-					// [sandbox] auth. That is the same behaviour those panes
-					// had before the choice existed, so a restore cannot move
-					// a pane to a mode it was never opened in.
-					SandboxAuth: sandboxAuth,
-					// Absent on an older snapshot → empty, which follows
-					// [sandbox] shared_claude_config — the behaviour those
-					// panes had before the choice existed.
-					SandboxClaudeConfig: sandboxClaudeConfig,
-					SandboxBackend:      sandboxBackend, // absent (docker, or older than sbx) → docker
-					// Absent → empty, the profile mode. Not validated here: the
-					// spawn refuses a bad name, which keeps the pane visible
-					// rather than moving it to another cage.
-					SandboxName:  sandboxName,
-					ContainerCWD: containerCWD,
-					// Absent on pre-pin snapshots → false, which is the only
-					// safe default: inventing a mark the user never set would
-					// put a "look here" on a pane with nothing to look at, and
-					// the mark is deliberately un-clearable by anything but the
-					// user.
-					PinnedAttention: pinnedAttention,
-					// Absent on pre-mark snapshots → false, and false is the
-					// only safe default in this direction too: inventing a
-					// deletion mark would invite the user to close a pane that
-					// is still doing work.
-					MarkedForDeletion: markedForDeletion,
-					// Absent on pre-mark snapshots → false: a pane nobody
-					// recorded a completion for has nothing to look at.
-					Unseen: unseen,
-					// Absent on pre-worktree snapshots → false, which is the
-					// right default: a pane nobody recorded as owning a
-					// worktree keeps the ordinary CWD fallback.
-					WorktreeOwned: worktreeOwned,
-					QuilMCP:       quilMCP,
-					// Absent on every snapshot written before the marker
-					// existed → false, so such a pane restores exactly as it
-					// did before: a shell in whatever CWD was recorded. The
-					// marker only ever ADDS a refusal.
-					WorktreeInterrupted: worktreeInterrupted,
-					// Absent on any snapshot written before the path was
-					// recorded → empty, and an owned pane with no path is never
-					// offered for close-time removal. That degradation is
-					// deliberate: the only directory such a pane can name is its
-					// CWD, which is the value that cannot be trusted for a
-					// force-delete.
-					WorktreePath: worktreePath,
-					// Absent on a snapshot from before checkout identities → empty,
-					// and such a worktree is never removed on close (fail closed).
-					WorktreeToken: worktreeToken,
-				}
-				// NoteRev is atomic.Uint64: cannot be set in the struct
-				// literal above, so it is stored once here, before the pane
-				// is published to any other goroutine.
-				pane.NoteRev.Store(uint64(noteRev))
+				pane := d.savedPane(paneID, tabID, paneData)
 
 				// Load ghost buffer from disk
 				if bufData, err := persist.LoadBuffer(bufDir, paneID); err == nil && len(bufData) > 0 {
@@ -1316,6 +1179,192 @@ func (d *Daemon) restoreWorkspace() error {
 	d.restored = true
 	log.Printf("restored %d tabs, %d panes from disk", len(tabs), restoredPanes)
 	return nil
+}
+
+// savedPane rebuilds a pane from the form the workspace snapshot writes it in.
+// Shared by the restore at daemon start and by opening an archived session, so
+// a field added to the snapshot reaches both.
+func (d *Daemon) savedPane(paneID, tabID string, paneData map[string]any) *Pane {
+	cwd, _ := paneData["cwd"].(string)
+	name, _ := paneData["name"].(string)
+	paneType, _ := paneData["type"].(string)
+	if paneType == "" {
+		paneType = "terminal" // backward compatible
+	}
+	instanceName, _ := paneData["instance_name"].(string)
+
+	// Restore plugin state
+	var pluginState map[string]string
+	if ps, ok := paneData["plugin_state"].(map[string]any); ok {
+		pluginState = make(map[string]string, len(ps))
+		for k, v := range ps {
+			if s, ok := v.(string); ok {
+				pluginState[k] = s
+			}
+		}
+	}
+
+	// Restore instance args
+	var instanceArgs []string
+	if ia, ok := paneData["instance_args"].([]any); ok {
+		for _, a := range ia {
+			if s, ok := a.(string); ok {
+				instanceArgs = append(instanceArgs, s)
+			}
+		}
+	}
+
+	// Restore last known size (JSON numbers decode as float64;
+	// absent on pre-size snapshots → stays 0 and respawn falls
+	// back to the default PTY dimensions).
+	cols, _ := paneData["cols"].(float64)
+	rows, _ := paneData["rows"].(float64)
+	// A snapshot written while the console-less-client bug was
+	// live holds 1x1 for every pane, and the PTY constructor is not
+	// the only reader of the pair: streamPTYOutput's first-output
+	// callback re-applies it through resizeKick the moment the
+	// child writes a byte, redrawKick jiggles with it on attach,
+	// and snapshot() writes it straight back out — so the poison
+	// outlives every restart and re-flows the transcript to one
+	// column however the PTY was sized. Normalising HERE, where the
+	// pair enters the daemon, disarms all of them at once.
+	//
+	// 0 is the field's documented "unknown" (see Pane.Cols): the
+	// respawn falls back to the default dimensions, resizeKick
+	// no-ops, and snapshot() persists only a positive pair — so the
+	// first real client resize establishes the truth.
+	if degenerateSize(int(cols), int(rows)) {
+		cols, rows = 0, 0
+	}
+	muted, _ := paneData["muted"].(bool)
+	convertedFrom, _ := paneData["converted_from"].(string)
+	adopted, _ := paneData["adopted"].(bool)
+	eager, _ := paneData["eager"].(bool)
+	pinnedAttention, _ := paneData["pinned_attention"].(bool)
+	markedForDeletion, _ := paneData["marked_for_deletion"].(bool)
+	// The two marks are mutually exclusive, and handleUpdatePane is
+	// not the only way a pane acquires them — a file can carry any
+	// pair of booleans. Applying the handler's tie-break here too
+	// makes the invariant structural rather than a property of the
+	// one code path that happens to enforce it, so a snapshot
+	// written by an older build, edited by hand, or produced by some
+	// later write path cannot restore a pane wearing both. Left
+	// unresolved the state renders INCONSISTENTLY — paneRow gives
+	// the pin the glyph and the mark the suffix while the border
+	// gives its colour to the mark — and nothing self-heals it.
+	if markedForDeletion {
+		pinnedAttention = false
+	}
+	unseen, _ := paneData["unseen"].(bool)
+	worktreeOwned, _ := paneData["worktree_owned"].(bool)
+	quilMCP, _ := paneData["quil_mcp"].(bool)
+	worktreePath, _ := paneData["worktree_path"].(string)
+	worktreeToken, _ := paneData["worktree_token"].(string)
+	worktreeInterrupted, _ := paneData["worktree_interrupted"].(bool)
+	sandboxImage, _ := paneData["sandbox_image"].(string)
+	sandboxAuth, _ := paneData["sandbox_auth"].(string)
+	sandboxClaudeConfig, _ := paneData["sandbox_claude_config"].(string)
+	sandboxBackend, _ := paneData["sandbox_backend"].(string)
+	sandboxName, _ := paneData["sandbox_name"].(string)
+	containerCWD, _ := paneData["container_cwd"].(string)
+	// note_rev absent (a pre-3b snapshot) with a note file present
+	// means the local TUI kept a note for this daemon's own pane:
+	// adopt it as rev 1 so it is served rather than shadowed.
+	noteRev, hasNoteRev := paneData["note_rev"].(float64)
+	// A corrupt value (negative, NaN) reads as absent: converting it
+	// to uint64 is undefined. A huge one is capped for the same
+	// reason; the cap still outranks any revision a client can have
+	// seen.
+	if noteRev < 0 || noteRev != noteRev {
+		noteRev, hasNoteRev = 0, false
+	}
+	if noteRev > maxPersistedNoteRev {
+		noteRev = maxPersistedNoteRev
+	}
+	if !hasNoteRev && noteFileExists(paneID) {
+		noteRev = 1
+	}
+	// The persisted type carries a sandbox prefix; strip it here
+	// so the registry lookup finds the plugin. spawnPane does the
+	// same, and re-derives "is this sandboxed" from either half —
+	// a snapshot written by a version that had only one of them
+	// still restores correctly.
+	paneType, _ = splitSandboxType(paneType)
+
+	pane := &Pane{
+		ID:           paneID,
+		TabID:        tabID,
+		CWD:          cwd,
+		Name:         name,
+		Type:         paneType,
+		Cols:         int(cols),
+		Rows:         int(rows),
+		PluginState:  pluginState,
+		InstanceName: instanceName,
+		InstanceArgs: instanceArgs,
+		OutputBuf:    ringbuf.NewRingBuffer(d.session.bufSize),
+		Muted:        muted,
+		Eager:        eager,
+
+		ConvertedFromTerminal: convertedFrom,
+		Adopted:               adopted,
+
+		SandboxImage: sandboxImage,
+		// Absent on a pre-choice snapshot → empty, which follows
+		// [sandbox] auth. That is the same behaviour those panes
+		// had before the choice existed, so a restore cannot move
+		// a pane to a mode it was never opened in.
+		SandboxAuth: sandboxAuth,
+		// Absent on an older snapshot → empty, which follows
+		// [sandbox] shared_claude_config — the behaviour those
+		// panes had before the choice existed.
+		SandboxClaudeConfig: sandboxClaudeConfig,
+		SandboxBackend:      sandboxBackend, // absent (docker, or older than sbx) → docker
+		// Absent → empty, the profile mode. Not validated here: the
+		// spawn refuses a bad name, which keeps the pane visible
+		// rather than moving it to another cage.
+		SandboxName:  sandboxName,
+		ContainerCWD: containerCWD,
+		// Absent on pre-pin snapshots → false, which is the only
+		// safe default: inventing a mark the user never set would
+		// put a "look here" on a pane with nothing to look at, and
+		// the mark is deliberately un-clearable by anything but the
+		// user.
+		PinnedAttention: pinnedAttention,
+		// Absent on pre-mark snapshots → false, and false is the
+		// only safe default in this direction too: inventing a
+		// deletion mark would invite the user to close a pane that
+		// is still doing work.
+		MarkedForDeletion: markedForDeletion,
+		// Absent on pre-mark snapshots → false: a pane nobody
+		// recorded a completion for has nothing to look at.
+		Unseen: unseen,
+		// Absent on pre-worktree snapshots → false, which is the
+		// right default: a pane nobody recorded as owning a
+		// worktree keeps the ordinary CWD fallback.
+		WorktreeOwned: worktreeOwned,
+		QuilMCP:       quilMCP,
+		// Absent on every snapshot written before the marker
+		// existed → false, so such a pane restores exactly as it
+		// did before: a shell in whatever CWD was recorded. The
+		// marker only ever ADDS a refusal.
+		WorktreeInterrupted: worktreeInterrupted,
+		// Absent on any snapshot written before the path was
+		// recorded → empty, and an owned pane with no path is never
+		// offered for close-time removal. That degradation is
+		// deliberate: the only directory such a pane can name is its
+		// CWD, which is the value that cannot be trusted for a
+		// force-delete.
+		WorktreePath: worktreePath,
+		// Absent on a snapshot from before checkout identities → empty,
+		// and such a worktree is never removed on close (fail closed).
+		WorktreeToken: worktreeToken,
+	}
+	// NoteRev is atomic.Uint64: cannot be set in the struct
+	// literal above, so it is stored once here, before the pane
+	// is published to any other goroutine.
+	pane.NoteRev.Store(uint64(noteRev))
+	return pane
 }
 
 // parseRestoredProjects turns the disk-loaded "projects" list (already
@@ -1543,6 +1592,12 @@ func (d *Daemon) ensurePaneSpawned(pane *Pane) {
 	defer pane.spawnMu.Unlock()
 	if pane.PTY != nil || !pane.Pending.Load() {
 		return
+	}
+	pane.PluginMu.Lock()
+	archiving := pane.archiving
+	pane.PluginMu.Unlock()
+	if archiving {
+		return // stays deferred: archivePane is moving its session file
 	}
 	d.spawnRestoredPane(pane)
 	pane.Pending.Store(false)
@@ -1886,6 +1941,16 @@ func (d *Daemon) handleMessage(conn *ipc.Conn, msg *ipc.Message) {
 		d.handleNoteSet(conn, msg, release)
 	case ipc.MsgSharedImport:
 		d.handleSharedImport(conn, msg)
+	case ipc.MsgArchivePaneReq:
+		d.touchClientInput(conn)
+		d.handleArchivePaneReq(conn, msg)
+	case ipc.MsgArchiveListReq:
+		d.handleArchiveListReq(conn, msg)
+	case ipc.MsgArchiveRestoreReq:
+		d.touchClientInput(conn)
+		d.handleArchiveRestoreReq(conn, msg)
+	case ipc.MsgArchiveDeleteReq:
+		d.handleArchiveDeleteReq(conn, msg)
 
 	// MCP request-response
 	case ipc.MsgListProjectsReq:
@@ -3564,6 +3629,16 @@ func (d *Daemon) replacePaneAt(payload ipc.CreatePanePayload, cwd, paneType stri
 // open+stat+close on it 5x/s. Production 2026-08-18: 349 files for 37 live
 // panes, ~7,000 handle ops/sec, 21% of a core in kernel time.
 func (d *Daemon) cleanupPaneArtifacts(paneID string) {
+	d.cleanupPaneRuntime(paneID)
+	d.removeSessionRecords(paneID)
+	if err := os.Remove(panehistory.Path(config.QuilDir(), paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("cleanup pane %s: remove history: %v", paneID, err)
+	}
+}
+
+// cleanupPaneRuntime is the part of cleanupPaneArtifacts that touches no file a
+// restore could need: archivePane removes those itself, in its own order.
+func (d *Daemon) cleanupPaneRuntime(paneID string) {
 	// Delegated tasks aimed at this pane end here, with the reason, because
 	// this is the one funnel every destruction path shares and nothing else
 	// can end them: the task state machine only advances on events for a pane
@@ -3581,14 +3656,15 @@ func (d *Daemon) cleanupPaneArtifacts(paneID string) {
 		d.hookIngester.Cancel(paneID)
 	}
 	d.forgetSbxHooks(paneID)
-	for _, name := range paneSessionRecordNames(paneID) {
+}
+
+// removeSessionRecords deletes what the hooks recorded about the pane's session.
+func (d *Daemon) removeSessionRecords(paneID string) {
+	for _, name := range append(paneSessionRecordNames(paneID), codexhook.TranscriptNames(config.QuilDir(), paneID)...) {
 		p := filepath.Join(config.SessionsDir(), name)
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("cleanup pane %s: remove session id %s: %v", paneID, name, err)
 		}
-	}
-	if err := os.Remove(panehistory.Path(config.QuilDir(), paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("cleanup pane %s: remove history: %v", paneID, err)
 	}
 }
 
@@ -4203,6 +4279,8 @@ func (d *Daemon) notifyPaneDestroyed(pane *Pane, by string) {
 	title := "Pane closed"
 	if by == "mcp" {
 		title = "Pane closed by MCP agent"
+	} else if by == "archive" {
+		title = "Pane archived"
 	}
 	d.emitEvent(PaneEvent{
 		ID:        uuid.New().String(),
@@ -8412,7 +8490,14 @@ func (d *Daemon) handleRestartPaneReq(conn *ipc.Conn, msg *ipc.Message) {
 	pane.PluginMu.Lock()
 	preparing := pane.PreparingWorktree
 	fixing := pane.FixLabel
+	archiving := pane.archiving
 	pane.PluginMu.Unlock()
+	if archiving {
+		pane.lifecycleMu.Unlock()
+		log.Printf("restart pane %s: refused, it is being archived", pane.ID)
+		respondTo(conn, msg.ID, ipc.MsgRestartPaneResp, ipc.RestartPaneRespPayload{PaneID: req.PaneID})
+		return
+	}
 	if preparing != "" {
 		pane.lifecycleMu.Unlock()
 		log.Printf("restart pane %s: refused, still creating worktree %s", pane.ID, preparing)

@@ -111,3 +111,21 @@ func TestIsValidSessionID(t *testing.T) {
 		}
 	}
 }
+
+// The record a restore writes must be the one the resume path reads.
+func TestWritePersistedSession(t *testing.T) {
+	const id = "00000000-0000-4000-8000-00000000aaaa"
+	dir := t.TempDir()
+	if err := WritePersistedSession(dir, "pane-0000aaaa", id, "/TEST/rollout.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ReadPersistedSession(dir, "pane-0000aaaa")
+	if err != nil || rec.ID != id || rec.TranscriptPath != "/TEST/rollout.jsonl" {
+		t.Errorf("record = %+v, %v", rec, err)
+	}
+	for _, bad := range [][3]string{{"", "pane-0000aaaa", id}, {dir, "../x", id}, {dir, "pane-0000aaaa", "TEST"}} {
+		if err := WritePersistedSession(bad[0], bad[1], bad[2], ""); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}

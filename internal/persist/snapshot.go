@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+
+	"github.com/artyomsv/quil/internal/fsync"
 )
 
 // Save writes workspace state as JSON to path atomically. state is typically
@@ -40,6 +43,26 @@ func Save(path string, state any) error {
 	}
 
 	return nil
+}
+
+// Flush forces the file at path, and the names that lead to it, to the disk. A
+// disk that cannot confirm that is an error.
+// Save does not: it runs every few seconds, and an old workspace after a power
+// cut is fine for it. A caller that deletes data the old one needs is not.
+func Flush(path string) error {
+	// Opened for writing because Windows refuses to flush a read-only handle.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return fsync.Up(filepath.Dir(path))
 }
 
 // Load reads workspace state from a JSON file.

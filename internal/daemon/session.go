@@ -209,6 +209,10 @@ type Pane struct {
 	fixArgv  []string
 	fixThen  string
 	fixGen   uint64
+	// archiving is set while archivePane stops this pane's child and stores its
+	// session: a restart or a fix then would start a child that writes to the
+	// file being moved, so both are refused. Runtime-only. PluginMu-protected.
+	archiving bool
 	// sbxLoginNeeded says the last preparation of this sbx pane failed
 	// because sbx is not signed in to Docker (sandbox_sbx_login.go). It gates
 	// the "Sign in" button's request, and the successful sign-in starts every
@@ -1387,6 +1391,17 @@ func (sm *SessionManager) TabProjectID(id string) (string, bool) {
 		return "", false
 	}
 	return tab.ProjectID, true
+}
+
+// TabName reads a tab's name under the session lock, for TabProjectID's
+// reason: UpdateTab writes it. Empty for an unknown tab.
+func (sm *SessionManager) TabName(id string) string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if tab, ok := sm.tabs[id]; ok {
+		return tab.Name
+	}
+	return ""
 }
 
 // TabLayoutRev is a tab's stored-tree revision, 0 for an unknown tab.

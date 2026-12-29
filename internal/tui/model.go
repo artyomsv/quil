@@ -485,6 +485,9 @@ const (
 
 	// agentwt_dialog.go
 	dialogAgentWorktrees
+
+	// archive_dialog.go
+	dialogArchive
 )
 
 // tuiClient is the subset of *ipc.Client the TUI uses on the Model. Defined
@@ -758,9 +761,13 @@ type Model struct {
 	confirmRowCapSet   bool
 	// agentWT is the Worktrees… view (agentwt_dialog.go).
 	agentWT        agentWTView
-	upgradeQueue   []upgradePrompt  // hosts waiting to be ASKED about provisioning; see enqueueUpgradePrompt
-	devMode        bool             // true when QUIL_HOME is set
-	pluginRegistry *plugin.Registry // plugin registry (shared with daemon)
+	archive        archiveView
+	archivePaneGen string                       // the archive_pane_req in flight, "" when none
+	archiveTarget  archiveTarget                // the pane the archive confirm is about
+	archiveTabs    map[string]archiveTabRequest // by restore generation
+	upgradeQueue   []upgradePrompt              // hosts waiting to be ASKED about provisioning; see enqueueUpgradePrompt
+	devMode        bool                         // true when QUIL_HOME is set
+	pluginRegistry *plugin.Registry             // plugin registry (shared with daemon)
 	// destAvail records what each REMOTE daemon said about its OWN registry,
 	// keyed by destination. Absent means "that machine has not answered for
 	// itself" and falls back to the local registry's own detection — see
@@ -3315,6 +3322,13 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 			// Outside edit mode the generic arm below misses it, and the paste
 			// would be typed into the hidden pane behind the page.
 			return m, nil
+		} else if m.dialog == dialogArchive && !m.dialogEdit {
+			// Nothing on the list takes a paste, and it must not be typed into
+			// the hidden pane behind it.
+			return m, nil
+		} else if m.dialog == dialogArchive {
+			m.appendArchiveFolder(msg.Content)
+			return m, nil
 		} else if m.dialog != dialogNone && m.dialogEdit {
 			m.dialogInput += sanitizeDialogInput(msg.Content)
 			return m, nil
@@ -4002,6 +4016,31 @@ func (m Model) Update(msg tea.Msg) (retModel tea.Model, retCmd tea.Cmd) {
 	case agentWTActMsg:
 		cmd := m.applyAgentWTAct(msg)
 		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archiveListMsg:
+		cmd := m.applyArchiveList(msg)
+		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archiveRestoreMsg:
+		cmd := m.applyArchiveRestore(msg)
+		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archiveDeleteMsg:
+		cmd := m.applyArchiveDelete(msg)
+		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archivePaneMsg:
+		cmd := m.applyArchivePane(msg)
+		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archiveRefusedMsg:
+		cmd := m.applyArchiveFailure(msg.typ, msg.gen, msg.text)
+		return m, tea.Batch(cmd, m.listenForMessages())
+
+	case archiveTimeoutMsg:
+		// Local timer: no re-arm.
+		cmd := m.applyArchiveFailure(msg.typ, msg.gen, errArchiveNoAnswer)
+		return m, cmd
 
 	case createPaneRespMsg:
 		// Same rule: an IPC response arm that returns a bare nil ends the
@@ -9630,6 +9669,12 @@ func (m Model) listenForMessages() tea.Cmd {
 			}
 			return agentWTActMsg{Resp: resp}
 
+		case ipc.MsgArchiveListResp, ipc.MsgArchiveRestoreResp, ipc.MsgArchiveDeleteResp, ipc.MsgArchivePaneResp:
+			if out := decodeArchiveMsg(msg); out != nil {
+				return out
+			}
+			return listenContinueMsg{}
+
 		case ipc.MsgCreatePaneResp:
 			var resp ipc.CreatePaneRespPayload
 			if err := msg.DecodePayload(&resp); err != nil {
@@ -9754,6 +9799,13 @@ func (m Model) listenForMessages() tea.Cmd {
 			// again rather than holding group sends for the whole session.
 			if msg.ID != "" && e.Type == ipc.MsgSharedImport {
 				return sharedImportErrMsg{dest: msg.Origin, id: msg.ID, text: e.Code + ": " + e.Message}
+			}
+			if msg.ID != "" && isArchiveReq(e.Type) {
+				text := e.Message
+				if text == "" || e.Code == ipc.ErrCodeUnknownType {
+					text = "refused (" + e.Code + ") — the daemon may be too old"
+				}
+				return archiveRefusedMsg{typ: e.Type, gen: msg.ID, text: text}
 			}
 			// A refused ordinary create: the only answer such a create gets.
 			if msg.ID != "" && (e.Type == ipc.MsgCreatePane || e.Type == ipc.MsgCreateTab) {

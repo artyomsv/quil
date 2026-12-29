@@ -192,7 +192,7 @@ func TestFrameBuilders_ReadSessionStateInOneHold(t *testing.T) {
 		})
 		callsByFunc[fn.Name.Name] = calls
 	}
-	for _, name := range []string{"buildWorkspaceState", "snapshot"} {
+	for _, name := range []string{"buildWorkspaceState", "diskState"} {
 		calls, ok := callsByFunc[name]
 		if !ok {
 			t.Fatalf("%s not found in daemon.go", name)
@@ -205,6 +205,13 @@ func TestFrameBuilders_ReadSessionStateInOneHold(t *testing.T) {
 			if calls[second] != 0 {
 				t.Errorf("%s calls %s: a second hold beside SnapshotView", name, second)
 			}
+		}
+	}
+	// Both writers of workspace.json go through diskState, and snapshot flushes
+	// the buffers of that same view.
+	for _, name := range []string{"snapshot", "saveWorkspaceNow"} {
+		if calls := callsByFunc[name]; calls["diskState"] != 1 || calls["session.SnapshotView"] != 0 || calls["session.SnapshotState"] != 0 {
+			t.Errorf("%s: want one diskState and no other session view, got %v", name, calls)
 		}
 	}
 	for _, name := range []string{"workspaceStateFromView", "workspaceStateFromSnapshot"} {

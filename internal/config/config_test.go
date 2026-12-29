@@ -573,3 +573,11 @@ func TestLoad_HooksCodexKnob(t *testing.T) {
 		t.Errorf("claude tier must keep its default beside a codex override, got %q", loaded.Notification.Hooks.Claude)
 	}
 }
+
+func TestArchiveDir_IsInQuilDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("QUIL_HOME", dir)
+	if got, want := config.ArchiveDir(), filepath.Join(dir, "archive"); got != want {
+		t.Errorf("ArchiveDir() = %q, want %q", got, want)
+	}
+}

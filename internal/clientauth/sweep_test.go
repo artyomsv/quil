@@ -33,6 +33,7 @@ var daemonToClient = []string{
 	ipc.MsgError, ipc.MsgWorkspaceState, ipc.MsgPaneOutput, ipc.MsgPaneEvent, ipc.MsgPaneSizes,
 	ipc.MsgPluginError, ipc.MsgLinkLost, ipc.MsgHighlightPane, ipc.MsgEventDismissed, ipc.MsgPaneSeen,
 	ipc.MsgAuthChallenge, ipc.MsgPluginFixResp, ipc.MsgPluginUpdateResp,
+	ipc.MsgArchivePaneResp, ipc.MsgArchiveListResp, ipc.MsgArchiveRestoreResp, ipc.MsgArchiveDeleteResp,
 }
 
 // msgConstants reads every Msg* string constant declared in internal/ipc's
@@ -202,6 +203,9 @@ var wantClassTable = map[string]Class{
 	ipc.MsgSharedImport:          ClassAct,
 	ipc.MsgCreateFromTemplateReq: ClassAct,
 	ipc.MsgPluginFixReq:          ClassAct,
+	ipc.MsgArchivePaneReq:        ClassAct,
+	ipc.MsgArchiveRestoreReq:     ClassAct,
+	ipc.MsgArchiveDeleteReq:      ClassAct,
 	// act: disclosure beyond the workspace.
 	ipc.MsgBrowseDirReq:           ClassAct,
 	ipc.MsgDirsExistReq:           ClassAct,
@@ -210,6 +214,7 @@ var wantClassTable = map[string]Class{
 	ipc.MsgWorktreeListReq:        ClassAct,
 	ipc.MsgWorktreeStatusReq:      ClassAct,
 	ipc.MsgAgentWorktreesReq:      ClassAct,
+	ipc.MsgArchiveListReq:         ClassAct,
 	ipc.MsgAgentWorktreeFactsReq:  ClassAct,
 	ipc.MsgAgentWorktreeActReq:    ClassAct,
 	ipc.MsgClaudeSessionsReq:      ClassAct,
@@ -262,6 +267,10 @@ var wantClassTable = map[string]Class{
 	ipc.MsgWorktreeListResp:        ClassNever,
 	ipc.MsgWorktreeStatusResp:      ClassNever,
 	ipc.MsgAgentWorktreesResp:      ClassNever,
+	ipc.MsgArchivePaneResp:         ClassNever,
+	ipc.MsgArchiveListResp:         ClassNever,
+	ipc.MsgArchiveRestoreResp:      ClassNever,
+	ipc.MsgArchiveDeleteResp:       ClassNever,
 	ipc.MsgAgentWorktreeFactsResp:  ClassNever,
 	ipc.MsgAgentWorktreeActResp:    ClassNever,
 	ipc.MsgDirsExistResp:           ClassNever,

@@ -20,6 +20,7 @@ const (
 	scopeShortcuts      = "shortcuts"
 	scopeProcesses      = "processes"
 	scopeAgentWT        = "agentwt"
+	scopeArchive        = "archive"
 	scopeSidebar        = "sidebar"
 	scopeCreatePane     = "createpane:" // + step
 	scopePlugins        = "plugins"
@@ -77,6 +78,12 @@ func (m Model) listFilterScope() string {
 		return scopeProcesses
 	case dialogAgentWorktrees:
 		return scopeAgentWT
+	case dialogArchive:
+		// While the folder is being typed "/" is ordinary input.
+		if m.dialogEdit {
+			return ""
+		}
+		return scopeArchive
 	case dialogCreatePane:
 		// Step 3 is three fixed placement rows: nothing to search.
 		if m.createPaneStep >= 0 && m.createPaneStep <= 2 {
@@ -139,6 +146,8 @@ func (m Model) listFilterReposition() func(m *Model, changed bool) {
 		return (*Model).snapProcCursor
 	case scopeAgentWT:
 		return (*Model).snapAgentWTCursor
+	case scopeArchive:
+		return (*Model).snapArchiveCursor
 	case scopeSidebar:
 		return (*Model).snapNotificationFilter
 	case scopePlugins, scopeGitRepoPick, scopeSettings, scopeNotifySettings:

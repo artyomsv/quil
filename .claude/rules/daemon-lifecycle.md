@@ -709,6 +709,82 @@ is by pane id, so only MCP `get_notifications` reports a stale tab.
 
 **Every redraw-key delivery goes through `sendRedrawKey` (`internal/daemon/redraw.go`), never `pane.EnqueueInput` directly.** A `redraw_key` is INPUT, so its meaning belongs to the receiving program — and claude-code v2.1.126 gave a REPEATED Ctrl+L a second one: in fullscreen rendering (the default for anyone whose first run was on or after 2026-05-06) two within TWO SECONDS run `/clear` and start a new conversation. `redrawKick` (attach, on a pane whose replay was skipped because the child restores its own history) and `repaintAfterResize` (the attaching client's first resize, which the same-size guard cannot suppress because a restored pane's `appliedCols/appliedRows` are zero) fire **~5 ms apart** on an ordinary restore-attach, so the pair discarded the conversation in every AI pane at once, unattended — issue #169, reproduced end to end 2026-08-19 against claude-code v2.1.235. The throttle is LEADING-EDGE IMMEDIATE, because the attach kick exists for a pane that is blank right now, with ONE coalesced trailing kick, because the suppressed one can be the one that mattered: a resize kick dropped after an attach kick leaves the pane painted at the old width, which is the overlapping banner `repaintAfterResize` was added for. The held kick compares the PTY it captured at arm time against the pane's current one — a restart swaps `pane.PTY` on the same `*Pane` and the fresh child gets its own attach and resize kicks, so delivering a stale one would pair with THOSE. `redrawKeyCooldown` must stay ABOVE the receiver's window (3 s against claude's 2 s) and `TestRedrawKeyCooldown_ExceedsClaudeClearWindow` pins it, because the number IS the fix. **The cooldown alone is not sufficient, and the reason is the same one that makes this bug exist at all: the window belongs to the CHILD, not to the daemon.** `sendRedrawKey` stamps at ENQUEUE, while the byte reaches the child whenever `inputWriter` drains it — and a child that has stopped reading its stdin (the documented 2026-06-11/12 wedge) parks that write for as long as it likes, so two kicks stamped three seconds apart still arrive back to back the moment it resumes. Two mechanisms close that, and BOTH are needed. First, `deferredRedrawKey` checks `inputWritten >= redrawSeq` (`Pane`'s atomic drain counters) and **DROPS** the held kick while the earlier one is still queued, rather than re-arming: the queued byte is itself the repaint and will be read at the child's current geometry, since the resize that asked for it already reached the PTY as a SIGWINCH. Second — and this is the half that is easy to miss — knowing the earlier kick LEFT the queue is not the same as knowing when: `markInputWritten` restamps `lastRedrawAt` at the moment the kick's write completes, so the cooldown runs from the child's receipt rather than from our enqueue, and `deferredRedrawKey` re-arms for the remainder when the stamp moved under it. Without that, a wedge that clears just before the timer fires delivers the pair ~100 ms apart from the child's point of view while every daemon-side clock reads three seconds. `TestSendRedrawKey_ImmediateKickSkippedWhileTheEarlierOneIsStillQueued` is built around exactly that divergence — an earlier version of it passed against code with the restamp deleted, which is why the timing in it is deliberate rather than incidental. The queued state gates SENDING only, never ARMING: a kick enqueued microseconds ago is still queued in the ordinary case, so skipping there would drop the resize kick on every reattach and bring back the stale-width paint permanently. `inputStopped` is in the same staleness test because `releasePanes` nils neither `PTY` nor `ExitCode`, so a kick firing during teardown otherwise reads a perfectly healthy pane. `spawnPane` clears `lastRedrawAt`/`redrawSeq` in the span that already zeroes `appliedCols/appliedRows`, for the same reason those are zeroed — a fresh child inheriting the old stamp sits blank for up to a cooldown in front of a live process. Note the fix could not live in `claude-code.toml`: a user's own copy overrides the embedded default, so a TOML change reaches no existing install — the same property documented above for the `ghost_buffer` schema bump. **Residual, deliberately accepted**: one kick still arms claude's "press again to /clear" hint, so a user's OWN Ctrl+L within two seconds of a reattach still clears. Removing that needs a repaint trigger with no keyboard semantics (claude enables focus reporting, `?1004h`), which is measured work, not a guess.
 
+## Session archive (`archive.go`, `internal/archive/`)
+
+`archive_pane_req` stores an agent pane's session under
+`$QUIL_HOME/archive/<pane id>/` and closes the pane; `archive_restore_req`
+rebuilds it under the SAME pane id through `savedPane`, the builder
+`restoreWorkspace` uses. Notes, history and session records are keyed by pane
+id, so nothing is translated. A field added to `PaneState` must go through
+`savedPane`, or both restores lose it.
+
+- **Order is the safety.** Stop the agent, copy, read back, compare, flush,
+  publish by rename, close the pane, `saveWorkspaceNow`, and only then delete the
+  session records and originals. An earlier failure keeps the pane, with the
+  reason in `SpawnError`; a failed save keeps the originals. A restore is:
+  extract, spawn, live for `archiveResumeSettle`, answer. `requestSnapshot` is no
+  substitute for `saveWorkspaceNow`: it only queues a save.
+- **Only the agent's own report ends an entry.** `removeWhenResumed` waits for a
+  SessionStart record of this session that is newer than the start, then flushes
+  the codex record and the workspace, then deletes. A live process proves
+  nothing. With no report the entry stays, which is safe: it cannot be opened
+  twice, and archiving the pane again replaces it.
+- **Originals go all together or not at all** (`RemoveOriginals`): moved aside,
+  then checked for another process that has one open (`openElsewhere`: a write
+  lease on Linux, which sees every account and container where `/proc` does not;
+  an exclusive open on Windows), then deleted. Codex keeps its rollout open, so a
+  codex in another terminal would write into a deleted file. "Cannot tell" counts
+  as open. **macOS can never tell, so it always keeps the originals**
+  (`ErrCannotCheck`, before anything is moved): `lsof` shows this account only,
+  and a lease needs an entitlement. Do not bring back a check by process name.
+- **A disk that cannot flush a directory keeps both copies.** `fsync.Up` flushes a
+  directory and all above it. When the filesystem has no such call, `Put` and
+  `Extract` succeed with `ErrNotDurable`: the archive keeps the originals, and
+  the restore keeps the entry for good. `Put` over an older entry is refused
+  there (`ErrKeepsOld`), because replacing deletes the older one.
+  Two Windows traps, both met on a real PC and not in CI: a program can hold any
+  folder above ours without sharing (tried again for `busyWait`, then "cannot"),
+  and a flush of a drive's top folder writes out the whole drive (18 s measured
+  on a busy one), so `Up` does it once per folder in it (`topNames`).
+- `workspaceSaveMu` covers "read the session, write workspace.json" for both
+  `snapshot` and `saveWorkspaceNow`, so an older view cannot land last.
+- `Pane.archiving` makes restart, plugin fix and the lazy spawn refuse: a child
+  started then would write to the file being moved. Set under
+  `lifecycleMu` → `spawnMu` → `PluginMu`. An agent that outlives
+  `archiveStopTimeout` keeps the pane reserved until it exits.
+- An unknown work state is refused with `work_unknown`; only the user's second
+  answer (`stop_unknown`) stops such an agent.
+- The transcript path comes from a file the pane's child wrote and is DELETED in
+  the end: its name must end in `<session id>.jsonl` and it must be inside
+  `agentSessionRoot` with links resolved. `internal/archive` takes a `Place`
+  (root + relative path) and does every access through `os.Root`. The manifest
+  stores the relative path, so a moved `CODEX_HOME` still restores.
+- Nothing is ever replaced on a restore: `publish` hard-links into place, or
+  renames with the no-replace flag, or fails; it never copies to the real name. A
+  failed restore leaves what it published: an agent can have opened it. The
+  directory beside the session file is an `os.Root` of its own. A file that STARTS with the archived
+  content is the same session, continued, and is kept.
+- **An entry's id is the pane's, so it comes back.** A restore and a delete carry
+  the `rev` of the row the user saw, and a newer entry is refused (`ErrStale`).
+  The id is also random, so a new pane can have an archived one's: `Put` replaces
+  an entry only when agent and session id are the same (`ErrOtherSession`).
+- Only the FIRST resume candidate is archived. A later one is an older session.
+- Codex needs its hook record written before the spawn (`codexResumeTemplate`
+  reads nothing else); Claude resumes from `PluginState`. A codex `Stop` puts
+  a rollout path that `SessionStart` did not have in
+  `codex-<pane>.<session>.transcript`, never in the record: hooks have no lock,
+  and a late Stop of an older session must not touch the current one.
+- The restored pane continues the old `ptyGen` (`archivedGens`): the old child's
+  stream is matched by pane id and number.
+- One archive action at a time (`archiveBusy`), bounded by `archiveOpTimeout`;
+  listing has its own slot, pages of `MaxArchiveList` and `archiveListTimeout`.
+  A change does its long reads first, into temporary names, then commits
+  (`Store.Commit` → `commitArchive`), then changes what others see. Work that
+  hangs in a disk call before its commit loses the slot `archiveSlotGrace` after
+  the deadline, at most `maxArchiveStuck` times. After its commit it keeps the
+  slot until the call returns: a late rename beside a second writer could take
+  away a newer entry, the only copy. A listing waits for `archiveReady`.
+
 ## Terminal queries (`queries.go`)
 
 **The daemon answers DSR 6 (cursor position, `CSI 6n`) and DSR 5 (status, `CSI 5n`) for every pane, once; no client answers anything.** The TUI drains its emulators' replies (`drainVTResponses`) and the browser swallows them (`web/src/lib/queries.ts`) because each client is one view of several and also parses replayed history, so a client's reply is input the program never asked that view for (the `.codespire.d/tui.md` rule). Unanswered, a program waits out its own timeout: atuin's inline search failed with "The cursor position could not be read within a normal duration" in any pane taller than its `inline_height` (default 40). `answerQueries` runs from `flushOutput` for every chunk, AHEAD of the detectors (`detectHandStart` can restart the pane, and an answer must never reach the replacement child). **An answer is queued tagged with the asking run's `ptyGen` (`EnqueueInputForRun`, the same queue and writer as `EnqueueInput`), and `writeInput` drops it when that run has been replaced**: the check reads `PTY` and `ptyGen` in one `PluginMu` span, because a check at enqueue time let an answer that waited behind input the child had not read yet reach the child that replaced it. Typed input is untagged and goes to whichever child is running. **The tracker follows the sizes the PTY is given, in the order it is given them** (`noteQueryResizeLocked`): the child reads its size from the PTY, and `applyResizes` records the size a PTY was actually given as the pane's. Per pane, `applyResizes` holds `resizeMu` across three steps: the tracker takes the size (under `queryMu`, briefly), the PTY is resized, the size is recorded. The tracker therefore has the size before the child is told, so whatever the child writes in answer is read at it, and two overlapping resizes (two conns while control changes hands) reach the tracker in the order the PTY takes them; if the PTY refuses the size, the tracker is given the old one back. **`queryMu` is never held across the PTY call**: a PTY whose `Resize` produces output on the calling goroutine reaches `answerQueries` and would wait on itself. The probe in `TestPaneSizes_ArriveBeforeRepaintOutput` does exactly that; holding `queryMu` there once leaked that test's deadlocked dispatch goroutine unnoticed, because the repaint it waits for is broadcast before `answerQueries` runs. Only `applyResizes` takes `resizeMu` (before `queryMu`, before `PluginMu`). A resize that finishes after a restart replaced its PTY records nothing (`ptyGen` checked under `PluginMu`): recorded, the same-size guard would skip the client's next re-send to the new child. `resizeKick`'s PTY-only nudge is not followed, since it records nothing. **A tracker created on the first query replays the run's earlier output at the sizes it was written at**: each size the run is given is logged against its byte count for the whole run (`querySizes`, coalescing a burst with no output between into one entry that keeps the smallest size it passed through, capped at 64), since a tracker dropped and rebuilt replays output written before the drop, and the primer is fed in segments with each logged resize between them. Output written at a size too large to track is skipped, starting after the last such size. When the ring has lost the bytes just before the triggering chunk, the saved tail (the first half of a split query) stands in. **A tracker is bounded and dropped when idle**: `maxQueryTrackerCells` (131072, a 4K screen at a 6-pixel font) refuses larger sizes, because clients can size a pane to 65535x65535 and an emulator costs about 240 bytes a cell; a tracker asked to grow past it is dropped and queries go unanswered until the pane is smaller. An x/vt emulator also allocates a 4 MB parser buffer up front, with no way to ask for less, so each tracker keeps about 4.7 MB however small the pane; `sweepIdleQueryTrackers` drops one the child has not asked through for `queryTrackerIdle` (1 minute) from `idleChecker`'s existing tick, and the next query rebuilds it from `OutputBuf` and the size log. **Detection reads queries as the handler does** (`queryAsked`): ESC `[`, digits and semicolons (13 bytes at most), `n`, first parameter 5 or 6 with any leading zeros; the chunk is searched in place, and only the few bytes either side of a read boundary are copied, to the stack. **Output from a replaced run is ignored**, not used to start the state over: `flushOutput` checks the run under `PluginMu`, and `answerQueries` runs after that lock is gone, so a late chunk from the old run's output goroutine can arrive after the new run's. **Only `flushChildOutput` (the PTY stream) is answered**; text the daemon itself writes into a pane (`flushPaneOutputGeneration`: plugin notices, the sandbox sign-in) moves the tracked cursor but a query in it is never answered, so nothing the daemon shows can type into a pane. The cursor is followed by a per-pane `queryTracker` (an `x/vt` emulator, no scrollback), created on the child's first DSR and primed from the CURRENT RUN's bytes of `OutputBuf` (`queryGenBytes`): a restart in place leaves the previous run's output in `OutputBuf` while every client starts the new run on a reset screen, so priming from the whole buffer answers for a screen nobody shows. Any newer generation, injected text included, resets the tracker and the size log. A pane that never asks costs nothing. **The tracker drains its emulator's reply pipe on a goroutine of its own, as `renderScreenshot` does (the `.codespire.d/daemon.md` rule), and `close` stops the drain by closing the pipe's writer**, never with `em.Close`, whose flag the drain's `Read` would race. Every place a tracker goes away calls it: a new run, the idle sweep, a size past the cap, a failed priming, and teardown: `stopQueries`, from `StopInput` (the `releasePanes` funnel) and `Daemon.Stop`, which also sets `queryStopped` so a late chunk starts no new tracker. The answers are built from the cursor alone, never copied from the emulator: DSR 5 is the VT100 `CSI 0n` (x/vt's own reply is the DEC `CSI ? 0n`). Feature queries (DA1, XTVERSION, OSC colours, kitty `CSI ? u`) stay unanswered on purpose; answering DA1 would change what every Claude Code pane detects at startup. `queryMu` is taken before `PluginMu` and never under it.

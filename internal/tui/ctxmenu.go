@@ -83,6 +83,9 @@ const (
 	// the down link that greys everything else.
 	ctxActReconnectNow
 	ctxActTogglePause
+	// ctxActArchive closes an agent pane but keeps its session
+	// (archive_dialog.go). Only on a pane whose kind can be archived.
+	ctxActArchive
 )
 
 // readOnlyGreyedItems are the context-menu rows that change the workspace, or
@@ -95,7 +98,7 @@ var readOnlyGreyedItems = map[ctxMenuAction]bool{
 	ctxActRenameProject: true, ctxActDestroyProject: true,
 	ctxActHistory: true, ctxActLazygit: true, ctxActHunk: true, ctxActYazi: true, ctxActMute: true,
 	ctxActAttention: true, ctxActClearAttention: true, ctxActMarkDeletion: true,
-	ctxActRestart: true, ctxActMovePane: true,
+	ctxActRestart: true, ctxActMovePane: true, ctxActArchive: true,
 	ctxActTabColorList: true, ctxActSetTabColor: true, ctxActTabLayoutList: true,
 	ctxActTabLayout: true, ctxActMoveTab: true,
 	ctxActGroupList: true, ctxActSetGroup: true, ctxActNewGroup: true, ctxActUngroup: true,
@@ -254,7 +257,7 @@ func (m *Model) buildCtxMenuItems(pane *PaneModel) []ctxMenuItem {
 	}
 	copyLabel, copyPath := paneCopyPath(pane)
 	// Group boundaries (gapAfter): view actions | pane settings | destructive.
-	return []ctxMenuItem{
+	items := []ctxMenuItem{
 		{id: ctxActHistory, label: "Input history", enabled: historyOK},
 		{id: ctxActFocus, label: focusLabel, enabled: true},
 		{id: ctxActNotes, label: "Open notes", enabled: true},
@@ -281,9 +284,19 @@ func (m *Model) buildCtxMenuItems(pane *PaneModel) []ctxMenuItem {
 		{id: ctxActAttention, label: attnLabel, enabled: true},
 		{id: ctxActClearAttention, label: "Clear attention", enabled: clearable, gapAfter: true},
 		{id: ctxActRestart, label: "Restart pane…", enabled: true},
-		{id: ctxActClose, label: "Close pane…", enabled: true},
 	}
+	// Left out, not greyed, where it cannot apply or cannot fit: one more row
+	// would keep the menu from opening at all on a 19-row terminal. The
+	// palette offers it at every size.
+	if m.paneArchivable(pane) && m.height >= ctxArchiveMinHeight {
+		items = append(items, ctxMenuItem{id: ctxActArchive, label: "Archive pane…", enabled: true})
+	}
+	return append(items, ctxMenuItem{id: ctxActClose, label: "Close pane…", enabled: true})
 }
+
+// ctxArchiveMinHeight is the smallest terminal whose content area holds the
+// pane menu's tight layout with the archive row.
+const ctxArchiveMinHeight = 20
 
 // innerWidth is the content width: the longest item label (or the
 // cap-bounded title, whichever is wider) + one space of padding on each
@@ -1313,6 +1326,8 @@ func (m Model) executeCtxMenuItem(item ctxMenuItem) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ctxActRestart:
 		return m.openRestartPaneConfirm()
+	case ctxActArchive:
+		return m.openArchivePaneConfirm()
 	case ctxActClose:
 		return m.openClosePaneConfirm()
 	}

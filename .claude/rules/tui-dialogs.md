@@ -496,6 +496,24 @@ and the dest on the Update goroutine (the `requestWorktreeStatus` rule). The
 list's height is a line budget (terminal minus chrome and seven fixed lines),
 because each row can bring a repository header.
 
+## Archived sessions (`archive_dialog.go`)
+
+`dialogArchive` lists `archive_list_req` for `rightsDest()`, pinned at open.
+Restore and delete share one `actGen`; a pane archive has its own
+`archivePaneGen`, because its confirm closes at once and the answer is a flash.
+An `error` reply for any of the four requests becomes `archiveRefusedMsg`
+(an older daemon answers `unknown_type`), so no request ends in silence.
+`folder_missing` turns the dialog into a folder field through the shared
+`dialogEdit`/`dialogInput`, and the filter scope is "" while it is open.
+`d` arms a delete that only `y` completes, and no key acts while the list
+loads: its row is not on the screen. The pages are fetched one after another, so
+the filter covers all of them. `archiveTarget` holds the confirmed pane as
+destination + id + name. A restore records `pendingTabCreateToken`, as a new tab
+does, and `archiveTabs` drops it by generation when the restore fails, also after
+the dialog closed. The pane-menu row is LEFT OUT, not
+greyed, where it does not apply or under `ctxArchiveMinHeight`: one more row
+stops the menu from opening on a 19-row terminal.
+
 ## List filter (`listfilter.go`, `listfilter_scope.go`, `dirbrowse.go`)
 
 `/` narrows every long list (artyomsv/quil#300). Three things a change here must keep.

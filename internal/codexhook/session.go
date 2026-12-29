@@ -57,6 +57,31 @@ func sessionIDFile(quilDir, paneID string) string {
 	return filepath.Join(quilDir, "sessions", "codex-"+paneID+".id")
 }
 
+// SessionFile is the pane's record, for the daemon to flush to the disk.
+func SessionFile(quilDir, paneID string) string { return sessionIDFile(quilDir, paneID) }
+
+// transcriptFile is the sidecar for a rollout path that came after
+// SessionStart. It is a separate file for claudehook's reason: hooks are
+// processes with no lock between them, so a late Stop that rewrote the record
+// could put back the id of a session the user already left. Its name has the
+// session too, so a late Stop cannot replace the path of the current one.
+func transcriptFile(quilDir, paneID, sessionID string) string {
+	return filepath.Join(quilDir, "sessions", "codex-"+paneID+"."+sessionID+".transcript")
+}
+
+// TranscriptNames lists the pane's sidecars, as names in the sessions
+// directory, for whoever deletes the pane's records.
+func TranscriptNames(quilDir, paneID string) []string {
+	des, _ := os.ReadDir(filepath.Join(quilDir, "sessions"))
+	var names []string
+	for _, de := range des {
+		if strings.HasPrefix(de.Name(), "codex-"+paneID+".") && strings.HasSuffix(de.Name(), ".transcript") {
+			names = append(names, de.Name())
+		}
+	}
+	return names
+}
+
 // SessionRecord is what the hook persists for a pane: the live codex session
 // id and the absolute path of its rollout file (empty when SessionStart carried
 // none — "unknown", never "missing").
@@ -104,8 +129,22 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	if err := validatePaneID(paneID); err != nil {
 		return SessionRecord{}, err
 	}
-	path := sessionIDFile(quilDir, paneID)
-	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow, 0)
+	rec, err := readRecordFile(sessionIDFile(quilDir, paneID))
+	if err != nil {
+		return rec, err
+	}
+	if rec.TranscriptPath == "" && IsValidSessionID(rec.ID) {
+		if side, err := readRecordFile(transcriptFile(quilDir, paneID, rec.ID)); err == nil && side.ID == rec.ID {
+			rec.TranscriptPath = side.TranscriptPath
+		}
+	}
+	return rec, nil
+}
+
+// readRecordFile reads one record or sidecar. It never waits: the open does not
+// block on a pipe that somebody put there, and the read is bounded.
+func readRecordFile(path string) (SessionRecord, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|oNoFollow|oNonBlock, 0)
 	if err != nil {
 		return SessionRecord{}, err
 	}
@@ -124,6 +163,22 @@ func ReadPersistedSession(quilDir, paneID string) (SessionRecord, error) {
 	rec := parseSessionRecord(string(buf))
 	rec.ModTime = info.ModTime()
 	return rec, nil
+}
+
+// WritePersistedSession records a session for a pane, as the hook would. The
+// daemon calls it when it opens an archived session: the restore path resumes
+// what this record names.
+func WritePersistedSession(quilDir, paneID, sessionID, transcriptPath string) error {
+	if quilDir == "" {
+		return errors.New("codexhook: empty quilDir")
+	}
+	if err := validatePaneID(paneID); err != nil {
+		return err
+	}
+	if !IsValidSessionID(sessionID) {
+		return errors.New("codexhook: invalid session id")
+	}
+	return writeSessionFile(HookEnv{QuilDir: quilDir, PaneID: paneID}, sessionID, transcriptPath)
 }
 
 // RemovePersistedSession deletes the record for a pane id, so no later read can
@@ -148,8 +203,14 @@ func RemovePersistedSession(quilDir, paneID string) error {
 	if err := validatePaneID(paneID); err != nil {
 		return err
 	}
-	if err := os.Remove(sessionIDFile(quilDir, paneID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	paths := []string{sessionIDFile(quilDir, paneID)}
+	for _, name := range TranscriptNames(quilDir, paneID) {
+		paths = append(paths, filepath.Join(quilDir, "sessions", name))
+	}
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return nil
 }
@@ -188,6 +249,22 @@ func writeSessionFile(env HookEnv, sessionID, transcriptPath string) error {
 		return err
 	}
 	return nil
+}
+
+// recordTranscriptPath stores the rollout path for a record that has none:
+// codex can start a session before its rollout exists, and SessionStart then
+// carries no path. It never touches the record itself.
+func recordTranscriptPath(env HookEnv, sessionID, transcriptPath string) {
+	if !IsValidSessionID(sessionID) || transcriptPath == "" || strings.ContainsAny(transcriptPath, "\r\n") {
+		return
+	}
+	rec, err := ReadPersistedSession(env.QuilDir, env.PaneID)
+	if err != nil || rec.ID != sessionID || rec.TranscriptPath != "" {
+		return
+	}
+	if err := atomicWrite(transcriptFile(env.QuilDir, env.PaneID, sessionID), []byte(sessionID+"\n"+transcriptPath+"\n"), 0o600); err != nil {
+		hookLog(env.QuilDir, env.PaneID, "write transcript path failed: "+err.Error())
+	}
 }
 
 // atomicWrite writes via a temp file in the same directory and a rename, so a

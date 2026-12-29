@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -16,7 +17,25 @@ const (
 	addFolders = windows.FILE_APPEND_DATA | windows.SYNCHRONIZE
 )
 
+// busyWait is how long a directory that another program holds is tried again.
+const busyWait = time.Second
+
+// syncDir waits a moment for a directory that another program (a virus scanner,
+// an indexer) opened without sharing: any folder above ours can be held so. One
+// that stays held is "unsupported", because its names may be on the disk or not.
 func syncDir(path string) error {
+	for end := time.Now().Add(busyWait); ; time.Sleep(25 * time.Millisecond) {
+		err := syncOnce(path)
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		if time.Now().After(end) {
+			return fmt.Errorf("%w (%v)", errors.ErrUnsupported, err)
+		}
+	}
+}
+
+func syncOnce(path string) error {
 	var err error
 	for _, access := range []uint32{windows.GENERIC_WRITE, addFiles, addFolders} {
 		if err = flushWith(path, access); !errors.Is(err, fs.ErrPermission) {

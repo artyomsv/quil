@@ -742,6 +742,10 @@ id, so nothing is translated. A field added to `PaneState` must go through
   `Extract` succeed with `ErrNotDurable`: the archive keeps the originals, and
   the restore keeps the entry for good. `Put` over an older entry is refused
   there (`ErrKeepsOld`), because replacing deletes the older one.
+  Two Windows traps, both met on a real PC and not in CI: a program can hold any
+  folder above ours without sharing (tried again for `busyWait`, then "cannot"),
+  and a flush of a drive's top folder writes out the whole drive (18 s measured
+  on a busy one), so `Up` does it once per folder in it (`topNames`).
 - `workspaceSaveMu` covers "read the session, write workspace.json" for both
   `snapshot` and `saveWorkspaceNow`, so an older view cannot land last.
 - `Pane.archiving` makes restart, plugin fix and the lazy spawn refuse: a child

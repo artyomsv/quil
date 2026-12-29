@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -16,6 +17,36 @@ func TestFlushWith_OneRightIsEnough(t *testing.T) {
 		if err := flushWith(t.TempDir(), access); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// Another program can hold any folder above ours for a moment.
+func TestDir_WaitsForAHeldDirectory(t *testing.T) {
+	dir := t.TempDir()
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := func() windows.Handle {
+		t.Helper()
+		h, err := windows.CreateFile(p, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	h := hold()
+	if err := syncOnce(dir); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Errorf("a held directory = %v", err)
+	}
+	time.AfterFunc(100*time.Millisecond, func() { _ = windows.CloseHandle(h) })
+	if err := Dir(dir); err != nil {
+		t.Errorf("held for a moment: %v", err)
+	}
+	h = hold()
+	defer windows.CloseHandle(h)
+	if err := Dir(dir); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("held all the time = %v, want ErrUnsupported", err)
 	}
 }
 

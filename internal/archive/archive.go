@@ -83,6 +83,9 @@ var (
 	ErrKeepsOld = errors.New("this disk cannot confirm that a copy is stored, so the older archived copy of this pane is not replaced; delete it in Archived sessions first")
 	// ErrInUse: another process has an original open, or that is not known.
 	ErrInUse = errors.New("another program has the session file open")
+	// ErrCannotCheck: this system cannot say who has a file open, so no original
+	// is ever deleted here.
+	ErrCannotCheck = errors.New("this system cannot tell whether another program has the session file open")
 	// ErrStale: the id names a newer entry than the caller means.
 	ErrStale = errors.New("this session was archived again since the list was read; press r to read it again")
 	// ErrNotFound: no readable entry has that id.
@@ -442,7 +445,13 @@ func Unchanged(e Entry, sources []Source) error {
 // to it any more. A file that changed, or that is open somewhere (a codex that
 // the user started in another terminal keeps its session file open), goes back
 // to its name as the same file, and that agent goes on writing to it.
+//
+// Where the system cannot answer that at all (macOS), nothing is moved and the
+// error is ErrCannotCheck.
 func RemoveOriginals(ctx context.Context, e Entry, sources []Source) error {
+	if _, err := openElsewhereFn(ctx, nil); errors.Is(err, errors.ErrUnsupported) {
+		return ErrCannotCheck
+	}
 	byName := make(map[string]File, len(e.Files))
 	for _, f := range e.Files {
 		byName[f.Name] = f

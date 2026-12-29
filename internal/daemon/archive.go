@@ -328,6 +328,9 @@ func (d *Daemon) archivePane(ctx context.Context, paneID string, stopUnknown boo
 	d.removeSessionRecords(paneID)
 	if err := archive.RemoveOriginals(ctx, entry, sources); err != nil {
 		log.Printf("archive pane %s: %v", paneID, err)
+		if errors.Is(err, archive.ErrCannotCheck) {
+			return "Archived. The original session file is kept: this system cannot tell whether another program has it open.", nil
+		}
 		if errors.Is(err, archive.ErrInUse) {
 			return "Archived. The original session file is kept: another program can have it open.", nil
 		}

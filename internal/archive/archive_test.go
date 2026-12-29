@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,19 @@ func put(t *testing.T, s *Store, tr string) (Entry, []Source) {
 	return e, srcs
 }
 
+// canCheck lets a test about something else delete originals on a system that
+// cannot tell who has a file open.
+func canCheck(t *testing.T) {
+	t.Helper()
+	if _, err := openElsewhere(context.Background(), nil); errors.Is(err, errors.ErrUnsupported) {
+		prev := openElsewhereFn
+		t.Cleanup(func() { openElsewhereFn = prev })
+		openElsewhereFn = func(context.Context, []string) (bool, error) { return false, nil }
+	}
+}
+
 func TestPutRemoveExtract_RoundTrip(t *testing.T) {
+	canCheck(t)
 	tr := session(t)
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	e, srcs := put(t, s, tr)
@@ -147,6 +160,7 @@ func TestExtract_DamagedCopyIsRefused(t *testing.T) {
 }
 
 func TestRemoveOriginals_KeepsAFileThatGrew(t *testing.T) {
+	canCheck(t)
 	tr := session(t)
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	e, srcs := put(t, s, tr)
@@ -275,6 +289,7 @@ func TestPublish_NeverReplacesAFile(t *testing.T) {
 // A link inside the agent's directory must not send a restore somewhere else,
 // and somebody else's temporary file is not ours to delete.
 func TestExtract_StaysInTheAgentsDirectory(t *testing.T) {
+	canCheck(t)
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	tr := session(t)
 	e, srcs := put(t, s, tr)
@@ -371,6 +386,9 @@ func TestRenameNoReplace(t *testing.T) {
 // Another process that holds the file open can still write to it, so the
 // session stays whole and at its name, as the same file.
 func TestRemoveOriginals_KeepsASessionThatIsOpenElsewhere(t *testing.T) {
+	if _, err := openElsewhere(context.Background(), nil); errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("this system cannot tell; TestRemoveOriginals_KeepsEverythingWhenItCannotCheck covers it")
+	}
 	tr := session(t)
 	s := NewStore(filepath.Join(t.TempDir(), "archive"))
 	e, srcs := put(t, s, tr)
@@ -419,6 +437,14 @@ func TestRemoveOriginals_KeepsASessionThatIsOpenElsewhere(t *testing.T) {
 	}
 }
 
+// macOS cannot show the open files of other accounts, so it never says "free".
+func TestOpenElsewhere_HasNoAnswerOnMacOS(t *testing.T) {
+	_, err := openElsewhere(context.Background(), nil)
+	if got := errors.Is(err, errors.ErrUnsupported); got != (runtime.GOOS == "darwin") {
+		t.Errorf("err = %v on %s", err, runtime.GOOS)
+	}
+}
+
 func TestHelperHoldsItsInput(t *testing.T) {
 	if os.Getenv("QUIL_TEST_HOLD") == "" {
 		t.Skip("only runs as a child process")
@@ -447,16 +473,29 @@ func TestRemoveOriginals_KeepsEverythingWhenItCannotCheck(t *testing.T) {
 			t.Errorf("%s: left behind: %v", what, des)
 		}
 	}
+	openElsewhereFn = func(_ context.Context, paths []string) (bool, error) {
+		if len(paths) > 0 {
+			t.Error("the originals were moved on a system that cannot check")
+		}
+		return false, errors.ErrUnsupported
+	}
+	kept("a system that cannot check", RemoveOriginals(context.Background(), e, srcs), ErrCannotCheck)
 	openElsewhereFn = func(context.Context, []string) (bool, error) { return false, errors.New("TEST") }
 	kept("no answer", RemoveOriginals(context.Background(), e, srcs), ErrInUse)
 	ctx, cancel := context.WithCancel(context.Background())
-	openElsewhereFn = func(context.Context, []string) (bool, error) { cancel(); return false, nil }
+	openElsewhereFn = func(_ context.Context, paths []string) (bool, error) {
+		if len(paths) > 0 {
+			cancel()
+		}
+		return false, nil
+	}
 	kept("ended during the check", RemoveOriginals(ctx, e, srcs), context.Canceled)
 	kept("ended before", RemoveOriginals(ctx, e, srcs), context.Canceled)
 }
 
 // A link inside the agent's own tree is still a way into another session.
 func TestExtract_LinkIntoAnotherSessionIsRefused(t *testing.T) {
+	canCheck(t)
 	for _, linked := range []string{"TEST-session", filepath.Join("TEST-session", "subagents")} {
 		s := NewStore(filepath.Join(t.TempDir(), "archive"))
 		tr := session(t)

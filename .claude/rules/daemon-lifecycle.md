@@ -732,10 +732,11 @@ id, so nothing is translated. A field added to `PaneState` must go through
 - **Originals go all together or not at all** (`RemoveOriginals`): moved aside,
   then checked for another process that has one open (`openElsewhere`: a write
   lease on Linux, which sees every account and container where `/proc` does not;
-  on macOS `lsof`, which shows this account only, plus `othersCanWrite`: mode,
-  access list, an agent another account runs; an exclusive open on Windows), then deleted. Codex keeps its rollout
-  open, so a codex in another terminal would write into a deleted file. "Cannot
-  tell" counts as open.
+  an exclusive open on Windows), then deleted. Codex keeps its rollout open, so a
+  codex in another terminal would write into a deleted file. "Cannot tell" counts
+  as open. **macOS can never tell, so it always keeps the originals**
+  (`ErrCannotCheck`, before anything is moved): `lsof` shows this account only,
+  and a lease needs an entitlement. Do not bring back a check by process name.
 - **A disk that cannot flush a directory keeps both copies.** `fsync.Up` flushes a
   directory and all above it. When the filesystem has no such call, `Put` and
   `Extract` succeed with `ErrNotDurable`: the archive keeps the originals, and

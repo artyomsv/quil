@@ -42,7 +42,7 @@ reminder of what the session was about.
 | Default | Sync and summaries are off until the user turns them on |
 | Local history while sync is on | Kept |
 | Local history on archive, sync on | Removed, only after the stored copy is verified |
-| Local history on archive, sync off | Moved to a local archive folder, because it is the only copy |
+| Local history on archive, sync off | Moved to a local archive folder, because it is the only copy. On macOS copied, and the original kept: Quil cannot tell there who has it open |
 | Storage | S3-compatible object storage |
 | Encryption | On the PC, before upload |
 | Code | Hidden git snapshot, never a push to the user's remote |

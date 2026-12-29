@@ -787,3 +787,46 @@ func TestArchive_ADiskThatCannotFlushKeepsBothCopies(t *testing.T) {
 		t.Error("the entry went, but the restored files may not be on the disk")
 	}
 }
+
+// The tab goes with its last pane, so a name the user gave it must come back.
+func TestArchive_KeepsTheNameOfATabThatCloses(t *testing.T) {
+	long := "TEST a tab name that is longer than a title may be"
+	for _, tt := range []struct {
+		what, tab, want string
+		overlay, second bool
+	}{
+		{what: "the user's name", tab: long, want: long},
+		{what: "an overlay goes with the tab", tab: long, overlay: true, want: long},
+		{what: "a tab that stays open", tab: long, second: true, want: "TEST pane"},
+		{what: "a name Quil gave", tab: "Shell", want: "TEST pane"},
+		{what: "the other name Quil gives", tab: "New Tab", want: "TEST pane"},
+	} {
+		t.Run(tt.what, func(t *testing.T) {
+			f := newArchiveFixture(t, "claude-code")
+			old := f.pane.CurrentTabID()
+			f.d.session.UpdateTab(old, tt.tab, "", false)
+			if tt.overlay || tt.second {
+				other, err := f.d.session.CreatePane(old, f.cwd)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other.PluginMu.Lock()
+				other.Overlay = tt.overlay
+				other.PluginMu.Unlock()
+			}
+			if err := f.archive(); err != nil {
+				t.Fatal(err)
+			}
+			if open := f.d.session.Tab(old) != nil; open != tt.second {
+				t.Errorf("the old tab is open: %v", open)
+			}
+			tabID, err := f.restore("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := f.d.session.TabName(tabID); got != tt.want {
+				t.Errorf("tab name = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

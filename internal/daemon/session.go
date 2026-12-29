@@ -1393,6 +1393,17 @@ func (sm *SessionManager) TabProjectID(id string) (string, bool) {
 	return tab.ProjectID, true
 }
 
+// TabName reads a tab's name under the session lock, for TabProjectID's
+// reason: UpdateTab writes it. Empty for an unknown tab.
+func (sm *SessionManager) TabName(id string) string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if tab, ok := sm.tabs[id]; ok {
+		return tab.Name
+	}
+	return ""
+}
+
 // TabLayoutRev is a tab's stored-tree revision, 0 for an unknown tab.
 func (sm *SessionManager) TabLayoutRev(id string) uint64 {
 	sm.mu.RLock()

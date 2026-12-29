@@ -119,13 +119,15 @@ type Entry struct {
 	Transcript string `json:"transcript"`
 	// Rel is the slash-separated path of the session file inside the agent's
 	// session directory. That directory can move between two runs.
-	Rel        string    `json:"rel"`
-	Title      string    `json:"title,omitempty"`
-	LastPrompt string    `json:"last_prompt,omitempty"`
-	Name       string    `json:"name,omitempty"`
-	CWD        string    `json:"cwd"`
-	Branch     string    `json:"branch,omitempty"`
-	Archived   time.Time `json:"archived"`
+	Rel        string `json:"rel"`
+	Title      string `json:"title,omitempty"`
+	LastPrompt string `json:"last_prompt,omitempty"`
+	Name       string `json:"name,omitempty"`
+	// TabName is the user's own name for the tab that closed with the pane.
+	TabName  string    `json:"tab_name,omitempty"`
+	CWD      string    `json:"cwd"`
+	Branch   string    `json:"branch,omitempty"`
+	Archived time.Time `json:"archived"`
 	// Pane is the pane exactly as the workspace snapshot writes it, so a
 	// restore reads it with the same code a daemon restart does.
 	Pane  json.RawMessage `json:"pane"`

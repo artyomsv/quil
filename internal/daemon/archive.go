@@ -637,7 +637,7 @@ func (d *Daemon) archiveEntry(pane *Pane, src archivedSource) (archive.Entry, er
 	e := archive.Entry{
 		ID: pane.ID, Agent: src.agent, SessionID: src.sessionID,
 		Transcript: src.transcript.Path(), Rel: filepath.ToSlash(src.transcript.Rel),
-		Name: ps.Name, CWD: ps.CWD, Archived: time.Now(), Pane: saved,
+		Name: ps.Name, TabName: d.closingTabName(pane), CWD: ps.CWD, Archived: time.Now(), Pane: saved,
 	}
 	if info, ok, _ := d.gitCache.lookup(ps.CWD); ok {
 		e.Branch = info.Branch
@@ -652,6 +652,27 @@ func (d *Daemon) archiveEntry(pane *Pane, src archivedSource) (archive.Entry, er
 		e.LastPrompt = panehistory.PreviewLine(hist[len(hist)-1].Text, archiveTitleBytes)
 	}
 	return e, nil
+}
+
+// closingTabName is the name of the pane's tab when that tab closes with the
+// pane and the user named it. A tab with other panes stays open and keeps its
+// name; the names Quil gives say nothing about the session.
+func (d *Daemon) closingTabName(pane *Pane) string {
+	tabID := pane.CurrentTabID()
+	for _, p := range d.session.Panes(tabID) {
+		p.PluginMu.Lock()
+		other := p != pane && !p.Overlay
+		p.PluginMu.Unlock()
+		if other {
+			return ""
+		}
+	}
+	switch name := d.session.TabName(tabID); name {
+	case "Shell", "New Tab":
+		return ""
+	default:
+		return name
+	}
 }
 
 // handleArchiveListReq reads the manifests on a worker, one listing at a time.
@@ -997,7 +1018,12 @@ func (d *Daemon) waitResumed(ctx context.Context, pane *Pane) error {
 	}
 }
 
+// archiveTabName is the name of the tab a session comes back in. The user's own
+// tab name is kept whole; a long title is cut.
 func archiveTabName(e archive.Entry) string {
+	if e.TabName != "" {
+		return e.TabName
+	}
 	for _, s := range []string{e.Name, e.Title} {
 		if s == "" {
 			continue

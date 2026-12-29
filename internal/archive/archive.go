@@ -81,6 +81,9 @@ var (
 	// ErrKeepsOld: replacing an entry deletes the one from before, and this disk
 	// cannot confirm that the new one is stored.
 	ErrKeepsOld = errors.New("this disk cannot confirm that a copy is stored, so the older archived copy of this pane is not replaced; delete it in Archived sessions first")
+	// ErrOtherSession: the entry under this id holds another conversation, or
+	// cannot be read. It can be the only copy, so it is never replaced.
+	ErrOtherSession = errors.New("the archive already holds another session under the id of this pane, and it is not replaced; see Archived sessions")
 	// ErrInUse: another process has an original open, or that is not known.
 	ErrInUse = errors.New("another program has the session file open")
 	// ErrCannotCheck: this system cannot say who has a file open, so no original
@@ -324,6 +327,9 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 		return Entry{}, flushed
 	}
 	final := filepath.Join(s.root, e.ID)
+	if err := s.replaceable(e); err != nil {
+		return Entry{}, err
+	}
 	if _, err := os.Lstat(final); err == nil && flushed != nil {
 		return Entry{}, fmt.Errorf("%w (%w)", ErrKeepsOld, flushed)
 	}
@@ -362,6 +368,25 @@ func (s *Store) Put(ctx context.Context, e Entry, sources []Source) (Entry, erro
 		return e, fmt.Errorf("%w: %w", ErrNotDurable, flushed)
 	}
 	return e, nil
+}
+
+// replaceable fails unless the slot of e is known to be empty, or holds the same
+// conversation. The id alone proves nothing: it is 32 random bits, so a new pane
+// can have the id of an archived one.
+func (s *Store) replaceable(e Entry) error {
+	if _, err := os.Lstat(filepath.Join(s.root, e.ID)); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("%w (%w)", ErrOtherSession, err)
+	}
+	old, err := s.Get(e.ID)
+	if err != nil {
+		return fmt.Errorf("%w (%w)", ErrOtherSession, err)
+	}
+	if old.SessionID != e.SessionID || old.Agent != e.Agent {
+		return ErrOtherSession
+	}
+	return nil
 }
 
 // storeFile copies one source under dir, syncs it, reads it back, and checks

@@ -787,20 +787,3 @@ func TestArchive_ADiskThatCannotFlushKeepsBothCopies(t *testing.T) {
 		t.Error("the entry went, but the restored files may not be on the disk")
 	}
 }
-
-// A new pane with an archived id would replace that entry when it is archived.
-func TestMintPaneID_NeverAnArchivedOne(t *testing.T) {
-	f := newArchiveFixture(t, "claude-code")
-	if err := f.archive(); err != nil {
-		t.Fatal(err)
-	}
-	ids := []string{f.pane.ID, f.pane.ID, "pane-0000bbbb"}
-	got := mintPaneID(func() string {
-		id := ids[0]
-		ids = ids[1:]
-		return id
-	})
-	if got != "pane-0000bbbb" {
-		t.Errorf("a new pane got the archived id %s", got)
-	}
-}

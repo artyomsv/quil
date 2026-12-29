@@ -714,3 +714,44 @@ func TestStore_ADiskThatCannotFlushIsReported(t *testing.T) {
 		t.Errorf("the entry from before is gone: %v", err)
 	}
 }
+
+// The id is random, so a new pane can have the one of an archived pane. The
+// entry can be the only copy of its conversation.
+func TestPut_NeverReplacesAnotherSession(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "archive"))
+	tr := session(t)
+	srcs, err := Sources(at(tr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func(agent, id string) error {
+		_, err := s.Put(context.Background(), Entry{ID: testID, Agent: agent, SessionID: id, Pane: json.RawMessage(`{}`)}, srcs)
+		return err
+	}
+	if err := store("claude-code", "TEST-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store("claude-code", "TEST-1"); err != nil {
+		t.Errorf("the same session again: %v", err)
+	}
+	for _, other := range [][2]string{{"claude-code", "TEST-2"}, {"codex", "TEST-1"}} {
+		if err := store(other[0], other[1]); !errors.Is(err, ErrOtherSession) {
+			t.Errorf("%v = %v, want ErrOtherSession", other, err)
+		}
+	}
+	if e, err := s.Get(testID); err != nil || e.SessionID != "TEST-1" || e.Agent != "claude-code" {
+		t.Errorf("the entry is now %+v, %v", e, err)
+	}
+	// An entry that cannot be read can hold anything.
+	manifest := filepath.Join(s.root, testID, manifestName)
+	write(t, manifest, "TEST damaged")
+	if err := store("claude-code", "TEST-1"); !errors.Is(err, ErrOtherSession) {
+		t.Errorf("over an unreadable entry = %v, want ErrOtherSession", err)
+	}
+	if read(t, manifest) != "TEST damaged" {
+		t.Error("the unreadable entry was replaced")
+	}
+	if des, _ := os.ReadDir(s.root); len(des) != 1 {
+		t.Errorf("left behind: %v", des)
+	}
+}

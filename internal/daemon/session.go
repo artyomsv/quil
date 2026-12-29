@@ -5,12 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/hookevents"
 	"github.com/artyomsv/quil/internal/layouttree"
 	"github.com/artyomsv/quil/internal/logger"
@@ -1061,7 +1059,6 @@ func (sm *SessionManager) CreatePane(tabID string, cwd string) (*Pane, error) {
 }
 
 func (sm *SessionManager) createPane(tabID, cwd string, treeless bool) (*Pane, error) {
-	id := mintPaneID(randomPaneID) // before the lock: it looks at the disk
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -1070,6 +1067,7 @@ func (sm *SessionManager) createPane(tabID, cwd string, treeless bool) (*Pane, e
 		return nil, fmt.Errorf("tab not found: %s", tabID)
 	}
 
+	id := "pane-" + uuid.New().String()[:8]
 	pane := &Pane{
 		ID:        id,
 		TabID:     tabID,
@@ -1086,25 +1084,10 @@ func (sm *SessionManager) createPane(tabID, cwd string, treeless bool) (*Pane, e
 	return pane, nil
 }
 
-func randomPaneID() string { return "pane-" + uuid.New().String()[:8] }
-
-// mintPaneID returns an id that no archived session has. An archive entry is
-// filed under its pane's id, and archiving a pane replaces the entry with that
-// id: a new pane that got it by chance would delete another conversation. Only
-// a restore may bring an archived id back.
-func mintPaneID(next func() string) string {
-	for {
-		id := next()
-		if _, err := os.Lstat(filepath.Join(config.ArchiveDir(), id)); err != nil {
-			return id
-		}
-	}
-}
-
 // NewPane creates a Pane object with a unique ID and ring buffer, but does
 // NOT add it to any tab. Use with ReplacePane for atomic swaps.
 func (sm *SessionManager) NewPane(cwd string) *Pane {
-	id := mintPaneID(randomPaneID)
+	id := "pane-" + uuid.New().String()[:8]
 	return &Pane{
 		ID:        id,
 		CWD:       cwd,

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -51,6 +52,9 @@ type s3Store struct {
 	once *minio.Client
 	// retrying keeps the library's retries, for reads.
 	retrying *minio.Client
+	// conns is the transport both send through. A test gives it its server's
+	// certificate.
+	conns *http.Transport
 
 	timeout              time.Duration // baseTimeout; tests shorten it
 	bucket, prefix       string
@@ -107,7 +111,7 @@ func OpenS3(c Config) (Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
-	s := &s3Store{timeout: baseTimeout, bucket: c.Bucket, prefix: c.Prefix, accessKey: c.AccessKey, secretKey: c.SecretKey}
+	s := &s3Store{conns: next, timeout: baseTimeout, bucket: c.Bucket, prefix: c.Prefix, accessKey: c.AccessKey, secretKey: c.SecretKey}
 	client := func(attempts int) (*minio.Client, error) {
 		return minio.New(u.Host, &minio.Options{
 			Creds:      credentials.NewStaticV4(c.AccessKey, c.SecretKey, ""),
@@ -287,7 +291,7 @@ func checkETag(etag string) error {
 		// An empty IfMatch would overwrite without any condition.
 		return fmt.Errorf("%w (the answer had no ETag)", ErrUnavailable)
 	case strings.HasPrefix(etag, "W/"):
-		return fmt.Errorf("%w (the storage gives weak ETags, which no later write can match)", ErrUnavailable)
+		return fmt.Errorf("%w (the storage gives weak ETags, which no later write can match)", ErrUnsupported)
 	}
 	return nil
 }
@@ -326,6 +330,42 @@ func (s *s3Store) Get(ctx context.Context, name string, max int64) ([]byte, Obje
 		return nil, Object{}, fmt.Errorf("s3 get: %w", ErrTooLarge)
 	}
 	return data, Object{Name: name, ETag: info.ETag, Size: int64(len(data)), Modified: info.LastModified}, nil
+}
+
+// openConns leaves n connections idle for the next calls; both clients share the
+// pool. n calls of Get would not do it: a request that waits for its dial takes
+// a connection another has finished with, and the dialed one is ready too late.
+// So each answer is left unread, which keeps its connection busy, until all n
+// are here. HTTP/2 would put them on one connection, but the transport has a
+// TLS config and a dialer of its own, so it speaks HTTP/1.1.
+func (s *s3Store) openConns(ctx context.Context, name string, n int) error {
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	bodies := make([]io.ReadCloser, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			bodies[i], _, _, errs[i] = minio.Core{Client: s.retrying}.GetObject(call, s.bucket, s.prefix+name, minio.GetObjectOptions{})
+		}()
+	}
+	wg.Wait()
+	for i, body := range bodies {
+		if errs[i] != nil {
+			continue
+		}
+		// Only a body read to its end gives its connection back to the pool.
+		_, errs[i] = io.Copy(io.Discard, body)
+		body.Close()
+	}
+	for _, err := range errs {
+		if err != nil {
+			return s.wrap(ctx, "get", err)
+		}
+	}
+	return nil
 }
 
 func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) error) error {

@@ -3,10 +3,12 @@ package objstore
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -684,7 +686,7 @@ func TestS3_WeakETag(t *testing.T) {
 	})
 	s := openAt(t, srv.URL, "")
 	for name, op := range map[string]func(Store) error{"put": put, "get": get} {
-		if err := op(s); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "weak ETag") {
+		if err := op(s); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "weak ETag") {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -747,5 +749,152 @@ func TestNewTransport_ProxyForHTTPSOnly(t *testing.T) {
 		if secure && transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 			t.Errorf("minimum TLS version %x", transport.TLSClientConfig.MinVersion)
 		}
+	}
+}
+
+// tlsStorage is a small S3 over TLS that holds its objects in a Memory.
+type tlsStorage struct {
+	m *Memory
+	// opened counts the connections.
+	opened atomic.Int32
+	// unsafe, when set, names the writes whose condition is checked in one
+	// moment and applied in a later one. They wait for each other in between,
+	// for at most window.
+	unsafe func(name string) bool
+	window time.Duration
+
+	mu     sync.Mutex
+	groups map[string]*writerGroup
+}
+
+type writerGroup struct {
+	n    int
+	full chan struct{}
+}
+
+func (f *tlsStorage) wait(key string) {
+	f.mu.Lock()
+	g := f.groups[key]
+	if g == nil {
+		g = &writerGroup{full: make(chan struct{})}
+		f.groups[key] = g
+	}
+	if g.n++; g.n == probeWriters {
+		close(g.full)
+	}
+	f.mu.Unlock()
+	select {
+	case <-g.full:
+	case <-time.After(f.window):
+	}
+}
+
+func (f *tlsStorage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	name := strings.TrimPrefix(r.URL.Path, "/"+testBucket+"/")
+	body, err := io.ReadAll(r.Body)
+	switch {
+	case err != nil:
+	case r.Method == http.MethodPut:
+		c := Cond{IfMatch: strings.Trim(r.Header.Get("If-Match"), `"`), IfNoneMatch: r.Header.Get("If-None-Match") == "*"}
+		if (c.IfMatch != "" || c.IfNoneMatch) && f.unsafe != nil && f.unsafe(name) {
+			_, o, gerr := f.m.Get(ctx, name, 1<<20)
+			if c.IfNoneMatch && gerr != nil || c.IfMatch != "" && o.ETag == c.IfMatch {
+				f.wait(name + " " + c.IfMatch)
+				c = Cond{}
+			}
+		}
+		var etag string
+		if etag, _, err = f.m.Put(ctx, name, body, c); err == nil {
+			w.Header().Set("ETag", `"`+etag+`"`)
+		}
+	case r.Method == http.MethodDelete:
+		if err = f.m.Delete(ctx, name); err == nil {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	case r.URL.Query().Has("prefix"):
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+		err = f.m.List(ctx, r.URL.Query().Get("prefix"), func(o Object) error {
+			fmt.Fprintf(w, "<Contents><Key>%s</Key><ETag>%s</ETag><Size>%d</Size>"+
+				"<LastModified>1970-01-01T00:00:00Z</LastModified></Contents>", o.Name, o.ETag, o.Size)
+			return nil
+		})
+		fmt.Fprint(w, "</ListBucketResult>")
+	default:
+		var data []byte
+		var o Object
+		if data, o, err = f.m.Get(ctx, name, 1<<20); err == nil {
+			w.Header().Set("ETag", `"`+o.ETag+`"`)
+			w.Header().Set("Last-Modified", o.Modified.Format(http.TimeFormat))
+			w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+			_, _ = w.Write(data)
+		}
+	}
+	switch {
+	case errors.Is(err, ErrPrecondition):
+		answerError(w, http.StatusPreconditionFailed, "PreconditionFailed", "no")
+	case errors.Is(err, ErrNotFound):
+		answerError(w, http.StatusNotFound, "NoSuchKey", "no")
+	case err != nil:
+		answerError(w, http.StatusBadRequest, "TestFailure", "no")
+	}
+}
+
+// openTLS serves f over TLS, where every new connection takes dialDelay, and
+// returns an S3 store for it.
+func openTLS(t *testing.T, f *tlsStorage, dialDelay time.Duration) Store {
+	t.Helper()
+	f.m, f.groups = &Memory{}, map[string]*writerGroup{}
+	srv := httptest.NewUnstartedServer(f)
+	srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		time.Sleep(dialDelay)
+		return nil, nil
+	}}
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			f.opened.Add(1)
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	s := openAt(t, srv.URL, "")
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	s.(*s3Store).conns.TLSClientConfig.RootCAs = roots
+	return s
+}
+
+// The first race is the only unsafe one here, and it starts with one connection
+// open. Writers that had to dial first would arrive dialDelay after the first
+// writer, which by then has waited window and written: one winner, and a storage
+// found suitable.
+func TestS3_ProbeWritersStartOnOpenConnections(t *testing.T) {
+	f := &tlsStorage{
+		unsafe: func(name string) bool { return strings.HasSuffix(name, "/race-replace-0") },
+		window: 500 * time.Millisecond,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := Probe(ctx, openTLS(t, f, time.Second))
+	var failed *ProbeError
+	if !errors.As(err, &failed) || !errors.Is(err, ErrUnsuitable) ||
+		failed.Step != "accept only one of 8 writes at the same time" {
+		t.Fatalf("got %v, want the race to find the storage unsuitable", err)
+	}
+}
+
+// A sound storage passes, and every writer, check and delete after the first
+// eight connections finds one open.
+func TestS3_ProbeKeepsItsConnections(t *testing.T) {
+	f := &tlsStorage{}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := Probe(ctx, openTLS(t, f, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.opened.Load(); n != probeWriters {
+		t.Errorf("%d connections, want %d", n, probeWriters)
 	}
 }

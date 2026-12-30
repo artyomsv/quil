@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,17 +64,18 @@ func newStore(breakIt func(b *brokenStore)) *brokenStore {
 
 func failPut(err error) (string, time.Time, error) { return "", time.Time{}, err }
 
+// isWriter tells the concurrent writers from the other writes by their names:
+// in a race to replace, only the write before it has no IfMatch.
+func isWriter(name string, c Cond) bool {
+	return strings.Contains(name, "/race-create-") || strings.Contains(name, "/race-replace-") && c.IfMatch != ""
+}
+
 // onRace replaces the writes of the concurrent writers, nth counting from 1.
-// They are the writes with IfMatch after the two that single steps make.
 func onRace(f func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, nth int) (string, time.Time, error)) *brokenStore {
 	return newStore(func(b *brokenStore) {
-		var matches atomic.Int32
 		b.put = func(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
-			if c.IfMatch != "" {
-				if nth := int(matches.Add(1)) - 2; nth > 0 {
-					b.races.Add(1)
-					return f(b, ctx, name, data, c, nth)
-				}
+			if isWriter(name, c) {
+				return f(b, ctx, name, data, c, int(b.races.Add(1)))
 			}
 			return b.Memory.Put(ctx, name, data, c)
 		}
@@ -91,12 +93,16 @@ func refusedButWritten(ctx context.Context, m *Memory, name string, data []byte,
 	return etag, at, err
 }
 
-// notAtomic checks the condition, then holds every writer until all have
-// checked, so all of them pass and write.
-func notAtomic(t *testing.T) *brokenStore {
+// notAtomic is atomic for one kind of condition only. For the other, create or
+// replace, it checks, then holds every writer until all have checked, so all of
+// them pass and write.
+func notAtomic(t *testing.T, create bool) *brokenStore {
 	var checked atomic.Int32
 	all := make(chan struct{})
 	return onRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, _ int) (string, time.Time, error) {
+		if c.IfNoneMatch != create {
+			return b.Memory.Put(ctx, name, data, c)
+		}
 		_, o, err := b.Memory.Get(ctx, name, 1<<10)
 		if checked.Add(1) == probeWriters {
 			close(all)
@@ -107,9 +113,11 @@ func notAtomic(t *testing.T) *brokenStore {
 			t.Error("the writers did not run at the same time")
 		}
 		switch {
-		case err != nil:
+		case create && err == nil:
+			return failPut(ErrPrecondition)
+		case create && !errors.Is(err, ErrNotFound), !create && err != nil:
 			return failPut(err)
-		case o.ETag != c.IfMatch:
+		case !create && o.ETag != c.IfMatch:
 			return failPut(ErrPrecondition)
 		}
 		return b.Memory.Put(ctx, name, data, Cond{})
@@ -332,8 +340,25 @@ func brokenCases() []brokenCase {
 				return b.Memory.Put(ctx, name, data, c)
 			})},
 
-		{name: "condition not atomic", step: race, want: ErrUnsuitable, races: probeWriters,
-			store: func(t *testing.T, _ context.CancelFunc) *brokenStore { return notAtomic(t) }},
+		{name: "IfNoneMatch refused on a new name", step: race, want: ErrUnsuitable,
+			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+				if c.IfNoneMatch {
+					return failPut(ErrPrecondition)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
+		{name: "replace not atomic", step: race, want: ErrUnsuitable, races: probeWriters,
+			store: func(t *testing.T, _ context.CancelFunc) *brokenStore { return notAtomic(t, false) }},
+		{name: "create not atomic", step: race, want: ErrUnsuitable, races: (probeRaces + 1) * probeWriters,
+			store: func(t *testing.T, _ context.CancelFunc) *brokenStore { return notAtomic(t, true) }},
+		// The third race that decides nothing is the first of the second kind.
+		{name: "undecided races of both kinds", step: race, want: ErrUnsuitable, races: 6 * probeWriters,
+			store: withRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, nth int) (string, time.Time, error) {
+				if nth <= 2*probeWriters || nth > 5*probeWriters {
+					return failPut(ErrPrecondition)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
 		{name: "every concurrent write refused", step: race, want: ErrUnsuitable, races: probeAttempts * probeWriters,
 			store: withRace(func(*brokenStore, context.Context, string, []byte, Cond, int) (string, time.Time, error) {
 				return failPut(ErrPrecondition)
@@ -436,11 +461,13 @@ func TestProbe_CleansUp(t *testing.T) {
 }
 
 func TestProbe_GoodStore(t *testing.T) {
+	var mu sync.Mutex
 	var names []string
 	s := newStore(func(b *brokenStore) {
 		b.Memory.Fault = func(op, name string) error {
-			// Deletes only: unlike the writes, they come one at a time.
 			if op == "delete" {
+				mu.Lock()
+				defer mu.Unlock()
 				names = append(names, name)
 			}
 			return nil
@@ -474,7 +501,8 @@ func TestProbe_GoodStore(t *testing.T) {
 func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 	// The winner's write happens and its answer is lost, in the first lost
 	// attempts.
-	for lost, races := range map[int32]int{1: 2 * probeWriters, 2: 3 * probeWriters} {
+	const all = 2 * probeRaces * probeWriters
+	for lost, races := range map[int32]int{0: all, 1: all + probeWriters, 2: all + 2*probeWriters} {
 		var dropped atomic.Int32
 		s := onRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, _ int) (string, time.Time, error) {
 			etag, at, err := b.Memory.Put(ctx, name, data, c)
@@ -505,8 +533,8 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 		if err := Probe(context.Background(), s); err != nil {
 			t.Fatal(err)
 		}
-		if n := int(s.races.Load()); n != 3*probeWriters {
-			t.Errorf("%d concurrent writes, want %d", n, 3*probeWriters)
+		if n := int(s.races.Load()); n != all+2*probeWriters {
+			t.Errorf("%d concurrent writes, want %d", n, all+2*probeWriters)
 		}
 		if n := s.left(); n != 0 {
 			t.Errorf("%d objects left", n)
@@ -537,14 +565,14 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 func TestProbe_CleanupHasItsOwnDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	deletes := 0
+	var deletes atomic.Int32
 	s := newStore(func(b *brokenStore) {
 		b.list = func(context.Context, string, func(Object) error) error {
 			cancel()
 			return context.Canceled
 		}
 		b.del = func(ctx context.Context, name string) error {
-			deletes++
+			deletes.Add(1)
 			if at, ok := ctx.Deadline(); !ok || time.Until(at) > 15*time.Second || ctx.Err() != nil {
 				t.Errorf("delete with deadline %v (set %v), err %v", at, ok, ctx.Err())
 			}
@@ -554,18 +582,16 @@ func TestProbe_CleanupHasItsOwnDeadline(t *testing.T) {
 	if err := Probe(ctx, s); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
-	if deletes == 0 {
+	if deletes.Load() == 0 {
 		t.Fatal("nothing was deleted")
 	}
 }
 
 func TestProbe_CleanupErrorIsNotTheResult(t *testing.T) {
 	s := newStore(func(b *brokenStore) {
-		deletes := 0
 		b.del = func(ctx context.Context, name string) error {
-			// The first delete is a step; the third is in the middle of the
-			// cleanup.
-			if deletes++; deletes == 3 {
+			// A name that only the cleanup deletes.
+			if strings.HasSuffix(name, "/outside") {
 				return ErrDenied
 			}
 			return b.Memory.Delete(ctx, name)
@@ -576,5 +602,61 @@ func TestProbe_CleanupErrorIsNotTheResult(t *testing.T) {
 	}
 	if n := s.left(); n != 1 {
 		t.Errorf("%d objects left, want only the one whose delete failed", n)
+	}
+}
+
+func TestProbe_CleanupGetsPastAHangingDelete(t *testing.T) {
+	old := probeCleanup
+	probeCleanup = time.Second
+	t.Cleanup(func() { probeCleanup = old })
+
+	s := newStore(func(b *brokenStore) {
+		b.del = func(ctx context.Context, name string) error {
+			// The second name written, so most are still to be deleted.
+			if strings.HasSuffix(name, "/outside") {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return b.Memory.Delete(ctx, name)
+		}
+	})
+	if err := Probe(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.left(); n != 1 {
+		t.Errorf("%d objects left, want only the one whose delete hung", n)
+	}
+}
+
+// S3 may refuse a current write under load (409).
+func TestProbe_TakesOneRefusedCurrentWrite(t *testing.T) {
+	// The second write with IfMatch: after the old one that must be refused.
+	s := nthPut(2, func(c Cond) bool { return c.IfMatch != "" }, ErrPrecondition)
+	if err := Probe(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.left(); n != 0 {
+		t.Errorf("%d objects left", n)
+	}
+}
+
+func TestProbe_ChoosesOneOfSeveralErrors(t *testing.T) {
+	order := []error{ErrDenied, ErrClock, ErrNoBucket, ErrUnsupported, ErrUnavailable}
+	for i, want := range order {
+		// Every writer fails, with want or one that comes after it, dealt out
+		// both ways round.
+		errs := order[i:]
+		for _, reversed := range []bool{false, true} {
+			s := onRace(func(_ *brokenStore, _ context.Context, _ string, _ []byte, _ Cond, nth int) (string, time.Time, error) {
+				k := nth % len(errs)
+				if reversed {
+					k = len(errs) - 1 - k
+				}
+				return failPut(errs[k])
+			})
+			if err := Probe(context.Background(), s); !errors.Is(err, want) {
+				t.Errorf("reversed %v: got %v, want %v", reversed, err, want)
+			}
+		}
 	}
 }

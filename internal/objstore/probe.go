@@ -30,11 +30,23 @@ func (e *ProbeError) Unwrap() error { return e.Err }
 
 const (
 	probeWriters = 8
-	// probeAttempts is how often the step with concurrent writers is tried
-	// before a lost answer, or a refusal of every writer, ends the test.
+	// probeRaces is how many races of each kind must end with one winner: one
+	// such race says little about a storage that is unsafe for a short moment.
+	probeRaces = 3
+	// probeAttempts is how many races that decide nothing, by a lost answer or a
+	// refusal of every writer, end the test.
 	probeAttempts = 3
-	probeCleanup  = 15 * time.Second
 )
+
+// probeCleanup bounds the removal of what Probe wrote; a test shortens it.
+var probeCleanup = 15 * time.Second
+
+// connOpener is a Store whose calls go over connections that take time to open.
+// Probe has them open before its writers start: a writer that must dial first
+// arrives after another has written, which hides a storage that is not atomic.
+type connOpener interface {
+	openConns(ctx context.Context, name string, n int) error
+}
 
 // Probe tests that s keeps the conditions of a write, which some S3-compatible
 // storages ignore without an error. It writes only under v1/probe/ and removes
@@ -97,14 +109,24 @@ func (p *probe) newName(leaf string) string {
 	return name
 }
 
-// cleanup runs also after ctx has ended. Its errors are dropped: they say
-// nothing that the steps have not.
+// cleanup runs also after ctx has ended. The deletes go side by side, so that
+// one that hangs does not use up the time of the others. Their errors are
+// dropped: they say nothing that the steps have not.
 func (p *probe) cleanup(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeCleanup)
 	defer cancel()
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, probeWriters)
 	for _, name := range p.used {
-		_ = p.s.Delete(ctx, name)
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			_ = p.s.Delete(ctx, name)
+		}()
 	}
+	wg.Wait()
 }
 
 // holds checks that the object has exactly this content and ETag.
@@ -195,35 +217,69 @@ func (p *probe) refuseOldWrite(ctx context.Context) error {
 }
 
 func (p *probe) acceptCurrentWrite(ctx context.Context) error {
-	p.content = []byte("quil storage test, third version")
-	etag, err := p.putIf(ctx, p.object, p.content, Cond{IfMatch: p.etag})
+	next := []byte("quil storage test, third version")
+	etag, err := p.putIf(ctx, p.object, next, Cond{IfMatch: p.etag})
+	if errors.Is(err, ErrPrecondition) {
+		// S3 may refuse a current write under load (409), so once more, on a
+		// new object.
+		p.object = p.newName("in/again")
+		if p.etag, _, err = p.s.Put(ctx, p.object, p.content, Cond{}); err != nil {
+			return err
+		}
+		etag, err = p.putIf(ctx, p.object, next, Cond{IfMatch: p.etag})
+	}
 	if err != nil {
 		return err
 	}
-	p.etag = etag
+	p.content, p.etag = next, etag
 	return p.holds(ctx, p.object, p.content, p.etag)
 }
 
-// oneOfManyWrites repeats a race that showed nothing, each time on a new object:
-// a lost write may still arrive.
+// oneOfManyWrites races writers that replace one version, then writers that
+// create one name: two computers do both, and a storage may be atomic in one
+// only. A race that decided nothing is made again on a new object, because a
+// lost write may still arrive.
 func (p *probe) oneOfManyWrites(ctx context.Context) error {
-	var err error
-	for attempt := range probeAttempts {
-		err = p.race(ctx, p.newName(fmt.Sprintf("race-%d", attempt)))
-		if !errors.Is(err, ErrUnavailable) && !errors.Is(err, errRefusedAll) {
-			break
+	undecided := 0
+	for _, create := range []bool{false, true} {
+		kind := "replace"
+		if create {
+			kind = "create"
+		}
+		for try, decided := 0, 0; decided < probeRaces; try++ {
+			err := p.race(ctx, p.newName(fmt.Sprintf("race-%s-%d", kind, try)), create)
+			switch {
+			case err == nil:
+				decided++
+			case !errors.Is(err, ErrUnavailable) && !errors.Is(err, errRefusedAll):
+				return err
+			default:
+				if undecided++; undecided == probeAttempts {
+					return err
+				}
+			}
 		}
 	}
-	return err
+	return nil
 }
 
-// race checks that of writers that saw the same version exactly one wins. A
-// storage that checks the condition and writes in two separate moments lets
-// several through.
-func (p *probe) race(ctx context.Context, name string) error {
-	seed, err := p.putIf(ctx, name, []byte("quil storage test, before the race"), Cond{IfNoneMatch: true})
-	if err != nil {
-		return err
+// race checks that exactly one wins of writers that all create name, or that all
+// replace the version they saw. A storage that checks the condition and writes
+// in two separate moments lets several through.
+func (p *probe) race(ctx context.Context, name string, create bool) error {
+	cond := Cond{IfNoneMatch: true}
+	if !create {
+		seed, err := p.putIf(ctx, name, []byte("quil storage test, before the race"), cond)
+		if err != nil {
+			return err
+		}
+		cond = Cond{IfMatch: seed}
+	}
+	if s, ok := p.s.(connOpener); ok {
+		// p.object is there to be read; name may not exist yet.
+		if err := s.openConns(ctx, p.object, probeWriters); err != nil {
+			return err
+		}
 	}
 
 	var contents [probeWriters][]byte
@@ -237,36 +293,48 @@ func (p *probe) race(ctx context.Context, name string) error {
 		go func() {
 			defer wg.Done()
 			<-start
-			etags[i], errs[i] = p.putIf(ctx, name, contents[i], Cond{IfMatch: seed})
+			etags[i], errs[i] = p.putIf(ctx, name, contents[i], cond)
 		}()
 	}
 	close(start)
 	wg.Wait()
 
 	wins, winner := 0, 0
-	var lost, failed error
+	var failed error
 	for i, err := range errs {
 		switch {
 		case err == nil:
 			wins, winner = wins+1, i
 		case errors.Is(err, ErrPrecondition):
-		case errors.Is(err, ErrUnavailable):
-			lost = err
-		default:
+		case failed == nil || rank(err) < rank(failed):
 			failed = err
 		}
 	}
 	switch {
 	case wins > 1: // proof, whatever happened to the other writers
-		return fmt.Errorf("%w: it accepted %d writes of the same version", ErrUnsuitable, wins)
+		return fmt.Errorf("%w: it accepted %d writes where one could win", ErrUnsuitable, wins)
 	case failed != nil:
 		return failed
-	case lost != nil:
-		return lost
 	case wins == 0:
 		return errRefusedAll
 	}
 	return p.holds(ctx, name, contents[winner], etags[winner])
+}
+
+// rank orders the failures of one race, the one to report first, so that the
+// result does not depend on which writer got which. A lost answer comes last:
+// it alone is worth another race.
+func rank(err error) int {
+	first := []error{ErrDenied, ErrClock, ErrNoBucket, ErrUnsupported}
+	for i, kind := range first {
+		if errors.Is(err, kind) {
+			return i
+		}
+	}
+	if errors.Is(err, ErrUnavailable) {
+		return len(first) + 1
+	}
+	return len(first)
 }
 
 func (p *probe) delete(ctx context.Context) error {

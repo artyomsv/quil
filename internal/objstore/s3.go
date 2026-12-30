@@ -414,6 +414,14 @@ func (s *s3Store) wrap(ctx context.Context, op string, err error) error {
 			kind = ErrPrecondition
 		case http.StatusUnauthorized, http.StatusForbidden:
 			kind = ErrDenied
+		case http.StatusNotImplemented:
+			kind = ErrUnsupported
+		case http.StatusBadRequest:
+			// How storages without a header's feature say so.
+			switch answer.Code {
+			case "NotImplemented", "InvalidArgument", "InvalidRequest":
+				kind = ErrUnsupported
+			}
 		}
 	}
 	code := answer.Code

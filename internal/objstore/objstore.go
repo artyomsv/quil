@@ -31,7 +31,7 @@ type Store interface {
 	// Put writes data under name. serverTime is the storage's clock at that
 	// write, zero when the storage did not tell. An error that is
 	// ErrUnavailable or the ctx's own says nothing about whether the write
-	// happened.
+	// happened; after ErrUnsupported nothing was written.
 	Put(ctx context.Context, name string, data []byte, c Cond) (etag string, serverTime time.Time, err error)
 	// Get reads an object of at most max bytes. A larger one is ErrTooLarge.
 	Get(ctx context.Context, name string, max int64) (data []byte, o Object, err error)
@@ -54,4 +54,7 @@ var (
 	ErrNoBucket     = errors.New("bucket does not exist")
 	ErrUnavailable  = errors.New("storage unavailable")
 	ErrTooLarge     = errors.New("object is too large")
+	// ErrUnsupported: the storage understood the request and does not offer
+	// it, so trying again cannot help.
+	ErrUnsupported = errors.New("the storage does not support the request")
 )

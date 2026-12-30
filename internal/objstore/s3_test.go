@@ -96,6 +96,13 @@ func TestS3_ErrorMapping(t *testing.T) {
 		{"no object", get, 404, "NoSuchKey", ErrNotFound},
 		{"unavailable", put, 503, "SlowDown", ErrUnavailable},
 		{"unavailable delete", del, 503, "SlowDown", ErrUnavailable},
+		{"not implemented", put, 501, "NotImplemented", ErrUnsupported},
+		{"501 with another code", put, 501, "SomethingElse", ErrUnsupported},
+		{"400 not implemented", put, 400, "NotImplemented", ErrUnsupported},
+		{"invalid argument", put, 400, "InvalidArgument", ErrUnsupported},
+		{"invalid request", put, 400, "InvalidRequest", ErrUnsupported},
+		{"another bad request", put, 400, "SomethingElse", ErrUnavailable},
+		{"that code at another status", put, 409, "InvalidArgument", ErrUnavailable},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

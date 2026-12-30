@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// ErrUnsuitable is a storage that answered, and answered wrongly: two computers
-// sharing it could overwrite each other without knowing. A test that failed for
-// any other reason says nothing against the storage.
+// ErrUnsuitable is a storage that answered, and answered wrongly or does not
+// offer a conditional write: two computers sharing it could overwrite each other
+// without knowing. A test that failed for any other reason says nothing against
+// the storage.
 var ErrUnsuitable = errors.New("the storage cannot be used for sync")
 
 // ProbeError says at which step of Probe the storage failed, and how.
@@ -30,7 +31,7 @@ func (e *ProbeError) Unwrap() error { return e.Err }
 const (
 	probeWriters = 8
 	// probeAttempts is how often the step with concurrent writers is tried
-	// before a connection that keeps dropping ends the test.
+	// before a lost answer, or a refusal of every writer, ends the test.
 	probeAttempts = 3
 	probeCleanup  = 15 * time.Second
 )
@@ -63,6 +64,10 @@ func Probe(ctx context.Context, s Store) error {
 	}
 	return nil
 }
+
+// errRefusedAll is a race that nobody won. S3 may answer so under load (409), so
+// one such race proves nothing.
+var errRefusedAll = fmt.Errorf("%w: it refused every write of the current version", ErrUnsuitable)
 
 // verdict marks the errors that, in this test, only a storage that misbehaves
 // gives: every object asked for was written a moment before, by nobody else.
@@ -116,9 +121,21 @@ func (p *probe) holds(ctx context.Context, name string, content []byte, etag str
 	return nil
 }
 
+// putIf writes under a condition. A storage that does not offer the condition is
+// of no use here.
+func (p *probe) putIf(ctx context.Context, name string, data []byte, c Cond) (string, error) {
+	etag, _, err := p.s.Put(ctx, name, data, c)
+	if errors.Is(err, ErrUnsupported) {
+		err = fmt.Errorf("%w: %w", ErrUnsuitable, err)
+	}
+	return etag, err
+}
+
+// write sets no condition: a storage that rejects conditions is told apart from
+// one that takes no write at all.
 func (p *probe) write(ctx context.Context) error {
 	p.content = []byte("quil storage test, first write")
-	etag, _, err := p.s.Put(ctx, p.object, p.content, Cond{IfNoneMatch: true})
+	etag, _, err := p.s.Put(ctx, p.object, p.content, Cond{})
 	p.etag = etag
 	return err
 }
@@ -152,7 +169,7 @@ func (p *probe) list(ctx context.Context) error {
 // mustRefuse writes under a condition that does not hold. The object is read
 // back because a storage can refuse a write and still make it.
 func (p *probe) mustRefuse(ctx context.Context, c Cond) error {
-	_, _, err := p.s.Put(ctx, p.object, []byte("quil storage test, must be refused"), c)
+	_, err := p.putIf(ctx, p.object, []byte("quil storage test, must be refused"), c)
 	switch {
 	case err == nil:
 		return fmt.Errorf("%w: it accepted a write that it had to refuse", ErrUnsuitable)
@@ -179,7 +196,7 @@ func (p *probe) refuseOldWrite(ctx context.Context) error {
 
 func (p *probe) acceptCurrentWrite(ctx context.Context) error {
 	p.content = []byte("quil storage test, third version")
-	etag, _, err := p.s.Put(ctx, p.object, p.content, Cond{IfMatch: p.etag})
+	etag, err := p.putIf(ctx, p.object, p.content, Cond{IfMatch: p.etag})
 	if err != nil {
 		return err
 	}
@@ -187,13 +204,13 @@ func (p *probe) acceptCurrentWrite(ctx context.Context) error {
 	return p.holds(ctx, p.object, p.content, p.etag)
 }
 
-// oneOfManyWrites repeats the race when an answer was lost, each time on a new
-// object: a lost write may still arrive.
+// oneOfManyWrites repeats a race that showed nothing, each time on a new object:
+// a lost write may still arrive.
 func (p *probe) oneOfManyWrites(ctx context.Context) error {
 	var err error
 	for attempt := range probeAttempts {
 		err = p.race(ctx, p.newName(fmt.Sprintf("race-%d", attempt)))
-		if !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, ErrUnavailable) && !errors.Is(err, errRefusedAll) {
 			break
 		}
 	}
@@ -204,7 +221,7 @@ func (p *probe) oneOfManyWrites(ctx context.Context) error {
 // storage that checks the condition and writes in two separate moments lets
 // several through.
 func (p *probe) race(ctx context.Context, name string) error {
-	seed, _, err := p.s.Put(ctx, name, []byte("quil storage test, before the race"), Cond{IfNoneMatch: true})
+	seed, err := p.putIf(ctx, name, []byte("quil storage test, before the race"), Cond{IfNoneMatch: true})
 	if err != nil {
 		return err
 	}
@@ -220,7 +237,7 @@ func (p *probe) race(ctx context.Context, name string) error {
 		go func() {
 			defer wg.Done()
 			<-start
-			etags[i], _, errs[i] = p.s.Put(ctx, name, contents[i], Cond{IfMatch: seed})
+			etags[i], errs[i] = p.putIf(ctx, name, contents[i], Cond{IfMatch: seed})
 		}()
 	}
 	close(start)
@@ -247,7 +264,7 @@ func (p *probe) race(ctx context.Context, name string) error {
 	case lost != nil:
 		return lost
 	case wins == 0:
-		return fmt.Errorf("%w: it refused every write of the current version", ErrUnsuitable)
+		return errRefusedAll
 	}
 	return p.holds(ctx, name, contents[winner], etags[winner])
 }

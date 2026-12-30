@@ -143,9 +143,24 @@ func firstDelete(err error) *brokenStore {
 	})
 }
 
+// nthPut fails the nth write whose condition matches.
+func nthPut(nth int32, matches func(Cond) bool, err error) *brokenStore {
+	return newStore(func(b *brokenStore) {
+		var seen atomic.Int32
+		b.put = func(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+			if matches(c) && seen.Add(1) == nth {
+				return failPut(err)
+			}
+			return b.Memory.Put(ctx, name, data, c)
+		}
+	})
+}
+
 type brokenCase struct {
 	name, step string
 	want       error
+	// cause, when set, must be reachable too.
+	cause error
 	// races is how many concurrent writes must have been made.
 	races int
 	store func(t *testing.T, cancel context.CancelFunc) *brokenStore
@@ -204,6 +219,11 @@ func brokenCases() []brokenCase {
 				return failPut(ErrUnavailable)
 			})},
 
+		{name: "writes not supported", step: write, want: ErrUnsupported,
+			store: withPut(func(*brokenStore, context.Context, string, []byte, Cond) (string, time.Time, error) {
+				return failPut(ErrUnsupported)
+			})},
+
 		{name: "read gives other content", step: read, want: ErrUnsuitable,
 			store: plain(func() *brokenStore {
 				return firstGet(func(data []byte, o Object) ([]byte, Object, error) {
@@ -259,6 +279,29 @@ func brokenCases() []brokenCase {
 				return b.Memory.Put(ctx, name, data, c)
 			})},
 
+		{name: "IfNoneMatch not supported", step: second, want: ErrUnsuitable, cause: ErrUnsupported,
+			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+				if c.IfNoneMatch {
+					return failPut(ErrUnsupported)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
+		{name: "IfMatch not supported", step: old, want: ErrUnsuitable, cause: ErrUnsupported,
+			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+				if c.IfMatch != "" {
+					return failPut(ErrUnsupported)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
+		{name: "current write not supported", step: current, want: ErrUnsuitable, cause: ErrUnsupported,
+			store: plain(func() *brokenStore { return nthPut(2, func(c Cond) bool { return c.IfMatch != "" }, ErrUnsupported) })},
+		{name: "write before the race not supported", step: race, want: ErrUnsuitable, cause: ErrUnsupported,
+			store: plain(func() *brokenStore { return nthPut(2, func(c Cond) bool { return c.IfNoneMatch }, ErrUnsupported) })},
+		{name: "concurrent writes not supported", step: race, want: ErrUnsuitable, cause: ErrUnsupported, races: probeWriters,
+			store: withRace(func(*brokenStore, context.Context, string, []byte, Cond, int) (string, time.Time, error) {
+				return failPut(ErrUnsupported)
+			})},
+
 		{name: "IfMatch ignored", step: old, want: ErrUnsuitable,
 			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
 				c.IfMatch = ""
@@ -291,9 +334,23 @@ func brokenCases() []brokenCase {
 
 		{name: "condition not atomic", step: race, want: ErrUnsuitable, races: probeWriters,
 			store: func(t *testing.T, _ context.CancelFunc) *brokenStore { return notAtomic(t) }},
-		{name: "every concurrent write refused", step: race, want: ErrUnsuitable, races: probeWriters,
+		{name: "every concurrent write refused", step: race, want: ErrUnsuitable, races: probeAttempts * probeWriters,
 			store: withRace(func(*brokenStore, context.Context, string, []byte, Cond, int) (string, time.Time, error) {
 				return failPut(ErrPrecondition)
+			})},
+		{name: "answers lost, then every write refused", step: race, want: ErrUnsuitable, races: probeAttempts * probeWriters,
+			store: withRace(func(_ *brokenStore, _ context.Context, _ string, _ []byte, _ Cond, nth int) (string, time.Time, error) {
+				if nth <= probeWriters {
+					return failPut(ErrUnavailable)
+				}
+				return failPut(ErrPrecondition)
+			})},
+		{name: "every write refused, then answers lost", step: race, want: ErrUnavailable, races: probeAttempts * probeWriters,
+			store: withRace(func(_ *brokenStore, _ context.Context, _ string, _ []byte, _ Cond, nth int) (string, time.Time, error) {
+				if nth <= 2*probeWriters {
+					return failPut(ErrPrecondition)
+				}
+				return failPut(ErrUnavailable)
 			})},
 		{name: "refused concurrent writes still written", step: race, want: ErrUnsuitable, races: probeWriters,
 			store: withRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, _ int) (string, time.Time, error) {
@@ -343,6 +400,9 @@ func TestProbe_NamesTheStep(t *testing.T) {
 			}
 			if !errors.Is(err, c.want) {
 				t.Errorf("got %v, want %v", err, c.want)
+			}
+			if c.cause != nil && !errors.Is(err, c.cause) {
+				t.Errorf("%v does not hold %v", err, c.cause)
 			}
 			// Only a wrong result speaks against the storage, and it must not
 			// read as an ordinary refused write.
@@ -434,13 +494,32 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 		}
 	}
 
+	// S3 may answer every concurrent writer with 409.
+	t.Run("every write refused twice", func(t *testing.T) {
+		s := onRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, nth int) (string, time.Time, error) {
+			if nth <= 2*probeWriters {
+				return failPut(ErrPrecondition)
+			}
+			return b.Memory.Put(ctx, name, data, c)
+		})
+		if err := Probe(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+		if n := int(s.races.Load()); n != 3*probeWriters {
+			t.Errorf("%d concurrent writes, want %d", n, 3*probeWriters)
+		}
+		if n := s.left(); n != 0 {
+			t.Errorf("%d objects left", n)
+		}
+	})
+
 	t.Run("of the write before the race", func(t *testing.T) {
 		var firsts atomic.Int32
 		s := newStore(func(b *brokenStore) {
 			b.put = func(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
 				etag, at, err := b.Memory.Put(ctx, name, data, c)
-				// The third first write: after the two of the single steps.
-				if c.IfNoneMatch && firsts.Add(1) == 3 {
+				// The second first write: after the one that must be refused.
+				if c.IfNoneMatch && firsts.Add(1) == 2 {
 					return failPut(ErrUnavailable)
 				}
 				return etag, at, err

@@ -242,6 +242,9 @@ func (m *Model) persistDestPaused(dest string, paused bool) {
 		// The in-memory state stands: the pause works for this session, it is
 		// only not remembered.
 		log.Printf("pause %s: could not record it in config: %v", dest, err)
+		if m.retryAtExit(err) {
+			return
+		}
 		m.setErrorFlash("Could not save the reconnect pause for " + sanitizeRemoteText(m.linkHost(dest)))
 	}
 }

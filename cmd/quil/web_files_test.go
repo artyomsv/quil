@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/artyomsv/quil/internal/binswap"
 	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/logtail"
 	"github.com/artyomsv/quil/internal/plugin"
@@ -532,5 +533,22 @@ func TestWebFiles_ExtrasReadConfigPerRequest(t *testing.T) {
 	ex := f.ClientExtras()
 	if ex.ShowDisclaimer || ex.Tip == nil || ex.Tip.Title == "" {
 		t.Fatalf("extras %+v", ex)
+	}
+}
+
+// Another process in the middle of a save: the page is told to try again.
+func TestWebFiles_ALockedConfigIsNotChanged(t *testing.T) {
+	f := home(t)
+	release, err := binswap.LockFile(config.ConfigPath() + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.SetSetting("ui.scrollback_lines", json.RawMessage(`4321`))
+	release()
+	if !errors.Is(err, webgw.ErrSettingsBusy) {
+		t.Fatalf("got %v, want ErrSettingsBusy", err)
+	}
+	if _, err := os.Stat(config.ConfigPath()); !os.IsNotExist(err) {
+		t.Errorf("wrote config.toml: %v", err)
 	}
 }

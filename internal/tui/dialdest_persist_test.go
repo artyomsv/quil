@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/artyomsv/quil/internal/binswap"
 	"github.com/artyomsv/quil/internal/config"
 )
 
@@ -122,5 +123,21 @@ func TestMutate_ReadsFromDiskNotFromTheCaller(t *testing.T) {
 	}
 	if len(got.Destinations) != 1 {
 		t.Errorf("Destinations = %v, want the second Mutate's write", got.Destinations)
+	}
+}
+
+// Another process holds the config: the change waits for the save at exit
+// instead of being lost.
+func TestPersistDestination_ALockedConfigIsSavedAtExit(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	release, err := binswap.LockFile(config.ConfigPath() + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	m := &Model{cfg: config.Default()}
+	m.persistDestination("gpu01")
+	if !m.ConfigChanged() || len(m.Config().Destinations) != 1 {
+		t.Errorf("changed %v, destinations %v: the exit saves nothing", m.ConfigChanged(), m.Config().Destinations)
 	}
 }

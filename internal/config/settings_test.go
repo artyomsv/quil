@@ -78,10 +78,6 @@ func TestSettings_AcceptAndRefuse(t *testing.T) {
 		{"sandbox.default_image", strings.Repeat("é", 256), false, ""},
 		{"sandbox.sign_in", "shared", true, "shared"},
 		{"sandbox.sign_in", "magic", false, ""},
-		{"sync.session_interval", " 30s ", true, "30s"},
-		{"sync.session_interval", "5m", true, "5m"},
-		{"sync.session_interval", "29s", false, ""},
-		{"sync.session_interval", "often", false, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.key+"="+c.in, func(t *testing.T) {
@@ -217,5 +213,29 @@ func TestSetKeyPresetAndPrefix(t *testing.T) {
 	}
 	if err := config.SetKeyPrefix(&b, ""); err != nil || b.Prefix != "" {
 		t.Fatalf("empty prefix: %v %q", err, b.Prefix)
+	}
+}
+
+func TestSyncConfig_SetInterval(t *testing.T) {
+	for in, want := range map[string]string{" 30s ": "30s", "5m": "5m", "29s": "", "often": "", "": ""} {
+		c := config.SyncConfig{SessionInterval: "1m"}
+		err := c.SetInterval(in)
+		if want == "" {
+			if err == nil || c.SessionInterval != "1m" {
+				t.Errorf("%q: stored %q, error %v; want a refusal", in, c.SessionInterval, err)
+			}
+		} else if err != nil || c.SessionInterval != want {
+			t.Errorf("%q: stored %q, error %v; want %q", in, c.SessionInterval, err, want)
+		}
+	}
+}
+
+// Session sync is a hidden preview that saves nothing yet: a row in the settings
+// would offer everybody a value without any effect.
+func TestSettings_HasNoSyncRow(t *testing.T) {
+	for _, s := range config.Settings() {
+		if s.Group == "sync" || strings.HasPrefix(s.Key, "sync.") {
+			t.Errorf("the settings list %s", s.Key)
+		}
 	}
 }

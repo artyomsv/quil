@@ -57,7 +57,7 @@ var LogLevels = []string{"debug", "info", "warn", "error"}
 // unchanged. It holds no live side effect (a TUI closure applies those).
 type Setting struct {
 	Key     string // the TOML path, e.g. "ui.scrollback_lines"
-	Group   string // "general", "notifications", "sandbox" or "sync"
+	Group   string // "general", "notifications" or "sandbox"
 	Label   string
 	Kind    string
 	Choices []string // SettingEnum only
@@ -295,21 +295,6 @@ func Settings() []Setting {
 				c.Sandbox.Auth = auth
 				c.Sandbox.SharedClaudeConfig = cc == SandboxClaudeConfigShared
 			}),
-
-		// The other [sync] values are set by `quil sync setup`, which tests them
-		// against the storage before it stores them.
-		{
-			Key: "sync.session_interval", Group: "sync", Label: "Session interval", Kind: SettingDuration, Applies: AppliesNow,
-			Get: func(c Config) string { return c.Sync.SessionInterval },
-			Set: func(c *Config, v string) error {
-				v = strings.TrimSpace(v)
-				if d, err := time.ParseDuration(v); err != nil || d < MinSyncSessionInterval {
-					return errors.New("must be a duration of 30s or more, e.g. 1m")
-				}
-				c.Sync.SessionInterval = v
-				return nil
-			},
-		},
 	}
 }
 

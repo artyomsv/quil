@@ -195,6 +195,7 @@ func TestFilesAPI_FileErrorsMapToStatus(t *testing.T) {
 	}{
 		{Conflict(TextFile{Text: "theirs", Hash: "h9"}), 409, "changed on disk"},
 		{ErrSettingsUnparsable, 409, "settings file does not parse; fix it in an editor"},
+		{ErrSettingsBusy, 409, "another quil process is saving the settings; try again"},
 		{Invalid("line 3: bad"), 422, "line 3: bad"},
 		{ErrTooLarge, 413, "too large to edit in the browser; use the TUI"},
 		{ErrNotFound, 404, "not found"},

@@ -520,6 +520,9 @@ permanent, so the ladder never stops and never succeeds. Both launch-time and
 runtime ladders share the pointer now.
 
 **`config.Save` writes the WHOLE struct, so two writers need `config.Mutate`.**
+`Mutate` and `Update` hold a cross-process lock around the read and the write
+(`internal/config/lock.go`), and `TestUpdate_IsTheOnlyWayToSave` refuses a new
+direct `config.Save`.
 The install records `[remote.hosts.<dest>].binary`; the TUI records
 destinations and UI settings from its LAUNCH-TIME copy. Saving that copy
 reverted the path written seconds earlier, so each install ended by erasing its

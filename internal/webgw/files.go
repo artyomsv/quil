@@ -112,6 +112,7 @@ var (
 	ErrBadName            = &FileError{Status: http.StatusBadRequest, Text: "not a plugin file"}
 	ErrTooLarge           = &FileError{Status: http.StatusRequestEntityTooLarge, Text: "too large to edit in the browser; use the TUI"}
 	ErrSettingsUnparsable = &FileError{Status: http.StatusConflict, Text: "settings file does not parse; fix it in an editor"}
+	ErrSettingsBusy       = &FileError{Status: http.StatusConflict, Text: "another quil process is saving the settings; try again"}
 )
 
 // Conflict is the 409 for a file changed on disk since the page loaded it.

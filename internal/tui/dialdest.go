@@ -160,6 +160,7 @@ func (m *Model) persistDestination(dest string) {
 		c.Destinations = append(c.Destinations, config.Destination{Dest: dest})
 	}); err != nil {
 		log.Printf("connect %s: could not record it in config: %v", dest, err)
+		m.retryAtExit(err)
 	}
 }
 
@@ -388,5 +389,17 @@ func (m *Model) forgetDestination(dest string) {
 		c.Destinations = out
 	}); err != nil {
 		log.Printf("disconnect %s: could not remove it from config: %v", dest, err)
+		m.retryAtExit(err)
 	}
+}
+
+// retryAtExit leaves a change that another process's lock kept out of
+// config.toml to the save at exit, which writes everything m.cfg changed since
+// launch and does not depend on the lock. It reports whether err was that case.
+func (m *Model) retryAtExit(err error) bool {
+	if !errors.Is(err, config.ErrLocked) {
+		return false
+	}
+	m.configChanged = true
+	return true
 }

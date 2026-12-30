@@ -396,7 +396,7 @@ func confirmRemoteInstall(dest string, probe remoteinstall.Probe, target remotei
 // mutateConfig applies fn to the config on disk and writes it back.
 //
 // A missing config.toml is the NORMAL first-run state, not a failure —
-// config.Load surfaces DecodeFile's fs.ErrNotExist verbatim. Treating it as one
+// config.Mutate starts from the defaults then. Treating it as one
 // would break exactly the case this feature exists for: a fresh machine
 // provisioning its first remote, where failing to record the path leaves the
 // next launch failing identically to before the install.
@@ -405,16 +405,7 @@ func confirmRemoteInstall(dest string, probe remoteinstall.Probe, target remotei
 // copies would be free to drift, and the clear path runs on the failure branch
 // where a spurious error is least likely to be noticed.
 func mutateConfig(fn func(*config.Config)) error {
-	path := config.ConfigPath()
-	cfg, err := config.Load(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("load config: %w", err)
-	}
-	fn(&cfg)
-	if err := config.Save(path, cfg); err != nil {
-		return fmt.Errorf("save config: %w", err)
-	}
-	return nil
+	return config.Mutate(config.ConfigPath(), fn)
 }
 
 // recordRemoteBinary saves the resolved absolute path so later launches skip

@@ -144,15 +144,18 @@ func (f *webFiles) SetSetting(key string, raw json.RawMessage) (webgw.SettingsVi
 	}
 	f.settingsMu.Lock()
 	defer f.settingsMu.Unlock()
-	path := config.ConfigPath()
-	cfg, err := config.Load(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	cfg, err := config.Update(config.ConfigPath(), func(c *config.Config) error {
+		if err := s.Set(c, v); err != nil {
+			return webgw.Invalid(err.Error())
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, config.ErrLoad):
 		return webgw.SettingsView{}, webgw.ErrSettingsUnparsable
-	}
-	if err := s.Set(&cfg, v); err != nil {
-		return webgw.SettingsView{}, webgw.Invalid(err.Error())
-	}
-	if err := config.Save(path, cfg); err != nil {
+	case errors.Is(err, config.ErrLocked):
+		return webgw.SettingsView{}, webgw.ErrSettingsBusy
+	case err != nil:
 		return webgw.SettingsView{}, err
 	}
 	b, berr := config.LoadBindings()

@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/artyomsv/quil/internal/binswap"
 	"github.com/artyomsv/quil/internal/config"
 )
 
@@ -86,5 +87,25 @@ func TestSaveExitConfig_KeepsSyncSetUpMeanwhile(t *testing.T) {
 	}
 	if got.Sync != want || got.Logging.Level != "debug" {
 		t.Fatalf("sync %+v, level %q", got.Sync, got.Logging.Level)
+	}
+}
+
+// A process that keeps the lock must not cost the user the change.
+func TestSaveExitConfig_SavesWhileAnotherProcessHoldsTheLock(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	path := config.ConfigPath()
+	release, err := binswap.LockFile(path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	launch := config.Default()
+	current := config.Clone(launch)
+	current.Logging.Level = "debug"
+	if err := saveExitConfig(path, launch, current); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := config.Load(path); err != nil || got.Logging.Level != "debug" {
+		t.Fatalf("level %q, %v", got.Logging.Level, err)
 	}
 }

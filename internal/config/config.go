@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -68,6 +69,18 @@ const (
 	// MinSyncSessionInterval keeps the check from running all the time.
 	MinSyncSessionInterval = 30 * time.Second
 )
+
+// SetInterval stores v as the session interval when it is one. It is no row of
+// Settings yet: until quil saves sessions the value does nothing, and only
+// the set-up request can carry one.
+func (c *SyncConfig) SetInterval(v string) error {
+	v = strings.TrimSpace(v)
+	if d, err := time.ParseDuration(v); err != nil || d < MinSyncSessionInterval {
+		return errors.New("must be a duration of 30s or more, e.g. 1m")
+	}
+	c.SessionInterval = v
+	return nil
+}
 
 // ListenerConfig configures the loopback TCP listener.
 type ListenerConfig struct {
@@ -992,29 +1005,9 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Save writes the config to disk atomically (write .tmp then rename).
-// Mutate applies fn to the config ON DISK — load, change, save — and is the
-// only correct way to write one section of a config another writer also owns.
-//
-// Save serialises the WHOLE struct, so saving a Config that was loaded at
-// launch silently reverts every key written since. That is not hypothetical
-// here: a remote install records the absolute path it installed to under
-// [remote.hosts.<dest>], and the very next thing the TUI does is record the new
-// destination — which, done from the launch-time snapshot, erased the path that
-// makes attaching work at all. The symptom was a host that installed
-// successfully and then offered to install again on the next launch, forever.
-//
-// A missing file is not an error: Load returns the defaults for one, which is
-// exactly what a first write should be based on.
-func Mutate(path string, fn func(*Config)) error {
-	cfg, err := Load(path)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("load config: %w", err)
-	}
-	fn(&cfg)
-	return Save(path, cfg)
-}
-
+// Save writes the whole config atomically and takes no lock. To change a config
+// that is already on disk use Update or Mutate, or the save reverts what other
+// processes wrote.
 func Save(path string, cfg Config) error {
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {

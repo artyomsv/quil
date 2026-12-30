@@ -1544,6 +1544,7 @@ type VersionRespPayload struct {
 var GatedRequests = []string{
 	MsgCreateFromTemplateReq, MsgListClientsReq, FeatureSandboxClaudeConfig,
 	MsgArchivePaneReq, MsgArchiveListReq, MsgArchiveRestoreReq, MsgArchiveDeleteReq,
+	MsgSyncTestReq, MsgSyncSetupReq, MsgSyncOffReq, MsgSyncStatusReq,
 }
 
 // FeatureSandboxClaudeConfig is listed in GatedRequests by a daemon that honours

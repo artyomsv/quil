@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -32,6 +33,7 @@ type Config struct {
 	Reconnect    ReconnectConfig    `toml:"reconnect"`
 	Sandbox      SandboxConfig      `toml:"sandbox"`
 	Agents       AgentsConfig       `toml:"agents"`
+	Sync         SyncConfig         `toml:"sync"`
 	// Listener is the daemon's token-authenticated TCP listener.
 	Listener ListenerConfig `toml:"listener"`
 	// Destinations are the ADDITIONAL daemons this client attaches to beside
@@ -43,6 +45,41 @@ type Config struct {
 	// THAT machine", and quietly attaching the configured extras to it would
 	// make one flag mean two different things.
 	Destinations []Destination `toml:"destinations"`
+}
+
+// SyncConfig is session sync's own section. The keys are not here: the
+// browser's Settings page reads this file, so they are in SyncDir
+// (internal/syncsecret). Only the daemon writes it, at set-up and off.
+type SyncConfig struct {
+	Enabled bool `toml:"enabled"`
+	// Endpoint is the S3-compatible storage's URL.
+	Endpoint string `toml:"endpoint"`
+	// Region "" asks the server.
+	Region string `toml:"region"`
+	Bucket string `toml:"bucket"`
+	// Prefix is the folder in the bucket, without slashes at its ends.
+	Prefix string `toml:"prefix"`
+	// SessionInterval is how often changed sessions are looked for.
+	SessionInterval string `toml:"session_interval"`
+}
+
+const (
+	// DefaultSyncPrefix is the folder used when none is named.
+	DefaultSyncPrefix = "quil"
+	// MinSyncSessionInterval keeps the check from running all the time.
+	MinSyncSessionInterval = 30 * time.Second
+)
+
+// SetInterval stores v as the session interval when it is one. It is no row of
+// Settings yet: until quil saves sessions the value does nothing, and only
+// the set-up request can carry one.
+func (c *SyncConfig) SetInterval(v string) error {
+	v = strings.TrimSpace(v)
+	if d, err := time.ParseDuration(v); err != nil || d < MinSyncSessionInterval {
+		return errors.New("must be a duration of 30s or more, e.g. 1m")
+	}
+	c.SessionInterval = v
+	return nil
 }
 
 // ListenerConfig configures the loopback TCP listener.
@@ -790,6 +827,7 @@ type KeybindingsConfig struct {
 
 func Default() Config {
 	return Config{
+		Sync: SyncConfig{Prefix: DefaultSyncPrefix, SessionInterval: "1m"},
 		Daemon: DaemonConfig{
 			SnapshotInterval:   "30s",
 			AutoStart:          true,
@@ -967,30 +1005,12 @@ func Load(path string) (Config, error) {
 	return cfg, nil
 }
 
-// Save writes the config to disk atomically (write .tmp then rename).
-// Mutate applies fn to the config ON DISK — load, change, save — and is the
-// only correct way to write one section of a config another writer also owns.
-//
-// Save serialises the WHOLE struct, so saving a Config that was loaded at
-// launch silently reverts every key written since. That is not hypothetical
-// here: a remote install records the absolute path it installed to under
-// [remote.hosts.<dest>], and the very next thing the TUI does is record the new
-// destination — which, done from the launch-time snapshot, erased the path that
-// makes attaching work at all. The symptom was a host that installed
-// successfully and then offered to install again on the next launch, forever.
-//
-// A missing file is not an error: Load returns the defaults for one, which is
-// exactly what a first write should be based on.
-func Mutate(path string, fn func(*Config)) error {
-	cfg, err := Load(path)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("load config: %w", err)
-	}
-	fn(&cfg)
-	return Save(path, cfg)
-}
+// Save writes the whole config atomically and takes no lock. To change a config
+// that is already on disk use Update or Mutate, or the save reverts what other
+// processes wrote.
+func Save(path string, cfg Config) error { return save(path, cfg, atomicfile.Write) }
 
-func Save(path string, cfg Config) error {
+func save(path string, cfg Config, write func(string, []byte) error) error {
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return fmt.Errorf("encode config: %w", err)
@@ -1000,7 +1020,7 @@ func Save(path string, cfg Config) error {
 	}
 	// Through internal/atomicfile: a unique temp name, because the TUI and
 	// quil web are two processes that both save this file.
-	if err := atomicfile.Write(path, buf.Bytes()); err != nil {
+	if err := write(path, buf.Bytes()); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil
@@ -1228,6 +1248,11 @@ func EventsDir() string {
 // /clear, compaction, or /resume rotations.
 func SessionsDir() string {
 	return filepath.Join(QuilDir(), "sessions")
+}
+
+// SyncDir holds session sync's own files, among them its secrets.
+func SyncDir() string {
+	return filepath.Join(QuilDir(), "sync")
 }
 
 // ArchiveDir holds the archived agent sessions, one directory per entry

@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"log"
+	"slices"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -206,11 +207,8 @@ func (m *Model) startStandInLadder(dest string) bool {
 
 // persistDestPaused writes the pause to the host's [[destinations]] entry.
 //
-// Through config.Mutate, never a Save of m.cfg: m.cfg is the launch-time copy
-// and a whole-file save would revert whatever another writer stored since
-// (persistDestination states the same rule). m.cfg's own entry is updated too,
-// because the exit save writes Destinations as one leaf whenever it differs
-// from launch — a stale flag here would overwrite the one written below.
+// Through changeDestination, never a Save of m.cfg: m.cfg is the launch-time copy
+// and a whole-file save would revert whatever another writer stored since.
 //
 // A destination that is not a [[destinations]] entry (the --remote host) is
 // paused for this session only: nothing to write, and no error.
@@ -222,26 +220,19 @@ func (m *Model) persistDestPaused(dest string, paused bool) {
 	if dest == m.homeDest {
 		return
 	}
-	found := false
-	for i := range m.cfg.Destinations {
-		if m.cfg.Destinations[i].Dest == dest {
-			m.cfg.Destinations[i].Paused = paused
-			found = true
-		}
-	}
-	if !found {
+	if !slices.ContainsFunc(m.cfg.Destinations, func(d config.Destination) bool { return d.Dest == dest }) {
 		return
 	}
-	if err := config.Mutate(config.ConfigPath(), func(c *config.Config) {
-		for i := range c.Destinations {
-			if c.Destinations[i].Dest == dest {
-				c.Destinations[i].Paused = paused
-			}
-		}
-	}); err != nil {
-		// The in-memory state stands: the pause works for this session, it is
-		// only not remembered.
+	op := config.DestinationOp{Dest: dest, Kind: config.DestinationResume}
+	if paused {
+		op.Kind = config.DestinationPause
+	}
+	if err := m.changeDestination(op); err != nil {
+		// The in-memory state stands: the pause works for this session. The save
+		// at exit tries again, and a lock that is only busy will be free by then.
 		log.Printf("pause %s: could not record it in config: %v", dest, err)
-		m.setErrorFlash("Could not save the reconnect pause for " + sanitizeRemoteText(m.linkHost(dest)))
+		if !errors.Is(err, config.ErrLocked) {
+			m.setErrorFlash("Could not save the reconnect pause for " + sanitizeRemoteText(m.linkHost(dest)))
+		}
 	}
 }

@@ -5,19 +5,21 @@ import (
 	"reflect"
 )
 
-// MergeChanged copies onto fresh every leaf of current that differs from
+// MergeChanged copies onto fresh every setting of current that differs from
 // launch, and nothing else. It is the TUI's exit save: fresh is config.toml
 // read again at exit, launch the copy handed to the Model at start, current
 // the Model's copy now. A setting another writer (the browser, another TUI, a
 // remote install) stored meanwhile survives unless THIS TUI changed the same
-// leaf.
+// one.
 //
-// A struct is walked into. Every other field is one leaf: scalars, and every
-// slice and map AS A WHOLE (Destinations, Remote.Hosts) — merging inside a
-// list would invent orders nobody wrote. Leaves compare with reflect.DeepEqual
-// (two NaN floats count as equal). A copied slice or map is copied, so fresh
-// never shares memory with the Model. Elements are copied shallowly: today
-// every element type is a struct of strings.
+// A struct is walked into. Scalars compare as values (two NaN floats count as
+// equal).
+//
+// A slice or a map is NEVER copied: whole, it would undo what others changed in
+// it since the launch, and from two lists nobody can tell an entry that this TUI
+// removed from one that another TUI added. A change of a list is an operation
+// on one entry instead. ops are those that could not be saved when the user
+// made them, and are done again on fresh, in order.
 //
 // A leaf set and then restored by the TUI compares equal to launch, so the
 // fresh value wins: the TUI did not change it in total.
@@ -26,11 +28,14 @@ import (
 // row writes both, and token + shared is the pair it exists to never write.
 // A change to either carries both, or the browser's "token" under this TUI's
 // "shared" (which leaves Auth at launch) lands as exactly that pair.
-func MergeChanged(fresh *Config, launch, current Config) {
+func MergeChanged(fresh *Config, launch, current Config, ops []DestinationOp) {
 	mergeValue(reflect.ValueOf(fresh).Elem(), reflect.ValueOf(launch), reflect.ValueOf(current))
 	if launch.Sandbox.Auth != current.Sandbox.Auth || launch.Sandbox.SharedClaudeConfig != current.Sandbox.SharedClaudeConfig {
 		fresh.Sandbox.Auth = current.Sandbox.Auth
 		fresh.Sandbox.SharedClaudeConfig = current.Sandbox.SharedClaudeConfig
+	}
+	for _, op := range ops {
+		op.Apply(fresh)
 	}
 }
 
@@ -44,10 +49,10 @@ func mergeValue(dst, launch, cur reflect.Value) {
 		}
 		return
 	}
-	if leafEqual(launch, cur) {
+	if k := dst.Kind(); k == reflect.Slice || k == reflect.Map || leafEqual(launch, cur) {
 		return
 	}
-	dst.Set(copyRef(cur))
+	dst.Set(cur)
 }
 
 func leafEqual(a, b reflect.Value) bool {

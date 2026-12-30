@@ -10,8 +10,10 @@
 package atomicfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -25,13 +27,25 @@ const TempPattern = ".*.tmp"
 // Write replaces path with data, mode 0600. On Windows a rename fails while
 // another process holds the target open, so it is retried once after a short
 // pause. The temp file is removed on every failure.
-func Write(path string, data []byte) error {
+func Write(path string, data []byte) error { return write(path, data, false) }
+
+// WriteFlushed is Write for a file that a power cut must not empty: the disk has
+// the data before the file gets its name. A disk that has no flush is no error,
+// and the new name is not flushed: a caller that must know uses fsync.File after.
+func WriteFlushed(path string, data []byte) error { return write(path, data, true) }
+
+func write(path string, data []byte, flush bool) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+TempPattern)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	_, werr := f.Write(data)
+	if werr == nil && flush {
+		if werr = f.Sync(); errors.Is(werr, errors.ErrUnsupported) || errors.Is(werr, syscall.EINVAL) {
+			werr = nil
+		}
+	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}

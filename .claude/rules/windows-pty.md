@@ -58,3 +58,7 @@ An ssh session's process sits in a Windows job with `KILL_ON_JOB_CLOSE`, so a da
 
 **Session 0 is the `[limited]` signal** (`winjob.InServiceSession()`, sound because console and RDP sessions are always ≥1): a daemon that got neither the logon task nor an interactive session to break away into is running headless, with no desktop for a pane's browser or editor to appear on and no access to Credential Manager's saved logins. `quild` sets this once at startup and the TUI shows `[limited]` for that destination; see `docs/remote-windows.md` for the user-facing explanation and how to leave it.
 
+
+## `QUIL_PANE` marks every pane
+
+`paneEnv` (`internal/pty/env.go`) puts `QUIL_PANE=1` in the environment of every program that a pane starts, of every kind and on every OS. `QUIL_PANE_ID` is for AI panes only, because their hooks act on it. `quil sync setup` shows a secret key and refuses to run where either is set or where a `quild` is among its parents (`cmd/quil/inpane.go`, `proctree.Ancestors`): pane output goes to every client and into the ghost buffer. A new command that shows a secret should use the same check.

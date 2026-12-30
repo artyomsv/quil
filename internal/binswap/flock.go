@@ -8,7 +8,8 @@ import (
 // LockFile takes an exclusive OS lock on the file at path, creating it when
 // it does not exist, and returns the release. ErrLockHeld means another
 // holder — process or goroutine — has it; any other error is the open's or
-// the lock call's, as it is.
+// the lock call's, as it is. errors.ErrUnsupported means that the filesystem has no
+// locks (see LockByName).
 //
 // This is the lock `quild plugin-update` serialises one target's updaters
 // with (toolupdate.Run via WaitLock). Unlike the pid-file lock above

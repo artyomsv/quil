@@ -33,6 +33,7 @@ var classes = map[string]Class{
 	ipc.MsgGetTaskReq: ClassView, ipc.MsgWaitTaskReq: ClassView, ipc.MsgListTasksReq: ClassView,
 	ipc.MsgMemoryReportReq: ClassView, ipc.MsgPluginListReq: ClassView, ipc.MsgPluginCatalogReq: ClassView,
 	ipc.MsgSandboxCapReq: ClassView, ipc.MsgNoteGet: ClassView,
+	ipc.MsgSyncStatusReq: ClassView,
 
 	// act — input and workspace mutations
 	ipc.MsgPaneInput: ClassAct, ipc.MsgCreatePane: ClassAct, ipc.MsgCreatePaneReq: ClassAct, ipc.MsgSplitPaneReq: ClassAct,
@@ -73,6 +74,8 @@ var classes = map[string]Class{
 
 	// local
 	ipc.MsgTokenCreateReq: ClassLocal, ipc.MsgTokenListReq: ClassLocal, ipc.MsgTokenRevokeReq: ClassLocal,
+	// These carry the storage's keys and the recovery key.
+	ipc.MsgSyncTestReq: ClassLocal, ipc.MsgSyncSetupReq: ClassLocal, ipc.MsgSyncOffReq: ClassLocal,
 }
 
 // neverAccepted is the "never accepted" row, merged into the table by
@@ -96,6 +99,7 @@ var neverAccepted = map[string]bool{
 	ipc.MsgGroupOpResp: true, ipc.MsgNoteResp: true, ipc.MsgNoteSetResp: true,
 	ipc.MsgSharedImportResp: true, ipc.MsgCreateFromTemplateResp: true, ipc.MsgHelloResp: true,
 	ipc.MsgTokenCreateResp: true, ipc.MsgTokenListResp: true, ipc.MsgTokenRevokeResp: true,
+	ipc.MsgSyncTestResp: true, ipc.MsgSyncSetupResp: true, ipc.MsgSyncOffResp: true, ipc.MsgSyncStatusResp: true,
 	ipc.MsgError: true, ipc.MsgWorkspaceState: true, ipc.MsgPaneOutput: true, ipc.MsgPaneEvent: true,
 	ipc.MsgPaneSizes: true, ipc.MsgPluginError: true, ipc.MsgLinkLost: true, ipc.MsgHighlightPane: true,
 	ipc.MsgEventDismissed: true, ipc.MsgPaneSeen: true, ipc.MsgAuthChallenge: true,
@@ -148,7 +152,7 @@ func Allows(level Level, transport string, msg *ipc.Message) (bool, string) {
 		return false, "not a request"
 	case ClassLocal:
 		if transport != "local" {
-			return false, "token management is local-socket only"
+			return false, "this request is local-socket only"
 		}
 		return true, ""
 	case ClassView:

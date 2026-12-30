@@ -730,6 +730,8 @@ Today a terminal pane's emulator crops on width shrink and ConPTY re-emits only 
 
 Archive closes a pane but keeps its session, name, notes and a short summary. Optional sync sends encrypted sessions and unpushed code to the user's own S3-compatible storage, so that work survives a dead PC. Five phases, starting with local archive and restore.
 
+**Status:** phase 1 (local archive and restore) shipped in v1.106.0. Phase 2 (encrypted sync) is in progress, artyomsv/quil#318: the set-up exists behind a preview switch, and no session is saved yet.
+
 ### Session Sharing — [PRD](roadmap/session-sharing.md)
 
 > `quil serve --share` / `quil attach --host` for pair programming.

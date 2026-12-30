@@ -147,6 +147,9 @@ func main() {
 		case "daemon":
 			handleDaemon()
 			return
+		case "sync":
+			handleSync()
+			return
 		case "clients":
 			handleClients()
 			return
@@ -1036,8 +1039,10 @@ func launchTUI() {
 			// Only the leaves this TUI changed, onto a fresh read: the browser
 			// or another TUI may have saved meanwhile, and a remote install
 			// records [remote.hosts.<dest>] behind the TUI's back.
-			if err := saveExitConfig(config.ConfigPath(), launchCfg, m.Config()); err != nil {
+			if err := saveExitConfig(config.ConfigPath(), launchCfg, m.Config(), m.PendingDestinations()); err != nil {
 				log.Printf("save config: %v", err)
+				// The terminal is the user's again.
+				fmt.Fprintln(os.Stderr, exitSaveFailed(err))
 			} else {
 				log.Print("config saved (settings this TUI changed)")
 			}

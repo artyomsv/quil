@@ -113,7 +113,7 @@ var quilHomeNames = map[string]bool{
 	"buffers": true, "claudehook": true, "codexhook": true, "events": true,
 	"history": true, "mcp-logs": true, "notes": true, "notes-conflicts": true,
 	"opencodehook": true, "paste": true, "plugins": true, "sandbox": true,
-	"sessions": true, "shellinit": true, "update": true,
+	"sessions": true, "shellinit": true, "sync": true, "update": true,
 }
 
 // quilHomeStems are the stems of the files quil writes in QUIL_HOME. A name

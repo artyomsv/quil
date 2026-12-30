@@ -162,5 +162,5 @@ func childEnv(cwd string, extra []string) []string {
 			env = append(env, "PWD="+abs)
 		}
 	}
-	return append(env, extra...)
+	return append(env, paneEnv(extra)...)
 }

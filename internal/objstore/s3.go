@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -31,22 +32,27 @@ type Config struct {
 }
 
 const (
+	// baseTimeout is what a call gets before any byte of data counts.
 	baseTimeout = 30 * time.Second
 	// bytesPerSecond is the slowest transfer a timeout still allows for.
 	bytesPerSecond = 100 << 10
+	// maxTransferSeconds keeps a huge max from overflowing a Duration.
+	maxTransferSeconds = 24 * 60 * 60
 )
 
-func transferTimeout(size int64) time.Duration {
-	return baseTimeout + time.Duration(size/bytesPerSecond)*time.Second
+func transferTimeout(base time.Duration, size int64) time.Duration {
+	return base + time.Duration(min(size/bytesPerSecond, maxTransferSeconds))*time.Second
 }
 
 type s3Store struct {
-	// write makes one attempt per call: a hidden retry of a conditional write
-	// that had already succeeded is refused, and looks like a lost race.
-	write *minio.Client
-	// read keeps the library's retries, for calls that are safe to repeat.
-	read *minio.Client
+	// once makes one attempt per call, for writes: a hidden retry of a
+	// conditional write that had already succeeded is refused, and looks like a
+	// lost race.
+	once *minio.Client
+	// retrying keeps the library's retries, for reads.
+	retrying *minio.Client
 
+	timeout              time.Duration // baseTimeout; tests shorten it
 	bucket, prefix       string
 	accessKey, secretKey string
 }
@@ -97,51 +103,149 @@ func OpenS3(c Config) (Store, error) {
 		return nil, errors.New("open s3: the access key and the secret key are both needed")
 	}
 	secure := u.Scheme == "https"
-	// The library's transport uses the proxy from the environment, checks the
-	// certificate and requires TLS 1.2.
-	transport, err := minio.DefaultTransport(secure)
+	next, err := newTransport(secure)
 	if err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
-	s := &s3Store{bucket: c.Bucket, prefix: c.Prefix, accessKey: c.AccessKey, secretKey: c.SecretKey}
+	s := &s3Store{timeout: baseTimeout, bucket: c.Bucket, prefix: c.Prefix, accessKey: c.AccessKey, secretKey: c.SecretKey}
 	client := func(attempts int) (*minio.Client, error) {
 		return minio.New(u.Host, &minio.Options{
 			Creds:      credentials.NewStaticV4(c.AccessKey, c.SecretKey, ""),
 			Secure:     secure,
 			Region:     c.Region,
-			Transport:  dateRecorder{transport},
+			Transport:  transport{next},
 			MaxRetries: attempts, // 0 is the library's default
 		})
 	}
-	if s.write, err = client(1); err != nil {
+	if s.once, err = client(1); err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
-	if s.read, err = client(0); err != nil {
+	if s.retrying, err = client(0); err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
 	return s, nil
 }
 
-// serverTimeKey carries a *time.Time in a request's context.
-type serverTimeKey struct{}
+// callKey carries a *callState in a request's context.
+type callKey struct{}
 
-// dateRecorder notes the Date header of an answer for the call that asked. The
-// library's PutObject does not return response headers.
-type dateRecorder struct{ next http.RoundTripper }
+// callState is what the transport learns about, or remembers for, one call.
+type callState struct {
+	serverTime time.Time
+	tokens     map[string]bool // continuation tokens of a listing so far
+}
 
-func (d dateRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
-	resp, err := d.next.RoundTrip(r)
-	if at, ok := r.Context().Value(serverTimeKey{}).(*time.Time); ok && resp != nil {
-		// A missing or unreadable header gives the zero time.
-		*at, _ = http.ParseTime(resp.Header.Get("Date"))
+// maxAnswer bounds a listing page and a bucket's location. A full page of 1,000
+// names is far below it.
+const maxAnswer = 16 << 20
+
+// transport sees each answer before the library does. It notes the Date header,
+// which the library's PutObject does not return, and it refuses answers the
+// library would take for success: any XML document for an empty listing, and
+// any 200 or 202 for a delete.
+type transport struct{ next http.RoundTripper }
+
+func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(r)
+	if err != nil {
+		return resp, err
 	}
-	return resp, err
+	state, _ := r.Context().Value(callKey{}).(*callState)
+	if state != nil {
+		// A missing or unreadable header gives the zero time.
+		state.serverTime, _ = http.ParseTime(resp.Header.Get("Date"))
+	}
+	if resp.StatusCode/100 != 2 {
+		return resp, nil // the library reports these
+	}
+	query := r.URL.Query()
+	listing := r.Method == http.MethodGet && query.Has("prefix")
+	switch {
+	case r.Method == http.MethodDelete:
+		return checkDelete(resp)
+	case listing || r.Method == http.MethodGet && query.Has("location"):
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(body) > maxAnswer || listing && !isListing(resp.StatusCode, body, state) {
+			return notS3(resp), nil
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	return resp, nil
+}
+
+// isListing also refuses a continuation token seen before in this listing,
+// which would go round for ever.
+func isListing(status int, body []byte, state *callState) bool {
+	var page struct {
+		XMLName               xml.Name
+		IsTruncated           bool
+		NextContinuationToken string
+	}
+	if status != http.StatusOK || xml.Unmarshal(body, &page) != nil || page.XMLName.Local != "ListBucketResult" {
+		return false
+	}
+	if state != nil && page.IsTruncated && page.NextContinuationToken != "" {
+		if state.tokens[page.NextContinuationToken] {
+			return false
+		}
+		if state.tokens == nil {
+			state.tokens = make(map[string]bool)
+		}
+		state.tokens[page.NextContinuationToken] = true
+	}
+	return true
+}
+
+// checkDelete lets through 204, and 200 with nothing in it, which the library
+// accepts only as 204.
+func checkDelete(resp *http.Response) (*http.Response, error) {
+	if resp.StatusCode == http.StatusNoContent {
+		return resp, nil
+	}
+	n, err := io.ReadFull(resp.Body, make([]byte, 1))
+	if resp.StatusCode != http.StatusOK || n != 0 {
+		resp.Body.Close()
+		return notS3(resp), nil
+	}
+	if err != io.EOF {
+		resp.Body.Close()
+		return nil, err
+	}
+	resp.StatusCode = http.StatusNoContent
+	return resp, nil
+}
+
+// notS3 replaces an answer with an S3 error that the library does not retry.
+func notS3(resp *http.Response) *http.Response {
+	const body = "<Error><Code>NotAnS3Answer</Code></Error>"
+	replaced := *resp
+	replaced.StatusCode, replaced.Status = http.StatusBadRequest, "400 Bad Request"
+	replaced.Header = http.Header{}
+	replaced.ContentLength = int64(len(body))
+	replaced.Body = io.NopCloser(strings.NewReader(body))
+	return &replaced
+}
+
+// newTransport is the library's transport: it checks the certificate and
+// requires TLS 1.2. It takes a proxy from the environment for https only: for
+// http Go would send the request itself, made for a private address, to the
+// proxy.
+func newTransport(secure bool) (*http.Transport, error) {
+	t, err := minio.DefaultTransport(secure)
+	if err == nil && !secure {
+		t.Proxy = nil
+	}
+	return t, err
 }
 
 func (s *s3Store) Put(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
-	var serverTime time.Time
+	var state callState
 	call, cancel := context.WithTimeout(
-		context.WithValue(ctx, serverTimeKey{}, &serverTime), transferTimeout(int64(len(data))))
+		context.WithValue(ctx, callKey{}, &state), transferTimeout(s.timeout, int64(len(data))))
 	defer cancel()
 
 	// One request with a known size: a multipart upload takes no condition.
@@ -152,37 +256,53 @@ func (s *s3Store) Put(ctx context.Context, name string, data []byte, c Cond) (st
 	if c.IfNoneMatch {
 		opts.SetMatchETagExcept("*")
 	}
-	info, err := s.write.PutObject(call, s.bucket, s.prefix+name, bytes.NewReader(data), int64(len(data)), opts)
+	info, err := s.once.PutObject(call, s.bucket, s.prefix+name, bytes.NewReader(data), int64(len(data)), opts)
 	if err != nil {
 		return "", time.Time{}, s.wrap(ctx, "put", err)
 	}
-	if info.ETag == "" {
-		// An empty IfMatch later would overwrite without any condition.
-		return "", time.Time{}, fmt.Errorf("s3 put: %w (the answer had no ETag)", ErrUnavailable)
+	if err := checkETag(info.ETag); err != nil {
+		return "", time.Time{}, fmt.Errorf("s3 put: %w", err)
 	}
-	return info.ETag, serverTime, nil
+	return info.ETag, state.serverTime, nil
+}
+
+// checkETag refuses an ETag that a later IfMatch could not use.
+func checkETag(etag string) error {
+	switch {
+	case etag == "":
+		// An empty IfMatch would overwrite without any condition.
+		return fmt.Errorf("%w (the answer had no ETag)", ErrUnavailable)
+	case strings.HasPrefix(etag, "W/"):
+		return fmt.Errorf("%w (the storage gives weak ETags, which no later write can match)", ErrUnavailable)
+	}
+	return nil
 }
 
 func (s *s3Store) Get(ctx context.Context, name string, max int64) ([]byte, Object, error) {
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// The size is unknown until the answer, so the deadline moves then.
-	timer := time.AfterFunc(baseTimeout, cancel)
+	timer := time.AfterFunc(s.timeout, cancel)
 	defer timer.Stop()
 
-	body, info, _, err := minio.Core{Client: s.read}.GetObject(call, s.bucket, s.prefix+name, minio.GetObjectOptions{})
+	body, info, _, err := minio.Core{Client: s.retrying}.GetObject(call, s.bucket, s.prefix+name, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, Object{}, s.wrap(ctx, "get", err)
 	}
+	// The library returns neither a body nor an error for a 202 that holds some
+	// other XML.
+	if body == nil {
+		return nil, Object{}, fmt.Errorf("s3 get: %w (not an S3 answer)", ErrUnavailable)
+	}
 	defer body.Close()
-	if info.ETag == "" {
-		return nil, Object{}, fmt.Errorf("s3 get: %w (the answer had no ETag)", ErrUnavailable)
+	if err := checkETag(info.ETag); err != nil {
+		return nil, Object{}, fmt.Errorf("s3 get: %w", err)
 	}
 	size := info.Size
 	if size < 0 || size > max {
 		size = max
 	}
-	timer.Reset(transferTimeout(size))
+	timer.Reset(transferTimeout(s.timeout, size))
 
 	// One byte over max shows a larger object, whatever size was announced.
 	limit := max
@@ -203,11 +323,16 @@ func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) err
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// The timeout is for the server's silence, not for each's work.
-	timer := time.AfterFunc(baseTimeout, cancel)
+	timer := time.AfterFunc(s.timeout, cancel)
 	defer timer.Stop()
 
+	// The transport remembers the continuation tokens of this listing.
+	call = context.WithValue(call, callKey{}, &callState{})
+	// A server that repeats itself would be listed for ever. The order of the
+	// names cannot show that: not every storage lists them sorted.
+	listed := make(map[string]bool)
 	opts := minio.ListObjectsOptions{Prefix: s.prefix + prefix, Recursive: true}
-	for o := range s.read.ListObjectsIter(call, s.bucket, opts) {
+	for o := range s.retrying.ListObjectsIter(call, s.bucket, opts) {
 		timer.Stop()
 		if o.Err != nil {
 			return s.wrap(ctx, "list", o.Err)
@@ -219,10 +344,14 @@ func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) err
 		if !ok {
 			return fmt.Errorf("s3 list: %w (the server listed a name outside the prefix)", ErrUnavailable)
 		}
+		if listed[name] {
+			return fmt.Errorf("s3 list: %w (the server listed a name twice)", ErrUnavailable)
+		}
+		listed[name] = true
 		if err := each(Object{Name: name, ETag: o.ETag, Size: o.Size, Modified: o.LastModified}); err != nil {
 			return err
 		}
-		timer.Reset(baseTimeout)
+		timer.Reset(s.timeout)
 	}
 	// The library ends a cancelled listing without an error, which would pass
 	// for a complete one.
@@ -233,9 +362,9 @@ func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) err
 }
 
 func (s *s3Store) Delete(ctx context.Context, name string) error {
-	call, cancel := context.WithTimeout(ctx, baseTimeout)
+	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	err := s.read.RemoveObject(call, s.bucket, s.prefix+name, minio.RemoveObjectOptions{})
+	err := s.once.RemoveObject(call, s.bucket, s.prefix+name, minio.RemoveObjectOptions{})
 	if err == nil {
 		return nil
 	}
@@ -274,7 +403,7 @@ func (s *s3Store) wrap(ctx context.Context, op string, err error) error {
 		switch answer.StatusCode {
 		case http.StatusPreconditionFailed:
 			kind = ErrPrecondition
-		case http.StatusForbidden:
+		case http.StatusUnauthorized, http.StatusForbidden:
 			kind = ErrDenied
 		}
 	}

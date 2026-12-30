@@ -38,7 +38,8 @@ type Store interface {
 	// List calls each for every object whose name starts with prefix, and
 	// stops at the first error each returns.
 	List(ctx context.Context, prefix string, each func(Object) error) error
-	// Delete removes an object. A missing object is success.
+	// Delete removes an object. A missing object is success. A delete that got
+	// no answer is ErrUnavailable: it may or may not have happened.
 	Delete(ctx context.Context, name string) error
 }
 

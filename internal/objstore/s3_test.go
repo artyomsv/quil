@@ -2,9 +2,11 @@ package objstore
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,6 +86,7 @@ func TestS3_ErrorMapping(t *testing.T) {
 		{"conflict", put, 409, "ConditionalRequestConflict", ErrPrecondition},
 		{"other conflict", put, 409, "OperationAborted", ErrUnavailable},
 		{"denied", put, 403, "AccessDenied", ErrDenied},
+		{"unauthorized", put, 401, "SomethingElse", ErrDenied},
 		{"unknown access key", put, 403, "InvalidAccessKeyId", ErrDenied},
 		{"clock", put, 403, "RequestTimeTooSkewed", ErrClock},
 		{"no bucket on put", put, 404, "NoSuchBucket", ErrNoBucket},
@@ -92,6 +95,7 @@ func TestS3_ErrorMapping(t *testing.T) {
 		{"no bucket on delete", del, 404, "NoSuchBucket", ErrNoBucket},
 		{"no object", get, 404, "NoSuchKey", ErrNotFound},
 		{"unavailable", put, 503, "SlowDown", ErrUnavailable},
+		{"unavailable delete", del, 503, "SlowDown", ErrUnavailable},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -383,8 +387,9 @@ func TestTransferTimeout(t *testing.T) {
 		100<<10 - 1:     30 * time.Second,
 		100 << 10:       31 * time.Second,
 		100 * 100 << 10: 130 * time.Second,
+		math.MaxInt64:   30*time.Second + 24*time.Hour,
 	} {
-		if got := transferTimeout(size); got != want {
+		if got := transferTimeout(baseTimeout, size); got != want {
 			t.Errorf("transferTimeout(%d) = %v, want %v", size, got, want)
 		}
 	}
@@ -442,6 +447,250 @@ func TestOpenS3_Refuses(t *testing.T) {
 		change(&c)
 		if _, err := OpenS3(c); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// count wraps h and counts the requests it gets.
+func count(n *atomic.Int32, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		h(w, r)
+	}
+}
+
+func answer(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}
+}
+
+// Answers that a captive portal, a web server or a broken gateway gives. None
+// may pass for success, or panic.
+func TestS3_AnswerThatIsNotS3(t *testing.T) {
+	const (
+		page    = `<html></html>`
+		refusal = `<Error><Code>AccessDenied</Code></Error>`
+		listing = `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`
+	)
+	cases := []struct {
+		name   string
+		op     func(Store) error
+		status int
+		body   string
+	}{
+		{"get 202 page", get, 202, page},
+		{"put 202 page", put, 202, page},
+		{"put 202 empty", put, 202, ""},
+		{"list 200 error", list, 200, refusal},
+		{"list 200 page", list, 200, page},
+		{"list 200 empty", list, 200, ""},
+		{"list 202 page", list, 202, page},
+		{"list 202 listing", list, 202, listing},
+		{"delete 200 page", del, 200, page},
+		{"delete 200 error", del, 200, refusal},
+		{"delete 202", del, 202, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var requests atomic.Int32
+			h := answer(c.status, c.body)
+			srv := fakeServer(t, count(&requests, func(w http.ResponseWriter, r *http.Request) {
+				answerObject(w)
+				h(w, r)
+			}))
+			if err := c.op(openAt(t, srv.URL, "")); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("got %v, want ErrUnavailable", err)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("%d requests, want 1", n)
+			}
+		})
+	}
+
+	for name, c := range map[string]struct {
+		op     func(Store) error
+		status int
+		body   string
+	}{
+		"delete 204":   {del, 204, ""},
+		"delete 200":   {del, 200, ""},
+		"list listing": {list, 200, listing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := fakeServer(t, answer(c.status, c.body))
+			if err := c.op(openAt(t, srv.URL, "")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Both answers are valid XML, so only the size can refuse them.
+func TestS3_AnswerTooLarge(t *testing.T) {
+	padding := "<!--" + strings.Repeat("x", maxAnswer) + "-->"
+
+	t.Run("listing", func(t *testing.T) {
+		srv := fakeServer(t, answer(200,
+			"<ListBucketResult>"+padding+"<IsTruncated>false</IsTruncated></ListBucketResult>"))
+		if err := list(openAt(t, srv.URL, "")); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("got %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("bucket location", func(t *testing.T) {
+		location := answer(200, "<LocationConstraint>"+padding+"</LocationConstraint>")
+		srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") {
+				location(w, r)
+				return
+			}
+			answerObject(w)
+		})
+		s, err := OpenS3(Config{
+			Endpoint: srv.URL, Bucket: testBucket, AccessKey: testAccess, SecretKey: testSecret,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := put(s); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("got %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+// listPage is one page with at most one key; next names the following page.
+func listPage(w http.ResponseWriter, key, next string) {
+	contents := ""
+	if key != "" {
+		contents = "<Contents><Key>" + key + "</Key></Contents>"
+	}
+	fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>"+
+		"<NextContinuationToken>%s</NextContinuationToken>%s</ListBucketResult>",
+		next != "", next, contents)
+}
+
+func TestS3_ListThatRepeatsItselfEnds(t *testing.T) {
+	// Each gives the key and next token of the n-th page.
+	for name, page := range map[string]func(n int32) (key, next string){
+		"the same token":     func(int32) (string, string) { return "", "t" },
+		"two tokens in turn": func(n int32) (string, string) { return "", fmt.Sprint("t", n%2) },
+		"the same name":      func(n int32) (string, string) { return "k", fmt.Sprint("t", n) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				n := requests.Add(1)
+				key, next := page(n)
+				if n > 20 {
+					key, next = "", "" // ends a listing that was not stopped
+				}
+				listPage(w, key, next)
+			})
+			if err := list(openAt(t, srv.URL, "")); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("got %v, want ErrUnavailable", err)
+			}
+			if n := requests.Load(); n > 3 {
+				t.Errorf("%d requests", n)
+			}
+		})
+	}
+}
+
+// Not every storage lists names in order: S3's directory buckets do not.
+func TestS3_ListTakesAnyOrder(t *testing.T) {
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("continuation-token") == "" {
+			listPage(w, "b", "t")
+			return
+		}
+		listPage(w, "a", "")
+	})
+	s := openAt(t, srv.URL, "")
+	// Twice: what one listing saw must not count against the next.
+	for range 2 {
+		var names []string
+		err := s.List(context.Background(), "", func(o Object) error {
+			names = append(names, o.Name)
+			return nil
+		})
+		if err != nil || strings.Join(names, ",") != "b,a" {
+			t.Fatalf("listed %v, %v", names, err)
+		}
+	}
+}
+
+func TestS3_WeakETag(t *testing.T) {
+	srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		answerObject(w)
+		w.Header().Set("ETag", `W/"abc"`)
+	})
+	s := openAt(t, srv.URL, "")
+	for name, op := range map[string]func(Store) error{"put": put, "get": get} {
+		if err := op(s); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "weak ETag") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The store's own timeout is not the caller's: the outcome is unknown.
+func TestS3_Timeout(t *testing.T) {
+	silent := func(http.ResponseWriter) {}
+	stalledBody := func(w http.ResponseWriter) {
+		answerObject(w)
+		w.Header().Set("Content-Length", "5")
+		w.(http.Flusher).Flush()
+	}
+	for name, c := range map[string]struct {
+		op    func(Store) error
+		first func(http.ResponseWriter)
+	}{
+		"put":      {put, silent},
+		"get":      {get, silent},
+		"get body": {get, stalledBody},
+		"list":     {list, silent},
+		"delete":   {del, silent},
+	} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				c.first(w)
+				select {
+				case <-release:
+				case <-time.After(10 * time.Second):
+				}
+			})
+			t.Cleanup(func() { close(release) }) // runs before srv.Close
+			s := openAt(t, srv.URL, "")
+			s.(*s3Store).timeout = 200 * time.Millisecond
+			start := time.Now()
+			err := c.op(s)
+			if !errors.Is(err, ErrUnavailable) ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("got %v, want ErrUnavailable", err)
+			}
+			if d := time.Since(start); d > 5*time.Second {
+				t.Fatalf("returned after %v", d)
+			}
+		})
+	}
+}
+
+// ProxyFromEnvironment reads the environment once per process and never takes a
+// proxy for localhost, so no request can show this.
+func TestNewTransport_ProxyForHTTPSOnly(t *testing.T) {
+	for secure, want := range map[bool]bool{false: false, true: true} {
+		transport, err := newTransport(secure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := transport.Proxy != nil; got != want {
+			t.Errorf("secure %v: proxy %v, want %v", secure, got, want)
+		}
+		if secure && transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Errorf("minimum TLS version %x", transport.TLSClientConfig.MinVersion)
 		}
 	}
 }

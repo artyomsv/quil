@@ -329,7 +329,6 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"range outside its file": func(h *Head) { h.Pending.Pieces[0].Ranges[0].Offset = 7 },
 		"range offset negative":  func(h *Head) { h.Pending.Pieces[1].Ranges[0].Offset = -1 },
 		"range end overflows":    func(h *Head) { h.Pending.Pieces[0].Ranges[0].Offset = math.MaxInt64 },
-		// The sum still fits the piece size.
 		// First in its piece and alone in the empty file, and the sum fits the
 		// piece size: only the length is wrong.
 		"range length negative": func(h *Head) {

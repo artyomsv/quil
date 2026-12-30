@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/artyomsv/quil/internal/atomicfile"
 	"github.com/artyomsv/quil/internal/binswap"
+	"github.com/artyomsv/quil/internal/fsync"
 )
 
 // The daemon, every TUI, quil web and quil remote setup are separate processes
@@ -82,7 +84,7 @@ func lockConfig(path string, wait time.Duration) (release func(), err error) {
 // it is and nothing is written. fn must be quick, and must not call Update or
 // Mutate itself: the lock excludes its own process too.
 func Update(path string, fn func(*Config) error) (Config, error) {
-	return update(path, lockWait, fn)
+	return update(path, lockWait, Save, fn)
 }
 
 // Mutate is Update for a change that cannot fail.
@@ -90,11 +92,37 @@ func Mutate(path string, fn func(*Config)) error { return MutateWithin(path, loc
 
 // MutateWithin is Mutate with another limit for the wait for the lock.
 func MutateWithin(path string, wait time.Duration, fn func(*Config)) error {
-	_, err := update(path, wait, func(c *Config) error { fn(c); return nil })
+	_, err := update(path, wait, Save, func(c *Config) error { fn(c); return nil })
 	return err
 }
 
-func update(path string, wait time.Duration, fn func(*Config) error) (Config, error) {
+// ErrNotConfirmed is a change that is in config.toml, but that the disk did not
+// confirm: a power cut can bring the old file back.
+var ErrNotConfirmed = errors.New("config.toml is written, but the disk did not confirm it")
+
+// flushFn is a seam: a test's disk can confirm a write.
+var flushFn = fsync.File
+
+// MutateDurable is Mutate for a change that the user is told is done, or that
+// another file depends on: it returns once the disk has it, and keeps the lock
+// until then. The set-up and the end of sync use it. The other writers do not,
+// because after a power cut a setting of the UI or a host that is as it was
+// before is seen at once and harms nothing.
+func MutateDurable(path string, fn func(*Config)) error {
+	durable := func(path string, cfg Config) error {
+		if err := save(path, cfg, atomicfile.WriteFlushed); err != nil {
+			return err
+		}
+		if err := flushFn(path); err != nil {
+			return fmt.Errorf("%w (%v)", ErrNotConfirmed, err)
+		}
+		return nil
+	}
+	_, err := update(path, lockWait, durable, func(c *Config) error { fn(c); return nil })
+	return err
+}
+
+func update(path string, wait time.Duration, save func(string, Config) error, fn func(*Config) error) (Config, error) {
 	release, err := lockConfig(path, wait)
 	if err != nil {
 		return Config{}, err
@@ -107,7 +135,7 @@ func update(path string, wait time.Duration, fn func(*Config) error) (Config, er
 	if err := fn(&cfg); err != nil {
 		return Config{}, err
 	}
-	if err := Save(path, cfg); err != nil {
+	if err := save(path, cfg); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

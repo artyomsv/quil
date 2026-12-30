@@ -1008,7 +1008,9 @@ func Load(path string) (Config, error) {
 // Save writes the whole config atomically and takes no lock. To change a config
 // that is already on disk use Update or Mutate, or the save reverts what other
 // processes wrote.
-func Save(path string, cfg Config) error {
+func Save(path string, cfg Config) error { return save(path, cfg, atomicfile.Write) }
+
+func save(path string, cfg Config, write func(string, []byte) error) error {
 	var buf bytes.Buffer
 	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return fmt.Errorf("encode config: %w", err)
@@ -1018,7 +1020,7 @@ func Save(path string, cfg Config) error {
 	}
 	// Through internal/atomicfile: a unique temp name, because the TUI and
 	// quil web are two processes that both save this file.
-	if err := atomicfile.Write(path, buf.Bytes()); err != nil {
+	if err := write(path, buf.Bytes()); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	return nil

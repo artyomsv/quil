@@ -12,7 +12,6 @@ import (
 	"unicode"
 
 	"github.com/artyomsv/quil/internal/config"
-	"github.com/artyomsv/quil/internal/fsync"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/objstore"
 	"github.com/artyomsv/quil/internal/s3addr"
@@ -25,9 +24,8 @@ var (
 	openStoreFn     = objstore.OpenS3
 	backupSecretsFn = syncsecret.Backup
 	saveSecretsFn   = syncsecret.Save
-	mutateConfigFn  = config.Mutate
+	mutateConfigFn  = config.MutateDurable
 	loadConfigFn    = config.Load
-	flushConfigFn   = fsync.File
 )
 
 // How long a client waits for an answer when the disk or the storage is stuck.
@@ -74,7 +72,9 @@ const (
 	syncStopWait     = 2 * time.Second
 	syncStopSaveWait = 3 * time.Second
 
-	syncSetUpAgain  = "run `quil sync setup` again"
+	syncSetUpAgain   = "run `quil sync setup` again"
+	syncNotConfirmed = "the disk did not confirm that config.toml is saved, so a power cut could bring the setting from before back; " +
+		"after one, look at `quil sync status`"
 	syncKeyExistsAs = "this storage already has a recovery key; enter that key"
 	syncKeepKey     = "the storage may now use this recovery key; keep it and run quil sync setup again"
 )
@@ -287,6 +287,10 @@ func (d *Daemon) handleSyncOffReq(conn *ipc.Conn, msg *ipc.Message) {
 			err := d.localSyncSave(func() error {
 				return mutateConfigFn(config.ConfigPath(), func(c *config.Config) { c.Sync.Enabled = false })
 			})
+			if errors.Is(err, config.ErrNotConfirmed) {
+				log.Printf("sync: off: %v", err)
+				return ipc.SyncOffRespPayload{Warning: syncNotConfirmed}
+			}
 			if err != nil {
 				return refuse("", "turn sync off: "+err.Error())
 			}
@@ -682,7 +686,16 @@ func (d *Daemon) setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, not
 	if err := ctx.Err(); err != nil {
 		return fail(syncCode(err), fmt.Errorf("the set-up was not saved: %w", err))
 	}
-	if err := d.localSyncSave(func() error { return saveSync(secrets, interval) }); err != nil {
+	err = d.localSyncSave(func() error { return saveSync(secrets, interval) })
+	switch {
+	case errors.Is(err, config.ErrNotConfirmed):
+		// Both files are written and fit, so sync is set up.
+		log.Printf("sync: set-up: %v", err)
+		if notes.warning != "" {
+			notes.warning += ". Also: "
+		}
+		notes.warning += syncNotConfirmed
+	case err != nil:
 		return fail(syncCode(err), err)
 	}
 	return ipc.SyncSetupRespPayload{Warning: notes.warning}
@@ -690,7 +703,8 @@ func (d *Daemon) setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, not
 
 // saveSync stores the keys, then [sync]. When either fails, the secrets file is
 // made what it was, after a panic too; config.toml is written in one step, so a
-// failure leaves the old one.
+// failure leaves the old one. config.ErrNotConfirmed is no such failure: both
+// files are written.
 //
 // The process can also be killed between any two of these steps, with nobody to
 // undo them. So the file holds the old storage's keys beside the new ones until
@@ -737,22 +751,20 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 			err = fmt.Errorf("save config.toml: %w", err)
 		}
 	}
-	saved = err == nil
-	if saved && previous != nil {
-		forgetPreviousSecrets(dir, path, s)
+	// Not confirmed is written all the same. The old storage's keys then stay
+	// beside the new ones, for the old config that a power cut can bring back.
+	saved = err == nil || errors.Is(err, config.ErrNotConfirmed)
+	if err == nil && previous != nil {
+		forgetPreviousSecrets(dir, s)
 	}
 	return err
 }
 
-// forgetPreviousSecrets removes the old storage's keys once the disk has the
-// config that no longer names it. A disk that cannot confirm that keeps them: a
-// power cut could bring the old config back. A failure is only logged: the
-// set-up works, and the next one removes them.
-func forgetPreviousSecrets(dir, configPath string, s syncsecret.Secrets) {
-	err := flushConfigFn(configPath)
-	if err == nil {
-		err = saveSecretsFn(dir, s, nil)
-	}
+// forgetPreviousSecrets removes the old storage's keys. The disk has confirmed
+// the config that no longer names it. A failure is only logged: the set-up
+// works, and the next one removes them.
+func forgetPreviousSecrets(dir string, s syncsecret.Secrets) {
+	err := saveSecretsFn(dir, s, nil)
 	if err != nil {
 		log.Printf("sync: the keys of the previous storage stay in the secrets file: %v", err)
 	}

@@ -43,10 +43,10 @@ type syncRig struct {
 func newSyncRig(t *testing.T) *syncRig {
 	t.Helper()
 	r := &syncRig{stores: map[string]*objstore.Memory{}}
-	prevOpen, prevBackup, prevSave, prevMutate, prevLoad, prevFlush := openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn, flushConfigFn
+	prevOpen, prevBackup, prevSave, prevMutate, prevLoad := openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn
 	prevStatusWait, prevAnswerWait := syncStatusWait, syncAnswerWait
 	t.Cleanup(func() {
-		openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn, flushConfigFn = prevOpen, prevBackup, prevSave, prevMutate, prevLoad, prevFlush
+		openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn = prevOpen, prevBackup, prevSave, prevMutate, prevLoad
 		syncStatusWait, syncAnswerWait = prevStatusWait, prevAnswerWait
 	})
 	openStoreFn = func(c objstore.Config) (objstore.Store, error) {

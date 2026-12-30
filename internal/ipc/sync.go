@@ -81,8 +81,10 @@ type SyncSetupRespPayload struct {
 }
 
 type SyncOffRespPayload struct {
-	Code  string `json:"code,omitempty"`
-	Error string `json:"error,omitempty"`
+	// Warning is for the user to read. Sync is off all the same.
+	Warning string `json:"warning,omitempty"`
+	Code    string `json:"code,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // SyncStatusRespPayload holds no secret: a read-only browser may ask for it.

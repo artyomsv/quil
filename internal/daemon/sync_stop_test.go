@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -127,12 +128,51 @@ func TestSyncSetup_OldKeysStayUntilTheDiskHasTheConfig(t *testing.T) {
 		t.Fatalf("setup A = %+v", got)
 	}
 	old := loadSyncConfig(t)
-	flushConfigFn = func(string) error { return errors.ErrUnsupported }
-	if got := r.setup(t, syncStorageAt("b"), newSyncKey(t).Reveal(), true); got.Error != "" {
+	unconfirmed := func(path string, fn func(*config.Config)) error {
+		if err := config.Mutate(path, fn); err != nil {
+			return err
+		}
+		return config.ErrNotConfirmed
+	}
+	mutateConfigFn = unconfirmed
+	b := syncStorageAt("b")
+	got := r.setup(t, b, newSyncKey(t).Reveal(), true)
+	if got.Error != "" || !strings.Contains(got.Warning, "did not confirm") {
 		t.Fatalf("setup B = %+v", got)
+	}
+	if st := r.status(t); !st.SetUp || st.Endpoint != b.Endpoint {
+		t.Errorf("status = %+v", st)
 	}
 	if _, err := loadSyncSecrets(old); err != nil {
 		t.Errorf("the old config has no keys: %v", err)
+	}
+}
+
+// Off says what is known: the setting is written, and may not stay.
+func TestSyncOff_TellsWhenTheDiskDidNotConfirm(t *testing.T) {
+	r := newSyncRig(t)
+	off := func() ipc.SyncOffRespPayload {
+		t.Helper()
+		return decodeInto[ipc.SyncOffRespPayload](t, roundTrip(t, r.c, ipc.MsgSyncOffReq, ipc.MsgSyncOffResp, struct{}{}))
+	}
+	if got := off(); got != (ipc.SyncOffRespPayload{}) {
+		t.Errorf("off = %+v", got)
+	}
+	mutateConfigFn = func(path string, fn func(*config.Config)) error {
+		if err := config.Mutate(path, fn); err != nil {
+			return err
+		}
+		return config.ErrNotConfirmed
+	}
+	if got := off(); got.Error != "" || got.Code != "" || got.Warning != syncNotConfirmed {
+		t.Errorf("off on a disk that does not confirm = %+v", got)
+	}
+}
+
+// Both changes of [sync] that a user is told are done wait for the disk.
+func TestSync_ConfigIsSavedDurably(t *testing.T) {
+	if reflect.ValueOf(mutateConfigFn).Pointer() != reflect.ValueOf(config.MutateDurable).Pointer() {
+		t.Error("the set-up and off do not use config.MutateDurable")
 	}
 }
 

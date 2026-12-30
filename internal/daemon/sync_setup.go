@@ -27,6 +27,7 @@ var (
 	saveSecretsFn   = syncsecret.Save
 	mutateConfigFn  = config.Mutate
 	loadConfigFn    = config.Load
+	flushConfigFn   = persist.Flush
 )
 
 const (
@@ -389,7 +390,7 @@ func probeStorage(ctx context.Context, c objstore.Config) (store objstore.Store,
 	defer cancel()
 	left, err := objstore.Probe(ctx, store)
 	if left.Err != nil {
-		warning = fmt.Sprintf("the test could not delete all of its own objects (%v); you can delete the folder %s%s in the bucket",
+		warning = fmt.Sprintf("the test may have left objects of its own in the bucket (%v); you can delete the folder %s%s there",
 			left.Err, c.Prefix, left.Dir)
 		log.Printf("sync: %s", warning)
 	}
@@ -656,11 +657,12 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 }
 
 // forgetPreviousSecrets removes the old storage's keys once the disk has the
-// config that no longer names it. A failure is only logged: the set-up works,
-// and the next one removes them.
+// config that no longer names it. A disk that cannot confirm that keeps them: a
+// power cut could bring the old config back. A failure is only logged: the
+// set-up works, and the next one removes them.
 func forgetPreviousSecrets(dir, configPath string, s syncsecret.Secrets) {
-	err := persist.Flush(configPath)
-	if err == nil || errors.Is(err, errors.ErrUnsupported) {
+	err := flushConfigFn(configPath)
+	if err == nil {
 		err = saveSecretsFn(dir, s, nil)
 	}
 	if err != nil {

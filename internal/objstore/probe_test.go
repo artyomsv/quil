@@ -714,6 +714,19 @@ func TestProbe_Leftover(t *testing.T) {
 	if !errors.Is(err, ErrDenied) || left != (Leftover{}) {
 		t.Errorf("after a refused first write: left %+v, %v", left, err)
 	}
+	// One whose answer got lost may have it.
+	left, err = Probe(context.Background(), newStore(func(b *brokenStore) {
+		cannotDelete(b)
+		b.put = func(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+			if _, _, err := b.Memory.Put(ctx, name, data, c); err != nil {
+				return failPut(err)
+			}
+			return failPut(ErrUnavailable)
+		}
+	}))
+	if !errors.Is(err, ErrUnavailable) || left.Dir == "" || !errors.Is(left.Err, ErrDenied) {
+		t.Errorf("after a first write without an answer: left %+v, %v", left, err)
+	}
 	if left, err := Probe(context.Background(), newStore(func(*brokenStore) {})); err != nil || left != (Leftover{}) {
 		t.Errorf("a good storage: left %+v, %v", left, err)
 	}

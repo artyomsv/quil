@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 )
@@ -138,8 +139,8 @@ type probe struct {
 	// used holds every name a write was tried on, whatever the answer was.
 	used []string
 	// wrote is true once the storage may hold something of this test: a storage
-	// that refused the first write has nothing to remove. A first write without an
-	// answer counts as refused: mostly the storage was never reached.
+	// that refused the first write has nothing to remove. A write without an answer
+	// may have happened.
 	wrote bool
 
 	// object is what the single-writer steps work on; content and etag are what
@@ -222,8 +223,9 @@ func (p *probe) write(ctx context.Context) error {
 	p.content = []byte("quil storage test, first write")
 	etag, _, err := p.s.Put(ctx, p.object, p.content, Cond{})
 	p.etag = etag
-	// Unsupported is told only after the object was made (see ErrUnsupported).
-	p.wrote = err == nil || errors.Is(err, ErrUnsupported)
+	p.wrote = !slices.ContainsFunc(
+		[]error{ErrDenied, ErrClock, ErrNoBucket, ErrRegion, ErrNotS3, ErrNotFound, ErrPrecondition},
+		func(refusal error) bool { return errors.Is(err, refusal) })
 	return err
 }
 

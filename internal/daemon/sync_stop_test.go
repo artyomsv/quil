@@ -118,6 +118,23 @@ func TestSyncSetup_OldKeysThatStayAreNoFailure(t *testing.T) {
 	}
 }
 
+// While the disk has not confirmed the new config, a power cut can bring back
+// the old one, and its keys must still be there.
+func TestSyncSetup_OldKeysStayUntilTheDiskHasTheConfig(t *testing.T) {
+	r := newSyncRig(t)
+	if got := r.setup(t, syncStorageAt("a"), newSyncKey(t).Reveal(), true); got.Error != "" {
+		t.Fatalf("setup A = %+v", got)
+	}
+	old := loadSyncConfig(t)
+	flushConfigFn = func(string) error { return errors.ErrUnsupported }
+	if got := r.setup(t, syncStorageAt("b"), newSyncKey(t).Reveal(), true); got.Error != "" {
+		t.Fatalf("setup B = %+v", got)
+	}
+	if _, err := loadSyncSecrets(old); err != nil {
+		t.Errorf("the old config has no keys: %v", err)
+	}
+}
+
 func stopInBackground(d *Daemon) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {

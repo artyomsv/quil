@@ -135,7 +135,9 @@ jobs:
           GOOS=windows go build ./internal/ipc/...
           GOOS=windows go vet ./internal/ipc/...
           # The TUI client has console calls of its own, among them the hidden
-          # input of `quil sync setup`.
+          # input of `quil sync setup`. It embeds the ConPTY host, fetched and
+          # hash-checked as the release does it.
+          sh scripts/fetch-conpty.sh
           GOOS=windows go build -o /dev/null ./cmd/quil
           # The archive deletes session files on the word of these per-OS files.
           for os in windows darwin freebsd; do

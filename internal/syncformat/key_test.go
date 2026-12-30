@@ -15,7 +15,7 @@ import (
 )
 
 // A fixed identity made from the bytes "CANARY-TEST-ONLY-NOT-A-REAL-KEY!".
-const testIdentity = "AGE-SECRET-KEY-1GDQ5US2JTYK4G32N2SK57NJVTYK5UN6594QJ65J9G9XZ6J69TYSS7ZWRTP"
+const testIdentity = "AGE-SECRET-KEY-PQ-1GDQ5US2JTYK4G32N2SK57NJVTYK5UN6594QJ65J9G9XZ6J69TYSSYVWZ9F"
 
 func newTestKey(t *testing.T) Key {
 	t.Helper()
@@ -119,7 +119,7 @@ func TestEntryName_StableAndSeparated(t *testing.T) {
 		t.Fatalf("ParseKey: %v", err)
 	}
 	// Computed apart from this package. A change here orphans stored entries.
-	const want = "a95b56fcb82eb4d052e5923576684fd379064995cf50e16d2d6196ff5afdf1fb"
+	const want = "690d0128ee690c9968dfa7131e566ad47f8df58e28e223141bf4a36a94e0204f"
 	if got := k.EntryName("claude", "TEST-session"); got != want {
 		t.Errorf("EntryName = %s, want %s", got, want)
 	}
@@ -154,13 +154,81 @@ func TestParseKey_AcceptsPastedForms(t *testing.T) {
 	}
 }
 
+// A valid key of the other age type, made from the same bytes. One key type
+// only: a stored piece must never be sealed without the post-quantum part.
+func TestParseKey_RefusesX25519(t *testing.T) {
+	const x25519 = "AGE-SECRET-KEY-1GDQ5US2JTYK4G32N2SK57NJVTYK5UN6594QJ65J9G9XZ6J69TYSS7ZWRTP"
+	if _, err := age.ParseX25519Identity(x25519); err != nil {
+		t.Fatalf("the fixture is not a valid X25519 key: %v", err)
+	}
+	if _, err := ParseKey(x25519); !errors.Is(err, ErrBadKey) {
+		t.Errorf("err = %v, want ErrBadKey", err)
+	}
+}
+
+// sealFrame encrypts bytes that Seal would not produce.
+func sealFrame(t *testing.T, k Key, frame []byte) []byte {
+	t.Helper()
+	var sealed bytes.Buffer
+	w, err := age.Encrypt(&sealed, k.secret.identity.Recipient())
+	if err != nil {
+		t.Fatalf("age.Encrypt: %v", err)
+	}
+	if _, err := w.Write(frame); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return sealed.Bytes()
+}
+
+func TestOpen_RefusesLargeWindow(t *testing.T) {
+	k := newTestKey(t)
+	// A zstd frame by hand: magic number, descriptor, window size, then one
+	// last raw block that holds "x". 0x80 asks for 64 MB, 0x88 for 128 MB.
+	frame := func(window byte) []byte {
+		return []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, window, 0x09, 0x00, 0x00, 'x'}
+	}
+	if got, err := k.Open(sealFrame(t, k, frame(0x80)), 1<<20); err != nil || string(got) != "x" {
+		t.Fatalf("64 MB window: got %q, %v", got, err)
+	}
+	if _, err := k.Open(sealFrame(t, k, frame(0x88)), 1<<20); !errors.Is(err, ErrDamaged) {
+		t.Errorf("128 MB window: err = %v, want ErrDamaged", err)
+	}
+}
+
+func TestZeroKey_SealFails(t *testing.T) {
+	if sealed, err := (Key{}).Seal([]byte("CANARY-zero-key")); !errors.Is(err, errNoKey) || sealed != nil {
+		t.Errorf("Seal = %d bytes, %v", len(sealed), err)
+	}
+}
+
+func TestZeroKey_OpenFails(t *testing.T) {
+	sealed := seal(t, newTestKey(t), []byte("CANARY-zero-key"))
+	if plain, err := (Key{}).Open(sealed, 1<<20); !errors.Is(err, errNoKey) || plain != nil {
+		t.Errorf("Open = %d bytes, %v", len(plain), err)
+	}
+}
+
+func TestZeroKey_EntryNamePanics(t *testing.T) {
+	defer func() {
+		const want = "syncformat: EntryName called on a zero Key"
+		if got := recover(); got != want {
+			t.Errorf("recover() = %v, want %q", got, want)
+		}
+	}()
+	name := (Key{}).EntryName("claude", "TEST-session")
+	t.Errorf("EntryName = %q, want a panic", name)
+}
+
 func TestKey_NeverPrintsItself(t *testing.T) {
 	k, err := ParseKey(testIdentity)
 	if err != nil {
 		t.Fatalf("ParseKey: %v", err)
 	}
 	// The part after the prefix, in the letters that are secret.
-	body := strings.ToLower(testIdentity[len("AGE-SECRET-KEY-1"):])
+	body := strings.ToLower(testIdentity[len("AGE-SECRET-KEY-PQ-1"):])
 	check := func(name, out string) {
 		t.Helper()
 		if strings.Contains(strings.ToLower(out), body[:12]) {
@@ -196,9 +264,9 @@ func TestKey_NeverPrintsItself(t *testing.T) {
 func TestOpen_PlainAgeAndZstd(t *testing.T) {
 	k := newTestKey(t)
 	plain := []byte("CANARY-open-without-quil")
-	identity, err := age.ParseX25519Identity(k.Reveal())
+	identity, err := age.ParseHybridIdentity(k.Reveal())
 	if err != nil {
-		t.Fatalf("ParseX25519Identity: %v", err)
+		t.Fatalf("ParseHybridIdentity: %v", err)
 	}
 	decrypted, err := age.Decrypt(bytes.NewReader(seal(t, k, plain)), identity)
 	if err != nil {

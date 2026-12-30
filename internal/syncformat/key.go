@@ -44,6 +44,9 @@ var (
 	ErrTooLarge = errors.New("the data is larger than allowed")
 	// ErrDamaged: the piece cannot be decrypted or unpacked.
 	ErrDamaged = errors.New("the data is damaged")
+
+	// errNoKey: a zero Key, which only a programming mistake can produce.
+	errNoKey = errors.New("no recovery key")
 )
 
 // Key is the recovery key. Only Reveal returns its text, so that a log line or
@@ -55,15 +58,15 @@ type Key struct {
 }
 
 type secret struct {
-	identity *age.X25519Identity
+	identity *age.HybridIdentity
 	nameKey  []byte
 }
 
 // NewKey makes a random recovery key.
 func NewKey() (Key, error) {
-	// X25519, not the post-quantum type: its text is short enough for a person
-	// to write down.
-	identity, err := age.GenerateX25519Identity()
+	// The post-quantum type: the data can stay for years on a storage that
+	// someone else holds.
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		return Key{}, fmt.Errorf("make a recovery key: %w", err)
 	}
@@ -79,7 +82,7 @@ func ParseKey(s string) (Key, error) {
 		}
 		return unicode.ToUpper(r)
 	}, s)
-	identity, err := age.ParseX25519Identity(text)
+	identity, err := age.ParseHybridIdentity(text)
 	if err != nil {
 		// The library's message can quote parts of the input.
 		return Key{}, ErrBadKey
@@ -87,7 +90,7 @@ func ParseKey(s string) (Key, error) {
 	return newKey(identity)
 }
 
-func newKey(identity *age.X25519Identity) (Key, error) {
+func newKey(identity *age.HybridIdentity) (Key, error) {
 	nameKey, err := hkdf.Key(sha256.New, []byte(identity.String()), nil, entryNameInfo, sha256.Size)
 	if err != nil {
 		return Key{}, fmt.Errorf("derive the name key: %w", err)
@@ -95,7 +98,7 @@ func newKey(identity *age.X25519Identity) (Key, error) {
 	return Key{secret: &secret{identity: identity, nameKey: nameKey}}, nil
 }
 
-// Reveal returns the text of the key, "AGE-SECRET-KEY-1…".
+// Reveal returns the text of the key, "AGE-SECRET-KEY-PQ-1…".
 func (k Key) Reveal() string { return k.secret.identity.String() }
 
 // String hides the key from %v and %s.
@@ -110,6 +113,10 @@ func (k Key) MarshalJSON() ([]byte, error) { return json.Marshal(redacted) }
 // EntryName is the stored name of a session. It is the same on every computer
 // that holds the key, and tells the storage nothing about the session.
 func (k Key) EntryName(agent, sessionID string) string {
+	// No error result: a stop is better than a name made without the key.
+	if k.secret == nil {
+		panic("syncformat: EntryName called on a zero Key")
+	}
 	mac := hmac.New(sha256.New, k.secret.nameKey)
 	// The zero byte keeps ("a", "bc") apart from ("ab", "c").
 	mac.Write([]byte(agent + "\x00" + sessionID))
@@ -118,6 +125,9 @@ func (k Key) EntryName(agent, sessionID string) string {
 
 // Seal compresses plain and encrypts it to the key.
 func (k Key) Seal(plain []byte) ([]byte, error) {
+	if k.secret == nil {
+		return nil, errNoKey
+	}
 	packer, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		return nil, fmt.Errorf("compress: %w", err)
@@ -140,6 +150,9 @@ func (k Key) Seal(plain []byte) ([]byte, error) {
 // Open reverses Seal. max limits the unpacked size, because a small piece can
 // unpack to far more memory than the machine has.
 func (k Key) Open(sealed []byte, max int64) ([]byte, error) {
+	if k.secret == nil {
+		return nil, errNoKey
+	}
 	packed, err := age.Decrypt(bytes.NewReader(sealed), k.secret.identity)
 	if err != nil {
 		var noMatch *age.NoIdentityMatchError

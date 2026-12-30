@@ -134,8 +134,10 @@ func TestUpdate_LeavesOnlyFilesOfTheQuilHome(t *testing.T) {
 		t.Errorf("%d files, want the config and its lock", len(entries))
 	}
 	// The names on a disk without locks.
-	if !ipc.IsQuilHomeEntry("config.toml.lock.12") {
-		t.Error("config.toml.lock.12 is not known as a file of quil")
+	for _, name := range []string{"config.toml.lock.12", "config.toml.lock.TESTTEXT.tmp"} {
+		if !ipc.IsQuilHomeEntry(name) {
+			t.Errorf("%s is not known as a file of quil", name)
+		}
 	}
 	for _, e := range entries {
 		if !ipc.IsQuilHomeEntry(e.Name()) {

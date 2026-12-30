@@ -90,9 +90,7 @@ func (s *winSession) Start(cmd string, args ...string) error {
 	fullArgs := append([]string{cmd}, args...)
 	attr := &syscall.ProcAttr{
 		Dir: s.cwd,
-	}
-	if len(s.env) > 0 {
-		attr.Env = append(os.Environ(), s.env...)
+		Env: append(os.Environ(), paneEnv(s.env)...),
 	}
 	pid, handle, err := cp.Spawn(cmd, fullArgs, attr)
 	if err != nil {

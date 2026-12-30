@@ -138,3 +138,9 @@ func envValue(env []string, key string) string {
 	}
 	return out
 }
+
+func TestChildEnv_MarksAPaneWithoutExtras(t *testing.T) {
+	if got := envValue(childEnv("", nil), PaneEnv); got != "1" {
+		t.Errorf("%s = %q, want 1", PaneEnv, got)
+	}
+}

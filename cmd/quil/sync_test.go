@@ -85,6 +85,9 @@ func newSyncRig(t *testing.T) *syncRig {
 	t.Cleanup(func() {
 		syncRequestFn, syncIsTerminalFn, syncLineFn, syncSecretFn = prevReq, prevTerm, prevLine, prevSecret
 	})
+	prevInPane := syncInPaneFn
+	t.Cleanup(func() { syncInPaneFn = prevInPane })
+	syncInPaneFn = func() bool { return false }
 	syncRequestFn = r.request
 	syncIsTerminalFn = func(*os.File) bool { return true }
 	r.signals, r.exited = make(chan os.Signal, 1), make(chan int, 8)

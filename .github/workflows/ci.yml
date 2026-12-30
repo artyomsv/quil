@@ -239,6 +239,8 @@ jobs:
       - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/... ./internal/syncsecret/...
       # The lock around every change of config.toml is one system call per platform.
       - run: go test -timeout 120s -run "^(TestUpdate_|TestLockFile_|TestLockByName_)" ./internal/config/ ./internal/binswap/
+      # The parents of a process, by which `quil sync setup` finds that it is in a pane.
+      - run: go test -timeout 120s -run "^TestAncestors_" ./internal/proctree/
 
   changelog:
     if: github.event_name == 'pull_request'

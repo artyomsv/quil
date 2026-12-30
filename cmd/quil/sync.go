@@ -60,6 +60,8 @@ const (
 	syncUnknownLocation = "Quil cannot tell which storage location was set up before.\n" +
 		"If you now choose another one, keep the recovery key of the old location too:\n" +
 		"once this set-up has finished, this PC keeps only the recovery key of the new location."
+	syncNotInPane = "quil sync setup shows a secret key, so it does not run inside Quil: what a pane shows\n" +
+		"is sent to all connected clients and saved on disk. Run it in a normal terminal window."
 	syncUnknownResult = "It is not known whether the set-up finished."
 	syncOffUnknown    = "It is not known whether sync was turned off."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
@@ -87,6 +89,7 @@ var (
 	// end is known: see hiddenInput.
 	termHideFn = func() error { return hideSyncInput(os.Stdin.Fd()) }
 
+	syncInPaneFn     = insideQuilPane
 	syncMarksPasteFn = syncMarksPaste
 	syncRequestFn    = sendSyncRequest
 	syncIsTerminalFn = syncTerminalCheck
@@ -182,6 +185,12 @@ func (c *syncCancel) setNote(note string) bool { return c.step(func() { c.note =
 // terminal as it found it: a process that ends during hidden input would leave
 // the user's shell without echo.
 func runSyncSetupInterruptible(out, errOut io.Writer) int {
+	// First of all, and with no way around it: the set-up shows the recovery key,
+	// repeats its end, and is given the storage's keys as pane input.
+	if syncInPaneFn() {
+		fmt.Fprintln(errOut, syncNotInPane)
+		return 1
+	}
 	// An error means stdin is no terminal: there is nothing to restore.
 	state, stateErr := termGetStateFn()
 	var marking atomic.Bool
@@ -672,6 +681,9 @@ func runSyncOff(out, errOut io.Writer) int {
 		return 1
 	}
 	fmt.Fprintln(out, "Sync is off. The stored keys and the data on the storage stay.")
+	if p.Warning != "" {
+		fmt.Fprintf(out, "Warning: %s.\n", textsafe.Strip(p.Warning))
+	}
 	return 0
 }
 

@@ -667,7 +667,7 @@ func TestSyncTest_Codes(t *testing.T) {
 		"clock":       {"put", objstore.ErrClock, ipc.SyncCodeClock, "write"},
 		"bucket":      {"put", objstore.ErrNoBucket, ipc.SyncCodeNoBucket, "write"},
 		"region":      {"put", objstore.ErrRegion, ipc.SyncCodeRegion, "write"},
-		"not s3":      {"put", objstore.ErrNotFound, ipc.SyncCodeNotS3, "write"},
+		"not-s3":      {"put", objstore.ErrNotFound, ipc.SyncCodeNotS3, "write"},
 		"unsupported": {"put", objstore.ErrUnsupported, ipc.SyncCodeUnsupported, "write"},
 		"unavailable": {"put", objstore.ErrUnavailable, ipc.SyncCodeUnavailable, "write"},
 		// An object written a moment before is not there.

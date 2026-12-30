@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -21,9 +23,13 @@ var ErrUnsuitable = errors.New("the storage cannot be used for sync")
 // failed, and is not made again until it passes.
 var errPanic = errors.New("the storage test failed inside the storage library")
 
-// panicError names the type of r only: the value can quote a request, and with
-// it a key.
-func panicError(r any) error { return fmt.Errorf("%w: panic (%T)", errPanic, r) }
+// panicError logs where a recovered panic happened and returns it as an error.
+// Both name the type of r only: the value can quote a request, and with it a
+// key. The stack shows arguments as addresses, never as text.
+func panicError(r any) error {
+	log.Printf("sync storage: panic (%T)\n%s", r, debug.Stack())
+	return fmt.Errorf("%w: panic (%T)", errPanic, r)
+}
 
 // ProbeError says at which step of Probe the storage failed, and how.
 type ProbeError struct {
@@ -141,7 +147,8 @@ func (p *probe) cleanup(ctx context.Context) (panicked error) {
 			defer func() { <-slots }()
 			defer func() {
 				if r := recover(); r != nil {
-					once.Do(func() { panicked = panicError(r) })
+					err := panicError(r) // logs each one
+					once.Do(func() { panicked = err })
 				}
 			}()
 			_ = p.s.Delete(ctx, name)

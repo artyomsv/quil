@@ -303,7 +303,8 @@ func TestSyncSetup_CreateNeverReplacesKey(t *testing.T) {
 	m := r.store(s.Endpoint)
 	before := seedSyncKey(t, m, newSyncKey(t))
 	got := r.setup(t, s, newSyncKey(t).Reveal(), true)
-	if got.Code != ipc.SyncCodeKeyExists || got.Error != "this storage already has a recovery key; enter that key" {
+	if got.Code != ipc.SyncCodeKeyExists || got.KeepKey ||
+		got.Error != "this storage already has a recovery key; enter that key" {
 		t.Fatalf("setup = %+v", got)
 	}
 	if !bytes.Equal(before, storedSyncKey(t, m)) {
@@ -491,6 +492,54 @@ func TestSyncSetup_LostAnswerOnKey(t *testing.T) {
 	}
 	if got := r.setup(t, c, key.Reveal(), true); got.Code != ipc.SyncCodeKeyExists {
 		t.Fatalf("setup over another key = %+v", got)
+	}
+}
+
+// repeatingStore sends the write of the key object twice, as a proxy does that
+// repeats a request: the second one is refused because the first one succeeded.
+type repeatingStore struct{ *objstore.Memory }
+
+func (s repeatingStore) Put(ctx context.Context, name string, data []byte, c objstore.Cond) (string, time.Time, error) {
+	if name == "v1/key" {
+		if _, _, err := s.Memory.Put(ctx, name, data, c); err != nil {
+			return "", time.Time{}, err
+		}
+	}
+	return s.Memory.Put(ctx, name, data, c)
+}
+
+func TestSyncSetup_RefusedRepeatOfOurOwnWrite(t *testing.T) {
+	r := newSyncRig(t)
+	openStoreFn = func(c objstore.Config) (objstore.Store, error) {
+		return repeatingStore{r.store(c.Endpoint)}, nil
+	}
+	key := newSyncKey(t)
+
+	// What cannot be read back may be ours, so it must be kept.
+	a := syncStorageAt("a")
+	ma := r.store(a.Endpoint)
+	ma.Fault = func(op, name string) error {
+		if op == "get" && name == "v1/key" {
+			return objstore.ErrUnavailable
+		}
+		return nil
+	}
+	got := r.setup(t, a, key.Reveal(), true)
+	if !got.KeepKey || got.Code == ipc.SyncCodeKeyExists || !strings.Contains(got.Error, syncKeepKey) {
+		t.Fatalf("setup that cannot read the key back = %+v", got)
+	}
+	wantNoSetup(t)
+
+	// Read back and ours: the set-up goes on.
+	b := syncStorageAt("b")
+	if got := r.setup(t, b, key.Reveal(), true); got.Error != "" || got.Code != "" {
+		t.Fatalf("setup with a repeated write = %+v", got)
+	}
+	if _, err := key.Open(storedSyncKey(t, r.store(b.Endpoint)), 1<<20); err != nil {
+		t.Fatalf("the key object does not open with the key: %v", err)
+	}
+	if !loadSyncConfig(t).Enabled {
+		t.Fatal("sync is not on")
 	}
 }
 

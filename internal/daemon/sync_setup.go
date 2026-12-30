@@ -329,12 +329,13 @@ func createSyncKey(ctx context.Context, store objstore.Store, key syncformat.Key
 	switch {
 	case err == nil:
 		return "", true, nil
-	case errors.Is(err, objstore.ErrPrecondition):
-		return ipc.SyncCodeKeyExists, false, errors.New(syncKeyExistsAs)
 	case errors.Is(err, objstore.ErrDenied), errors.Is(err, objstore.ErrClock), errors.Is(err, objstore.ErrNoBucket):
 		mayHold = false
-	case errors.Is(err, objstore.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		// The write may have happened and only its answer got lost.
+	case errors.Is(err, objstore.ErrPrecondition), errors.Is(err, objstore.ErrUnavailable),
+		errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		// The write may have happened: its answer got lost, or a proxy sent it
+		// twice and the second one was refused. Only the object tells whose key
+		// it is; while it cannot be read, the key must be kept.
 		switch readErr := openSyncKey(ctx, store, key); {
 		case readErr == nil:
 			return "", true, nil

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,6 +60,28 @@ func TestProbe_APanickingCleanupFailsTheTest(t *testing.T) {
 		return op == "delete" && strings.Contains(name, "/race-")
 	}}
 	wantPanicResult(t, Probe(context.Background(), s), "cleanup")
+}
+
+// The log is where the panic's place is found, so it must have the stack and
+// neither the value nor the text of an argument.
+func TestProbe_APanicIsLoggedWithoutItsValue(t *testing.T) {
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	s := &panickyStore{panics: func(op, name string, _ []byte) bool {
+		return op == "delete" && strings.Contains(name, "/race-")
+	}}
+	wantPanicResult(t, Probe(context.Background(), s), "cleanup")
+
+	got := logged.String()
+	if !strings.Contains(got, "panic (string)") || !strings.Contains(got, "panicAt") {
+		t.Fatalf("the log has no type or no stack:\n%s", got)
+	}
+	// The value, and the object name that the panicking call was given.
+	if strings.Contains(got, "CANARY") || strings.Contains(got, "v1/probe/") {
+		t.Fatalf("the log quotes the panic or an argument:\n%s", got)
+	}
 }
 
 // A client that is nil panics inside the library's GET, on openConns' own

@@ -332,12 +332,17 @@ func (s *s3Store) Get(ctx context.Context, name string, max int64) ([]byte, Obje
 	return data, Object{Name: name, ETag: info.ETag, Size: int64(len(data)), Modified: info.LastModified}, nil
 }
 
+var _ connOpener = (*s3Store)(nil)
+
 // openConns leaves n connections idle for the next calls; both clients share the
 // pool. n calls of Get would not do it: a request that waits for its dial takes
 // a connection another has finished with, and the dialed one is ready too late.
 // So each answer is left unread, which keeps its connection busy, until all n
 // are here. HTTP/2 would put them on one connection, but the transport has a
 // TLS config and a dialer of its own, so it speaks HTTP/1.1.
+// A server that answers `Connection: close` keeps none, so overlap is then
+// likely and not certain; one that allows fewer than n connections ends as
+// ErrUnavailable.
 func (s *s3Store) openConns(ctx context.Context, name string, n int) error {
 	call, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()

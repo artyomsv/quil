@@ -51,7 +51,8 @@ type connOpener interface {
 // Probe tests that s keeps the conditions of a write, which some S3-compatible
 // storages ignore without an error. It writes only under v1/probe/ and removes
 // what it wrote. It sets no deadline for its steps: the caller gives ctx one.
-// A failure is a *ProbeError.
+// A failure is a *ProbeError. Pass the Store from OpenS3 itself, not a wrapper:
+// a wrapper hides openConns, and the writers then may not overlap.
 func Probe(ctx context.Context, s Store) error {
 	p := &probe{s: s, dir: "v1/probe/" + rand.Text() + "/"}
 	defer p.cleanup(ctx)

@@ -189,10 +189,19 @@ jobs:
       # image is Chainguard's `latest` of 2026-12-30, pinned by digest.
       - name: Start an S3 server
         run: |
+          image=cgr.dev/chainguard/minio@sha256:5b62269be14f4e592ed31fcf0e12b26e3032f5c47ee944657ef73472c2cecb8c
+          # A registry that fails for a moment must not fail the job.
+          for attempt in 1 2 3; do
+            docker pull "$image" && break
+            if [ "$attempt" = 3 ]; then
+              echo "::error::the S3 server image could not be pulled"
+              exit 1
+            fi
+            sleep 10
+          done
           docker run -d --name s3 -p 127.0.0.1:9000:9000 \
             -e MINIO_ROOT_USER=CANARY-access -e MINIO_ROOT_PASSWORD=CANARY-secret-key \
-            cgr.dev/chainguard/minio@sha256:5b62269be14f4e592ed31fcf0e12b26e3032f5c47ee944657ef73472c2cecb8c \
-            server /tmp/data
+            "$image" server /tmp/data
           for attempt in $(seq 30); do
             curl -fsS "$QUIL_TEST_S3_ENDPOINT/minio/health/live" && exit 0
             sleep 1

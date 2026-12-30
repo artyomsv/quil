@@ -15,6 +15,11 @@ import (
 var (
 	testHash  = strings.Repeat("0f", 32)
 	testPiece = strings.Repeat("c1", 16)
+
+	// One name on macOS: é as one character, and as e with a combining accent.
+	// From code points, because the two look the same here.
+	composed   = "caf" + string(rune(0xE9))
+	decomposed = "cafe" + string(rune(0x301))
 )
 
 // entryOf is the entry name of the session of validHead.
@@ -348,6 +353,18 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 
 		"file is also a folder": name("session/subagents"),
 		"folder in other case":  name("SESSION/Subagents"),
+		"one name in two forms": func(h *Head) {
+			h.Current.Files[1].Name = "session/" + composed
+			h.Current.Files = append(h.Current.Files, File{Name: "session/" + decomposed, SHA256: testHash})
+		},
+		"one name in two forms and cases": func(h *Head) {
+			h.Current.Files[1].Name = "session/" + strings.ToUpper(composed)
+			h.Current.Files = append(h.Current.Files, File{Name: "session/" + decomposed, SHA256: testHash})
+		},
+		"folder in another form": func(h *Head) {
+			h.Current.Files[1].Name = "session/" + composed
+			h.Current.Files = append(h.Current.Files, File{Name: "session/" + decomposed + "/x", SHA256: testHash})
+		},
 		// "subagents.txt" sorts between the two as plain text.
 		"folder with a name between": func(h *Head) {
 			h.Current.Files[1].Name = "session/subagents"
@@ -536,7 +553,9 @@ func TestEncodeHead_Accepts(t *testing.T) {
 		"names like devices": func(h *Head) {
 			h.Current.Files[1].Name = "session/console.nul/COM10/com/.hidden"
 		},
-		"largest size":                     func(h *Head) { h.Pending.Files[1].Size = 1 << 40 },
+		"largest size": func(h *Head) { h.Pending.Files[1].Size = 1 << 40 },
+		// Kept as it is: the agent looks for the name it wrote.
+		"a decomposed name":                func(h *Head) { h.Current.Files[1].Name = "session/" + decomposed },
 		"a name that starts like a folder": func(h *Head) { h.Current.Files[1].Name = "session/sub" },
 		"a piece shared by two versions": func(h *Head) {
 			h.Older[0].Pieces[0].Name = h.Current.Pieces[0].Name
@@ -734,5 +753,23 @@ func TestCleanRepoURL(t *testing.T) {
 		if again := CleanRepoURL(got); again != got {
 			t.Errorf("CleanRepoURL(%q) = %q, then %q", raw, got, again)
 		}
+	}
+}
+
+// Two names in each pair are one file where case and form are ignored.
+func TestNameKey_FormBeforeAndAfterTheCase(t *testing.T) {
+	for name, pair := range map[string][2][]rune{
+		"two forms": {{0xE9}, {'e', 0x301}},
+		// The long s folds to s, which composes with the dot below it.
+		"composes only after the case": {{0x1E63}, {0x17F, 0x323}},
+		// The upper case of this mark is a letter, which no longer composes.
+		"composes only before the case": {{0x1FB3}, {0x3B1, 0x345}},
+	} {
+		if a, b := nameKey(string(pair[0])), nameKey(string(pair[1])); a != b {
+			t.Errorf("%s: keys %+q and %+q", name, a, b)
+		}
+	}
+	if nameKey(composed) == nameKey("cafe") {
+		t.Error("the accent is lost")
 	}
 }

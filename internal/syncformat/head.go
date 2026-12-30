@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -319,10 +321,7 @@ func checkVersion(v Version, complete bool, used map[string]Piece) error {
 		if !validName(f.Name) {
 			return damaged("file name %q", f.Name)
 		}
-		// Folded, because Windows and macOS ignore case. No name holds a zero
-		// byte, and as the separator it sorts a folder right after a file of
-		// the same name.
-		keys = append(keys, strings.ReplaceAll(strings.ToLower(strings.ToUpper(f.Name)), "/", "\x00"))
+		keys = append(keys, nameKey(f.Name))
 		if f.Size < 0 || f.Size > maxFileBytes {
 			return damaged("size of file %q", f.Name)
 		}
@@ -421,6 +420,19 @@ func checkVersion(v Version, complete bool, used map[string]Piece) error {
 // isHex reports whether s is n lower-case hex characters.
 func isHex(s string, n int) bool {
 	return len(s) == n && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// nameKey is the same for two names that are one file on some computer. Windows
+// and macOS ignore case, and macOS also takes the composed and the decomposed
+// form of a letter, such as é, for one. The case of a letter can change whether
+// it composes with the mark after it, in both directions, so the form is made
+// before and after the case.
+//
+// No name holds a zero byte, and as the separator it sorts a folder right after
+// a file of the same name.
+func nameKey(name string) string {
+	folded := norm.NFC.String(strings.ToLower(strings.ToUpper(norm.NFC.String(name))))
+	return strings.ReplaceAll(folded, "/", "\x00")
 }
 
 // validName accepts a relative, slash-separated path that stays in its

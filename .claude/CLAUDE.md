@@ -28,7 +28,7 @@ Client-daemon model:
 - `internal/archive/` — the local session archive: one directory per closed agent pane (manifest + session files), every copy read back and compared, published by rename. Knows no panes and no IPC; `internal/daemon/archive.go` decides what is stored and when originals go (`.claude/rules/daemon-lifecycle.md`)
 - `internal/syncformat/` — session sync's recovery key (post-quantum age identity), entry names and sealed pieces; no network, no disk (ADR-38)
 - `internal/objstore/` — the S3-compatible store with conditional writes, the storage test and the in-memory store; knows no sessions. `minio-go` is imported nowhere else
-- `internal/syncsecret/` — the recovery key and storage keys in the owner-only `$QUIL_HOME/sync/secret.json`, never in `config.toml`, a log or an answer to a client
+- `internal/syncsecret/` — the recovery key and storage keys in the owner-only `$QUIL_HOME/sync/quil-secrets.json`, never in `config.toml`, a log or an answer to a client
 - `internal/atomicfile/` — the one safe write for every file quil rewrites (config, bindings, templates, instances, plugin files): a unique `<base>.*.tmp` temp + rename + one retry. The temp name keeps the target's stem so `ipc.IsQuilHomeEntry` accepts a crash leftover
 - `internal/fsync/` — flushes the names in a directory (`Dir`) and in all above it (`Up`) to the disk, on Windows too; a disk that cannot is `errors.ErrUnsupported`, never success. For a caller that deletes the only other copy next (the archive, `persist.Flush`)
 - `internal/logtail/` — reads the end of a log file (`Tail`, link-refusing) and joins the MCP logs (`JoinDir`); the TUI log viewer and the browser's Logs page share it

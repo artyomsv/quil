@@ -54,6 +54,10 @@ var (
 
 // Key is the recovery key. Only Reveal returns its text, so that a log line or
 // an error cannot leak it by accident.
+//
+// Its age recipient, the public key, is secret here too and must never be shown:
+// age does not prove who wrote, so whoever has the recipient can make data that
+// opens with this key.
 type Key struct {
 	// A pointer: fmt does not call String on an unexported field of another
 	// struct, and there it prints a pointer as an address, not its contents.

@@ -12,9 +12,9 @@ import (
 	"unicode"
 
 	"github.com/artyomsv/quil/internal/config"
+	"github.com/artyomsv/quil/internal/fsync"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/objstore"
-	"github.com/artyomsv/quil/internal/persist"
 	"github.com/artyomsv/quil/internal/s3addr"
 	"github.com/artyomsv/quil/internal/syncformat"
 	"github.com/artyomsv/quil/internal/syncsecret"
@@ -27,7 +27,16 @@ var (
 	saveSecretsFn   = syncsecret.Save
 	mutateConfigFn  = config.Mutate
 	loadConfigFn    = config.Load
-	flushConfigFn   = persist.Flush
+	flushConfigFn   = fsync.File
+)
+
+// How long a client waits for an answer when the disk or the storage is stuck.
+// Variables for the tests.
+var (
+	syncStatusWait = 5 * time.Second
+	// syncAnswerWait is between syncDeadline, which ends every request to the
+	// storage, and the 60 s of the command.
+	syncAnswerWait = syncDeadline + 5*time.Second
 )
 
 const (
@@ -50,65 +59,114 @@ const (
 	// may be there before a status is refused; the rest stay for the dialogs.
 	maxSyncStatusReads = 4
 
-	// syncStopWait is what Stop gives a running set-up or test, counted from the
-	// start of Stop. Its requests to the storage are cancelled at once, so what
-	// remains is the removal of the test objects, for which Probe may take 15 s.
-	// `quil daemon restart` kills a daemon that has not ended after 5 s, and the
-	// rest of Stop needs part of those: a second is enough for a storage that
-	// answers, and a few small test objects left behind harm nobody.
-	syncStopWait = 2 * time.Second
+	// Both count from the start of Stop. `quil daemon restart` kills a daemon that
+	// has not ended after 5 s, and the rest of Stop needs its part of those.
+	//
+	// syncStopWait is for a running set-up or test. Its requests to the storage are
+	// cancelled at once, so what remains is the removal of the test objects, for
+	// which Probe may take 15 s. A storage that answers needs less than a second,
+	// and a few small test objects left behind harm nobody.
+	//
+	// syncStopSaveWait is for a save on this disk that has started. It takes
+	// milliseconds unless the disk is stuck, and then nothing here can help: the
+	// process ends in the middle of it, and the next start finds the old set-up or
+	// the new one (see saveSync).
+	syncStopWait     = 2 * time.Second
+	syncStopSaveWait = 3 * time.Second
 
 	syncSetUpAgain  = "run `quil sync setup` again"
 	syncKeyExistsAs = "this storage already has a recovery key; enter that key"
 	syncKeepKey     = "the storage may now use this recovery key; keep it and run quil sync setup again"
 )
 
-// runSync runs one set-up, test or off on its own goroutine, because it waits
-// for a network and a disk. One at a time for the whole daemon: two set-ups at
-// once could save the keys of one beside the address of the other. After Stop
-// has begun to wait there is no slot any more.
-func runSync[T any](d *Daemon, conn *ipc.Conn, id, respType string, refuse func(code, text string) T, work func(context.Context) T) {
+// syncWork is a set-up, a test or an off.
+type syncWork[T any] struct {
+	respType string
+	refuse   func(code, text string) T
+	run      func(context.Context) T
+	// noResult is the answer when run does not end in time. run may still end
+	// well, so it claims nothing.
+	noResult T
+	// endsWithConn: nobody needs the result once the client is gone. A set-up goes
+	// on then, because a half of one is worth less than all of it.
+	endsWithConn bool
+}
+
+// runSync runs w on its own goroutine, because it waits for a network and a
+// disk. One at a time for the whole daemon: two set-ups at once could save the
+// keys of one beside the address of the other. After Stop has begun to wait
+// there is no slot any more.
+func runSync[T any](d *Daemon, conn *ipc.Conn, id string, w syncWork[T]) {
 	select {
 	case d.syncSlot <- struct{}{}:
 	default:
-		respondTo(conn, id, respType, refuse(ipc.SyncCodeBusy,
+		respondTo(conn, id, w.respType, w.refuse(ipc.SyncCodeBusy,
 			"another sync set-up, test or off is running; try again when it has finished"))
 		return
 	}
+	result := make(chan T, 1)
 	go func() {
 		var resp T
-		func() {
-			// Released before the answer, so that the next request can follow it.
-			defer func() { <-d.syncSlot }()
-			defer func() {
-				if r := recover(); r != nil {
-					// The type only: the value can quote what was sent.
-					log.Printf("sync: %s: panic (%T)\n%s", respType, r, debug.Stack())
-					resp = refuse("", "the daemon failed while working on sync; see quild.log")
-				}
-			}()
-			ctx, cancel := context.WithTimeout(context.Background(), syncDeadline)
-			defer cancel()
-			go func() {
-				select {
-				case <-d.shutdown:
-					cancel()
-				case <-ctx.Done():
-				}
-			}()
-			resp = work(ctx)
+		// Released before the answer, so that the next request can follow it.
+		defer func() { result <- resp }()
+		defer func() { <-d.syncSlot }()
+		defer func() {
+			if r := recover(); r != nil {
+				// The type only: the value can quote what was sent.
+				log.Printf("sync: %s: panic (%T)\n%s", w.respType, r, debug.Stack())
+				resp = w.refuse("", "the daemon failed while working on sync; see quild.log")
+			}
 		}()
-		respondTo(conn, id, respType, resp)
+		base, stop := context.Background(), func() {}
+		if w.endsWithConn {
+			base, stop = connContext(conn)
+		}
+		defer stop()
+		ctx, cancel := context.WithTimeout(base, syncDeadline)
+		defer cancel()
+		go func() {
+			select {
+			case <-d.shutdown:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		resp = w.run(ctx)
 	}()
+	go answerSync(conn, id, w.respType, result, syncAnswerWait, w.noResult)
+}
+
+// answerSync sends the result, or late when there is none after wait. When the
+// conn closes it waits no longer: a stuck disk must hold neither the client nor
+// anything of a client that is gone.
+func answerSync[T any](conn *ipc.Conn, id, respType string, result <-chan T, wait time.Duration, late T) {
+	var gone <-chan struct{}
+	if conn != nil {
+		gone = conn.Done()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case resp := <-result:
+		respondTo(conn, id, respType, resp)
+	case <-timer.C:
+		log.Printf("sync: %s: no result after %v", respType, wait)
+		respondTo(conn, id, respType, late)
+	case <-gone:
+	}
 }
 
 var errSyncStopping = errors.New("the daemon is stopping, so nothing was saved")
 
 // localSyncSave runs save, which only writes to this computer's disk, so that
-// Stop waits for it to the end. Once the daemon stops, none is started.
+// Stop can wait for it. Once the daemon stops, none is started.
 func (d *Daemon) localSyncSave(save func() error) error {
-	d.syncSave.Lock()
-	defer d.syncSave.Unlock()
+	select {
+	case d.syncSave <- struct{}{}:
+	case <-d.shutdown: // stopSync may keep it for good
+		return errSyncStopping
+	}
+	defer func() { <-d.syncSave }()
 	if d.shuttingDown() {
 		return errSyncStopping
 	}
@@ -116,25 +174,35 @@ func (d *Daemon) localSyncSave(save func() error) error {
 }
 
 // stopSync waits until a set-up, test or off has ended, but not longer than
-// until. A save that has started, or its undoing, is waited for in every case:
-// it is short, because the config's lock has a bound and the rest is two small
-// files. d.shutdown is closed already, which cancels the work and keeps
-// another save from starting.
-func (d *Daemon) stopSync(until time.Time) {
-	select {
-	case d.syncSlot <- struct{}{}: // kept: nothing may start any more
+// syncStopWait after begun, and for a save on this disk that has started not
+// longer than syncStopSaveWait. d.shutdown is closed already, which cancels the
+// work and keeps another save from starting.
+func (d *Daemon) stopSync(begun time.Time) {
+	// Kept once taken: nothing may start any more.
+	if takeUntil(d.syncSlot, begun.Add(syncStopWait)) {
 		return
+	}
+	log.Print("stop: a sync set-up or test was still running; objects of the storage test may be left under v1/probe/")
+	if !takeUntil(d.syncSave, begun.Add(syncStopSaveWait)) {
+		log.Print("stop: the disk did not finish a save of the sync set-up; the next start uses the old set-up or the new one")
+	}
+}
+
+// takeUntil takes the slot, also after until when it is free.
+func takeUntil(slot chan<- struct{}, until time.Time) bool {
+	select {
+	case slot <- struct{}{}:
+		return true
 	default:
 	}
 	timer := time.NewTimer(time.Until(until))
 	defer timer.Stop()
 	select {
-	case d.syncSlot <- struct{}{}:
+	case slot <- struct{}{}:
+		return true
 	case <-timer.C:
-		log.Print("stop: a sync set-up or test was still running; objects of the storage test may be left under v1/probe/")
+		return false
 	}
-	d.syncSave.Lock()
-	defer d.syncSave.Unlock()
 }
 
 // logSyncFailure gives quild.log the cause of a failure. It takes no part of
@@ -158,10 +226,14 @@ func (d *Daemon) handleSyncTestReq(conn *ipc.Conn, msg *ipc.Message) {
 		respondTo(conn, msg.ID, ipc.MsgSyncTestResp, refuse("", malformedSync))
 		return
 	}
-	runSync(d, conn, msg.ID, ipc.MsgSyncTestResp, refuse, func(ctx context.Context) ipc.SyncTestRespPayload {
-		resp := testSync(ctx, req)
-		logSyncFailure("storage test", resp.FailedStep, resp.Code, resp.Error)
-		return resp
+	runSync(d, conn, msg.ID, syncWork[ipc.SyncTestRespPayload]{
+		respType: ipc.MsgSyncTestResp, refuse: refuse, endsWithConn: true,
+		noResult: refuse(ipc.SyncCodeNoResult, "the storage test did not end in time"),
+		run: func(ctx context.Context) ipc.SyncTestRespPayload {
+			resp := testSync(ctx, req)
+			logSyncFailure("storage test", resp.FailedStep, resp.Code, resp.Error)
+			return resp
+		},
 	})
 }
 
@@ -188,10 +260,16 @@ func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
 		respondTo(conn, msg.ID, ipc.MsgSyncSetupResp, refuse("", malformedSync))
 		return
 	}
-	runSync(d, conn, msg.ID, ipc.MsgSyncSetupResp, refuse, func(ctx context.Context) ipc.SyncSetupRespPayload {
-		resp := d.setUpSync(ctx, req, &notes, refuse)
-		logSyncFailure("set-up", resp.FailedStep, resp.Code, resp.Error)
-		return resp
+	runSync(d, conn, msg.ID, syncWork[ipc.SyncSetupRespPayload]{
+		respType: ipc.MsgSyncSetupResp, refuse: refuse,
+		// Not through refuse: notes belongs to the work, which still runs.
+		noResult: ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNoResult, KeepKey: req.CreateKey,
+			Error: "the set-up did not end in time; this computer's disk may be stuck"},
+		run: func(ctx context.Context) ipc.SyncSetupRespPayload {
+			resp := d.setUpSync(ctx, req, &notes, refuse)
+			logSyncFailure("set-up", resp.FailedStep, resp.Code, resp.Error)
+			return resp
+		},
 	})
 }
 
@@ -201,35 +279,45 @@ func (d *Daemon) handleSyncOffReq(conn *ipc.Conn, msg *ipc.Message) {
 	refuse := func(code, text string) ipc.SyncOffRespPayload {
 		return ipc.SyncOffRespPayload{Code: code, Error: text}
 	}
-	runSync(d, conn, msg.ID, ipc.MsgSyncOffResp, refuse, func(context.Context) ipc.SyncOffRespPayload {
-		err := d.localSyncSave(func() error {
-			return mutateConfigFn(config.ConfigPath(), func(c *config.Config) { c.Sync.Enabled = false })
-		})
-		if err != nil {
-			return refuse("", "turn sync off: "+err.Error())
-		}
-		return ipc.SyncOffRespPayload{}
+	runSync(d, conn, msg.ID, syncWork[ipc.SyncOffRespPayload]{
+		respType: ipc.MsgSyncOffResp, refuse: refuse,
+		noResult: refuse(ipc.SyncCodeNoResult,
+			"this computer's disk did not answer in time"),
+		run: func(context.Context) ipc.SyncOffRespPayload {
+			err := d.localSyncSave(func() error {
+				return mutateConfigFn(config.ConfigPath(), func(c *config.Config) { c.Sync.Enabled = false })
+			})
+			if err != nil {
+				return refuse("", "turn sync off: "+err.Error())
+			}
+			return ipc.SyncOffRespPayload{}
+		},
 	})
 }
 
+const syncDiskStuck = "the daemon is waiting for its disk; try again"
+
 // handleSyncStatusReq reads two small files and nothing from the network. It
 // does so on its own goroutine, because a disk can hang too and the conn's other
-// requests must not wait for it. Every status reads the files itself: one that
-// is asked for after the answer to a set-up or an off shows what that did.
+// requests must not wait for it. A read that hangs keeps its place among the
+// daemon's blocked file calls, but not the client. Every status reads the files
+// itself: one that is asked for after the answer to a set-up or an off shows
+// what that did.
 func (d *Daemon) handleSyncStatusReq(conn *ipc.Conn, msg *ipc.Message) {
-	id := msg.ID
+	stuck := ipc.SyncStatusRespPayload{Error: syncDiskStuck}
 	if !claimBlockingFSCallUpTo(maxSyncStatusReads) {
-		respondTo(conn, id, ipc.MsgSyncStatusResp,
-			ipc.SyncStatusRespPayload{Error: "the daemon is waiting for its disk; try again"})
+		respondTo(conn, msg.ID, ipc.MsgSyncStatusResp, stuck)
 		return
 	}
+	result := make(chan ipc.SyncStatusRespPayload, 1)
 	go func() {
 		resp := func() ipc.SyncStatusRespPayload {
 			defer releaseBlockingFSCall()
 			return syncStatus()
 		}()
-		respondTo(conn, id, ipc.MsgSyncStatusResp, resp)
+		result <- resp
 	}()
+	go answerSync(conn, msg.ID, ipc.MsgSyncStatusResp, result, syncStatusWait, stuck)
 }
 
 func syncStatus() ipc.SyncStatusRespPayload {

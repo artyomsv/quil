@@ -61,6 +61,7 @@ const (
 		"If you now choose another one, keep the recovery key of the old location too:\n" +
 		"once this set-up has finished, this PC keeps only the recovery key of the new location."
 	syncUnknownResult = "It is not known whether the set-up finished."
+	syncOffUnknown    = "It is not known whether sync was turned off."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
 )
 
@@ -538,6 +539,15 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, hide func(prompt string)
 	if setup.Warning != "" {
 		fmt.Fprintf(out, "Warning: %s.\n", textsafe.Strip(setup.Warning))
 	}
+	if setup.Code == ipc.SyncCodeNoResult {
+		// As without an answer: the daemon may still end it well.
+		next := syncSeeStatus
+		if req.CreateKey {
+			next = keepKey
+		}
+		fmt.Fprintf(errOut, "%s\n%s\n%s\n", textsafe.Strip(setup.Error), syncUnknownResult, next)
+		return 1
+	}
 	if setup.Error != "" || setup.Code != "" {
 		if setup.FailedStep != "" {
 			fmt.Fprintf(errOut, "This storage cannot be used: %s\n", setup.FailedStep)
@@ -650,12 +660,15 @@ func runSyncOff(out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "quil sync off: %v\n", err)
 		var notRun notRunError
 		if !errors.As(err, &notRun) {
-			fmt.Fprintf(errOut, "It is not known whether sync was turned off.\n%s\n", syncSeeStatus)
+			fmt.Fprintf(errOut, "%s\n%s\n", syncOffUnknown, syncSeeStatus)
 		}
 		return 1
 	}
 	if p.Error != "" || p.Code != "" {
 		fmt.Fprintf(errOut, "quil sync off: %s\n", syncFailureText(p.Code, "", p.Error))
+		if p.Code == ipc.SyncCodeNoResult {
+			fmt.Fprintf(errOut, "%s\n%s\n", syncOffUnknown, syncSeeStatus)
+		}
 		return 1
 	}
 	fmt.Fprintln(out, "Sync is off. The stored keys and the data on the storage stay.")

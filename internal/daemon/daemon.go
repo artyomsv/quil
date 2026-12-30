@@ -119,7 +119,7 @@ type Daemon struct {
 	// syncSlot is held by session sync's one running set-up, test or off, and
 	// syncSave by the part of it that writes to this disk (sync_setup.go).
 	syncSlot chan struct{}
-	syncSave sync.Mutex
+	syncSave chan struct{}
 	// hellos records which conns identified themselves as quil processes.
 	hellos      *helloRegistry
 	collectorWG sync.WaitGroup
@@ -451,6 +451,7 @@ func New(cfg config.Config) *Daemon {
 		shutdown:   make(chan struct{}),
 		snapshotCh: make(chan struct{}, 1),
 		syncSlot:   make(chan struct{}, 1),
+		syncSave:   make(chan struct{}, 1),
 		events:     newEventQueue(maxEvents),
 		gitCache:   newGitCache(),
 		snapGens:   make(map[string]uint64),
@@ -787,8 +788,8 @@ func (d *Daemon) Stop() {
 		d.snapshot()
 		d.agentWT.close()
 		// After the snapshot, which nothing may delay. Before the process ends,
-		// because a half-made save would be left behind.
-		d.stopSync(begun.Add(syncStopWait))
+		// so that a save which has started can finish.
+		d.stopSync(begun)
 		// Every conn's disconnect callback writes to the audit log (a
 		// tcp_disconnect, or a login_failed from a check still in flight
 		// when its conn was closed), so it closes only after they ran.

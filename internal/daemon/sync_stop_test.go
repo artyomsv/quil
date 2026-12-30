@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artyomsv/quil/internal/clientauth"
 	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/objstore"
@@ -169,13 +170,55 @@ func TestStop_WaitsForAStartedSyncSave(t *testing.T) {
 	select {
 	case <-stopped:
 		t.Error("Stop returned in the middle of a save")
-	case <-time.After(syncStopWait + time.Second): // past the wait for the network
+	case <-time.After(syncStopWait + 300*time.Millisecond): // past the wait for the network
 	}
 	close(release)
 	wantClosed(t, "Stop did not return after the save", stopped)
 	if st := syncStatus(); !st.SetUp || !st.Enabled {
 		t.Errorf("after Stop: %+v", st)
 	}
+}
+
+// A disk that hangs in the middle of a change from storage A to B: Stop ends in
+// time all the same, and the daemon that starts then finds A working.
+func TestStop_DoesNotWaitForAStuckDisk(t *testing.T) {
+	r := newSyncRig(t)
+	a := syncStorageAt("a")
+	if got := r.setup(t, a, newSyncKey(t).Reveal(), true); got.Error != "" {
+		t.Fatalf("setup A = %+v", got)
+	}
+	saving, release := make(chan struct{}), make(chan struct{})
+	mutateConfigFn = func(string, func(*config.Config)) error {
+		close(saving)
+		<-release
+		return errors.New("TEST-stuck-disk")
+	}
+	defer waitSyncEnd(r.h.d) // before the seams are put back
+	defer close(release)
+	sendWithID(t, r.c, ipc.MsgSyncSetupReq, "setup",
+		ipc.SyncSetupReqPayload{SyncStorage: syncStorageAt("b"), RecoveryKey: newSyncKey(t).Reveal(), CreateKey: true})
+	wantClosed(t, "the set-up never reached the save", saving)
+	start := time.Now()
+	wantClosed(t, "Stop did not return", stopInBackground(r.h.d))
+	if took := time.Since(start); took >= 5*time.Second {
+		t.Errorf("Stop took %v; a restart kills the daemon after 5 s", took)
+	}
+	// The save hangs between its two files, so the disk is as a kill leaves it.
+	if secrets, _ := syncFiles(t); !strings.Contains(string(secrets), syncStorageAt("b").Endpoint) {
+		t.Fatal("the new keys are not in the file: the test interrupts too early")
+	}
+	if st := syncStatus(); !st.SetUp || !st.Enabled || st.Endpoint != a.Endpoint || st.Error != "" {
+		t.Errorf("the next start finds %+v", st)
+	}
+	if got, err := loadSyncSecrets(loadSyncConfig(t)); err != nil || got.SecretKey != a.SecretKey {
+		t.Errorf("the keys of A: %v", err)
+	}
+}
+
+// waitSyncEnd returns when the running set-up, test or off has ended.
+func waitSyncEnd(d *Daemon) {
+	d.syncSlot <- struct{}{}
+	<-d.syncSlot
 }
 
 // stuckCleanup never answers a delete, so Probe's cleanup uses all of its time.
@@ -380,5 +423,103 @@ func TestSync_AFolderMarkerIsNoSession(t *testing.T) {
 	seedSyncHead(t, m)
 	if got := r.test(t, s); got.Code != ipc.SyncCodeKeyMissing {
 		t.Fatalf("test with a session = %+v", got)
+	}
+}
+
+// A read that hangs is answered with an error, and the client can ask again.
+func TestSyncStatus_IsAnsweredWhenTheDiskHangs(t *testing.T) {
+	r := newSyncRig(t)
+	syncStatusWait = 50 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	loadConfigFn = func(path string) (config.Config, error) {
+		<-release
+		return config.Load(path)
+	}
+	for range 2 {
+		if st := r.status(t); st != (ipc.SyncStatusRespPayload{Error: syncDiskStuck}) {
+			t.Errorf("status = %+v", st)
+		}
+	}
+}
+
+// The wait for a result ends with the conn, not with its time limit.
+func TestAnswerSync_EndsWithTheConn(t *testing.T) {
+	h := newAuthHarness(t)
+	c, _ := h.login(t, h.mint(t, "TEST-gone", clientauth.LevelFull, nil))
+	conn := viewerConn(t, h, "TEST-gone")
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		answerSync(conn, "TEST-1", ipc.MsgSyncStatusResp, make(chan ipc.SyncStatusRespPayload), time.Hour, ipc.SyncStatusRespPayload{})
+	}()
+	c.Close()
+	wantClosed(t, "it still waits for a client that is gone", ended)
+}
+
+// Nobody needs a storage test whose client is gone, and it would keep the next
+// client out until its deadline.
+func TestSyncTest_EndsWithItsClient(t *testing.T) {
+	r := newSyncRig(t)
+	store := &blockedStore{started: make(chan time.Time, 1)}
+	openStoreFn = func(objstore.Config) (objstore.Store, error) { return store, nil }
+	gone := r.h.local(t)
+	sendWithID(t, gone, ipc.MsgSyncTestReq, "gone", ipc.SyncTestReqPayload{SyncStorage: syncStorageAt("a")})
+	select {
+	case <-store.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the test never reached the storage")
+	}
+	gone.Close()
+	ended := make(chan struct{})
+	go func() {
+		waitSyncEnd(r.h.d)
+		close(ended)
+	}()
+	wantClosed(t, "the test goes on without its client", ended)
+}
+
+// A set-up goes on: ended between the storage's key and the save here, it would
+// leave a storage with a key and a PC without one.
+func TestSyncSetup_GoesOnWithoutItsClient(t *testing.T) {
+	r := newSyncRig(t)
+	s := syncStorageAt("a")
+	h := r.h
+	opened, release := make(chan struct{}), make(chan struct{})
+	open := openStoreFn
+	openStoreFn = func(c objstore.Config) (objstore.Store, error) {
+		close(opened)
+		<-release
+		return open(c)
+	}
+	gone := h.local(t)
+	sendWithID(t, gone, ipc.MsgSyncSetupReq, "gone",
+		ipc.SyncSetupReqPayload{SyncStorage: s, RecoveryKey: newSyncKey(t).Reveal(), CreateKey: true})
+	wantClosed(t, "the set-up never reached the storage", opened)
+	before := len(h.d.server.ConnsSnapshot())
+	gone.Close()
+	waitUntil(t, "the end of the client's conn", func() bool { return len(h.d.server.ConnsSnapshot()) < before })
+	close(release)
+	waitSyncEnd(h.d)
+	if st := syncStatus(); !st.SetUp || !st.Enabled || st.Endpoint != s.Endpoint {
+		t.Errorf("status = %+v", st)
+	}
+}
+
+// A set-up on a disk that hangs is answered before the command gives up. The
+// answer says neither that it failed nor that the new key is of no use.
+func TestSyncSetup_IsAnsweredWhenTheDiskHangs(t *testing.T) {
+	r := newSyncRig(t)
+	syncAnswerWait = 50 * time.Millisecond
+	release := make(chan struct{})
+	mutateConfigFn = func(string, func(*config.Config)) error {
+		<-release
+		return errors.New("TEST-stuck-disk")
+	}
+	defer waitSyncEnd(r.h.d)
+	defer close(release)
+	got := r.setup(t, syncStorageAt("a"), newSyncKey(t).Reveal(), true)
+	if got.Code != ipc.SyncCodeNoResult || !got.KeepKey || got.Error == "" {
+		t.Errorf("setup = %+v", got)
 	}
 }

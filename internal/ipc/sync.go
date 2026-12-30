@@ -30,6 +30,8 @@ const (
 	// object. A new key could not open them.
 	SyncCodeKeyMissing = "key_missing"
 	SyncCodeBusy       = "busy"
+	// SyncCodeNoResult: the work did not end in time and may still end well.
+	SyncCodeNoResult = "no_result"
 )
 
 // SyncStorage is what reaches a storage.

@@ -35,6 +35,7 @@ type syncRig struct {
 	status ipc.SyncStatusRespPayload
 	test   ipc.SyncTestRespPayload
 	setup  ipc.SyncSetupRespPayload
+	off    ipc.SyncOffRespPayload
 	// setups, when not empty, answers the set-ups one by one instead.
 	setups []ipc.SyncSetupRespPayload
 	// setupErr stands for an answer to the set-up that never came.
@@ -173,7 +174,7 @@ func (r *syncRig) request(msgType string, payload any) (*ipc.Message, error) {
 		}
 		return reply(r.t, ipc.MsgSyncSetupResp, r.setup), nil
 	case ipc.MsgSyncOffReq:
-		return reply(r.t, ipc.MsgSyncOffResp, ipc.SyncOffRespPayload{}), nil
+		return reply(r.t, ipc.MsgSyncOffResp, r.off), nil
 	}
 	r.t.Fatalf("unexpected request %q", msgType)
 	return nil, nil
@@ -558,6 +559,7 @@ func TestSyncSetup_WhatToDoWithTheNewKey(t *testing.T) {
 		{"the storage may hold it", ipc.SyncSetupRespPayload{KeepKey: true, Error: "CANARY"}, nil, keep},
 		{"the storage does not", ipc.SyncSetupRespPayload{Code: ipc.SyncCodeKeyExists, Error: "CANARY"}, nil, drop},
 		{"no answer", ipc.SyncSetupRespPayload{}, errDaemonDidNotAnswer, keep},
+		{"no result in time", ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNoResult, Error: "CANARY"}, nil, keep},
 		{"lost connection", ipc.SyncSetupRespPayload{}, errors.New("CANARY closed"), keep},
 		{"never reached", ipc.SyncSetupRespPayload{}, notRunError{errors.New("CANARY dial")}, drop},
 	} {
@@ -610,6 +612,27 @@ func TestSync_StatusAndOff(t *testing.T) {
 		t.Fatalf("off: exit %d", code)
 	}
 	assertSays(t, r.out.String(), "Sync is off. The stored keys and the data on the storage stay.")
+}
+
+// A daemon whose disk hangs cannot say how it ended, so the command must not.
+func TestSync_NoResultClaimsNothing(t *testing.T) {
+	r := newSyncRig(t)
+	r.setup = ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNoResult, Error: "CANARY", KeepKey: true}
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	if code := r.run(); code != 1 {
+		t.Errorf("setup: exit %d, want 1", code)
+	}
+	assertSays(t, r.errOut.String(), "CANARY", syncUnknownResult)
+	if strings.Contains(r.errOut.String(), "Sync was not set up") {
+		t.Errorf("claims a failure:\n%s", r.errOut.String())
+	}
+
+	r.errOut.Reset()
+	r.off = ipc.SyncOffRespPayload{Code: ipc.SyncCodeNoResult, Error: "CANARY"}
+	if code := runSyncCommand([]string{"quil", "sync", "off"}, &r.out, &r.errOut); code != 1 {
+		t.Errorf("off: exit %d, want 1", code)
+	}
+	assertSays(t, r.errOut.String(), "CANARY", syncOffUnknown)
 }
 
 // newTypedSyncKey is a key made for the test, for a user to type.

@@ -57,6 +57,23 @@ func Save(dir string, s Secrets) error {
 	return write(filepath.Join(dir, fileName), data)
 }
 
+// Check makes dir as Save would and tries a write in it, so that a caller learns
+// of a folder that Save cannot use before anything depends on the save.
+func Check(dir string) error {
+	if err := privateDir(dir); err != nil {
+		return err
+	}
+	// The name is one that ProtectDir takes for quil's, if a crash leaves it.
+	f, err := os.CreateTemp(dir, "quil-check.*.tmp")
+	if err != nil {
+		return fmt.Errorf("write to the sync folder: %w", err)
+	}
+	if err := errors.Join(f.Close(), os.Remove(f.Name())); err != nil {
+		return fmt.Errorf("write to the sync folder: %w", err)
+	}
+	return nil
+}
+
 // Load reads the secrets in dir. The error is fs.ErrNotExist when there are none.
 func Load(dir string) (Secrets, error) {
 	data, err := os.ReadFile(filepath.Join(dir, fileName))

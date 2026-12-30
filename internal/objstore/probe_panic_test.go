@@ -1,0 +1,72 @@
+package objstore
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// panickyStore panics where its test says so.
+type panickyStore struct {
+	Memory
+	panics func(op, name string, data []byte) bool
+}
+
+func (s *panickyStore) panicAt(op, name string, data []byte) {
+	if s.panics(op, name, data) {
+		panic("CANARY-PANIC-VALUE")
+	}
+}
+
+func (s *panickyStore) Put(ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+	s.panicAt("put", name, data)
+	return s.Memory.Put(ctx, name, data, c)
+}
+
+func (s *panickyStore) Delete(ctx context.Context, name string) error {
+	s.panicAt("delete", name, nil)
+	return s.Memory.Delete(ctx, name)
+}
+
+func wantPanicResult(t *testing.T, err error, step string) {
+	t.Helper()
+	var failed *ProbeError
+	if !errors.As(err, &failed) || failed.Step != step || !errors.Is(err, errPanic) {
+		t.Fatalf("Probe = %v, want the panic at step %q", err, step)
+	}
+	if text := err.Error(); strings.Contains(text, "CANARY") || !strings.Contains(text, "(string)") {
+		t.Fatalf("the error must name the type and not the value: %s", text)
+	}
+}
+
+// One writer of one race panics and every later race would pass: the test must
+// fail all the same.
+func TestProbe_APanickingWriterFailsTheTest(t *testing.T) {
+	var done atomic.Bool
+	s := &panickyStore{panics: func(op, _ string, data []byte) bool {
+		return op == "put" && bytes.HasSuffix(data, []byte("writer 3")) && done.CompareAndSwap(false, true)
+	}}
+	wantPanicResult(t, Probe(context.Background(), s), "accept only one of 8 writes at the same time")
+}
+
+// Every step passes, so only the cleanup's own goroutines meet the panic.
+func TestProbe_APanickingCleanupFailsTheTest(t *testing.T) {
+	s := &panickyStore{panics: func(op, name string, _ []byte) bool {
+		return op == "delete" && strings.Contains(name, "/race-")
+	}}
+	wantPanicResult(t, Probe(context.Background(), s), "cleanup")
+}
+
+// A client that is nil panics inside the library's GET, on openConns' own
+// goroutines.
+func TestS3_OpenConnsRecoversAPanic(t *testing.T) {
+	s := &s3Store{bucket: "test-bucket", timeout: time.Second}
+	err := s.openConns(context.Background(), "TEST-object", probeWriters)
+	if !errors.Is(err, errPanic) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("openConns = %v", err)
+	}
+}

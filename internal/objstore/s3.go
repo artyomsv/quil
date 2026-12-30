@@ -353,6 +353,11 @@ func (s *s3Store) openConns(ctx context.Context, name string, n int) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = panicError(r)
+				}
+			}()
 			bodies[i], _, _, errs[i] = minio.Core{Client: s.retrying}.GetObject(call, s.bucket, s.prefix+name, minio.GetObjectOptions{})
 		}()
 	}
@@ -364,6 +369,12 @@ func (s *s3Store) openConns(ctx context.Context, name string, n int) error {
 		// Only a body read to its end gives its connection back to the pool.
 		_, errs[i] = io.Copy(io.Discard, body)
 		body.Close()
+	}
+	// First, and not wrapped: wrap would call it unavailable.
+	for _, err := range errs {
+		if errors.Is(err, errPanic) {
+			return err
+		}
 	}
 	for _, err := range errs {
 		if err != nil {

@@ -55,6 +55,52 @@ func TestSecrets_OwnerOnly(t *testing.T) {
 	}
 }
 
+// A folder that others can reach is not made private on Unix, so it is refused.
+func TestSecrets_RefusesAnOpenFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows makes the folder private instead")
+	}
+	dir := filepath.Join(t.TempDir(), "sync")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { // the umask narrows Mkdir
+		t.Fatal(err)
+	}
+	for name, try := range map[string]func() error{
+		"Save":  func() error { return Save(dir, testSecrets("A")) },
+		"Check": func() error { return Check(dir) },
+	} {
+		if err := try(); err == nil || !strings.Contains(err.Error(), "open to other accounts") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("the folder holds %d entries, error %v", len(entries), err)
+	}
+}
+
+func TestSecrets_Check(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sync")
+	if err := Check(dir); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("Check left %d entries, error %v", len(entries), err)
+	}
+	// A mode does not stop root, nor a Windows account that owns the folder.
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		return
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := Check(dir); err == nil {
+		t.Fatal("a folder that takes no write passed")
+	}
+}
+
 func TestSecrets_Load(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Load(dir); !errors.Is(err, fs.ErrNotExist) {

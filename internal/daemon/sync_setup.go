@@ -42,6 +42,7 @@ const (
 
 	syncSetUpAgain  = "run `quil sync setup` again"
 	syncKeyExistsAs = "this storage already has a recovery key; enter that key"
+	syncKeepKey     = "the storage may now use this recovery key; keep it and run quil sync setup again"
 )
 
 // runSync runs one set-up, test or off on its own goroutine, because it waits
@@ -99,8 +100,15 @@ func (d *Daemon) handleSyncTestReq(conn *ipc.Conn, msg *ipc.Message) {
 }
 
 func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
+	// keepKey is true from the moment a write of the key object may have
+	// happened, so that every later failure says so, a panic too.
+	var keepKey bool
 	refuse := func(code, text string) ipc.SyncSetupRespPayload {
-		return ipc.SyncSetupRespPayload{Code: code, Error: text}
+		resp := ipc.SyncSetupRespPayload{Code: code, Error: text, KeepKey: keepKey}
+		if keepKey {
+			resp.Error += "; " + syncKeepKey
+		}
+		return resp
 	}
 	var req ipc.SyncSetupReqPayload
 	if msg.DecodePayload(&req) != nil {
@@ -108,7 +116,7 @@ func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	runSync(d, conn, msg.ID, ipc.MsgSyncSetupResp, refuse, func(ctx context.Context) ipc.SyncSetupRespPayload {
-		return setUpSync(ctx, req)
+		return setUpSync(ctx, req, &keepKey, refuse)
 	})
 }
 
@@ -146,24 +154,34 @@ func syncStatus() ipc.SyncStatusRespPayload {
 	switch {
 	case err == nil:
 		resp.SetUp = true
+	// No keys is no error until [sync] says that sync is on.
 	case !errors.Is(err, fs.ErrNotExist):
 		resp.Error = err.Error()
 	}
 	return resp
 }
 
+var errSyncKeysUnusable = errors.New("the stored sync keys are missing or cannot be used; " + syncSetUpAgain)
+
 // loadSyncSecrets is the one way to the stored keys: it gives them only for the
 // storage that [sync] names, so that they are never sent to another. The error
-// is fs.ErrNotExist when sync was never set up.
+// is fs.ErrNotExist when sync was never set up. Its text holds no path: a
+// read-only client reads it.
 func loadSyncSecrets(c config.SyncConfig) (syncsecret.Secrets, error) {
 	s, err := syncsecret.Load(config.SyncDir())
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist) && !c.Enabled:
 		return syncsecret.Secrets{}, err
 	case err != nil:
-		return syncsecret.Secrets{}, fmt.Errorf("%w; %s", err, syncSetUpAgain)
+		log.Printf("sync: %v", err)
+		return syncsecret.Secrets{}, errSyncKeysUnusable
 	case s.Storage != (syncsecret.Storage{Endpoint: c.Endpoint, Region: c.Region, Bucket: c.Bucket, Prefix: c.Prefix}):
 		return syncsecret.Secrets{}, errors.New("the stored keys belong to another storage than [sync] in config.toml names; " + syncSetUpAgain)
+	case s.AccessKey == "" || s.SecretKey == "":
+		return syncsecret.Secrets{}, errSyncKeysUnusable
+	}
+	if _, err := syncformat.ParseKey(s.RecoveryKey); err != nil {
+		return syncsecret.Secrets{}, errSyncKeysUnusable
 	}
 	return s, nil
 }
@@ -300,33 +318,36 @@ func openSyncKey(ctx context.Context, store objstore.Store, key syncformat.Key) 
 }
 
 // createSyncKey makes key the storage's recovery key. It never replaces one.
-func createSyncKey(ctx context.Context, store objstore.Store, key syncformat.Key) (code string, err error) {
+// mayHold is true unless it is certain that the storage did not take the key.
+func createSyncKey(ctx context.Context, store objstore.Store, key syncformat.Key) (code string, mayHold bool, err error) {
 	sealed, err := key.Seal([]byte("quil sync v1 " + syncformat.PieceName()))
 	if err != nil {
-		return "", fmt.Errorf("seal the recovery key's object: %w", err)
+		return "", false, fmt.Errorf("seal the recovery key's object: %w", err)
 	}
 	_, _, err = store.Put(ctx, syncKeyObject, sealed, objstore.Cond{IfNoneMatch: true})
+	mayHold = true
 	switch {
 	case err == nil:
-		return "", nil
+		return "", true, nil
 	case errors.Is(err, objstore.ErrPrecondition):
-		return ipc.SyncCodeKeyExists, errors.New(syncKeyExistsAs)
-	case errors.Is(err, objstore.ErrUnavailable):
+		return ipc.SyncCodeKeyExists, false, errors.New(syncKeyExistsAs)
+	case errors.Is(err, objstore.ErrDenied), errors.Is(err, objstore.ErrClock), errors.Is(err, objstore.ErrNoBucket):
+		mayHold = false
+	case errors.Is(err, objstore.ErrUnavailable), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		// The write may have happened and only its answer got lost.
 		switch readErr := openSyncKey(ctx, store, key); {
 		case readErr == nil:
-			return "", nil
+			return "", true, nil
 		case errors.Is(readErr, syncformat.ErrWrongKey):
-			return ipc.SyncCodeKeyExists, errors.New(syncKeyExistsAs)
+			return ipc.SyncCodeKeyExists, false, errors.New(syncKeyExistsAs)
 		}
 	}
-	return syncCode(err), fmt.Errorf("write the recovery key's object: %w", err)
+	return syncCode(err), mayHold, fmt.Errorf("write the recovery key's object: %w", err)
 }
 
-func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload) ipc.SyncSetupRespPayload {
-	fail := func(code string, err error) ipc.SyncSetupRespPayload {
-		return ipc.SyncSetupRespPayload{Code: code, Error: err.Error()}
-	}
+func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
+	refuse func(code, text string) ipc.SyncSetupRespPayload) ipc.SyncSetupRespPayload {
+	fail := func(code string, err error) ipc.SyncSetupRespPayload { return refuse(code, err.Error()) }
 	target, err := checkSyncStorage(req.SyncStorage)
 	if err != nil {
 		return fail("", err)
@@ -346,6 +367,14 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload) ipc.SyncSetupRe
 	if err != nil {
 		return fail(ipc.SyncCodeWrongKey, err)
 	}
+	// What can fail on this computer is tried first: a failure after the key
+	// object exists leaves a storage with a key and a PC without a set-up.
+	if err := syncsecret.Check(config.SyncDir()); err != nil {
+		return fail("", err)
+	}
+	if _, err := config.Load(config.ConfigPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fail("", fmt.Errorf("read config.toml: %w", err))
+	}
 
 	store, step, err := probeStorage(ctx, target.config)
 	if err != nil {
@@ -354,7 +383,10 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload) ipc.SyncSetupRe
 		return resp
 	}
 	if req.CreateKey {
-		if code, err := createSyncKey(ctx, store, key); err != nil {
+		*keepKey = true // unknown while the write runs
+		code, mayHold, err := createSyncKey(ctx, store, key)
+		*keepKey = mayHold
+		if err != nil {
 			return fail(code, err)
 		}
 	} else if err := openSyncKey(ctx, store, key); err != nil {
@@ -365,6 +397,10 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload) ipc.SyncSetupRe
 		RecoveryKey: key.Reveal(), AccessKey: target.config.AccessKey, SecretKey: target.config.SecretKey,
 		Storage: target.storage,
 	}
+	// Stopped or out of time: the client gets no answer it can act on.
+	if err := ctx.Err(); err != nil {
+		return fail(syncCode(err), fmt.Errorf("the set-up was not saved: %w", err))
+	}
 	if err := saveSync(secrets, interval); err != nil {
 		return fail("", err)
 	}
@@ -372,13 +408,25 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload) ipc.SyncSetupRe
 }
 
 // saveSync stores the keys, then [sync]. When either fails, the old keys are put
-// back; config.toml is written in one step, so a failure leaves the old one.
-func saveSync(s syncsecret.Secrets, interval string) error {
+// back, after a panic too; config.toml is written in one step, so a failure
+// leaves the old one.
+func saveSync(s syncsecret.Secrets, interval string) (result error) {
 	dir := config.SyncDir()
 	restore, err := backupSecretsFn(dir)
 	if err != nil {
 		return err
 	}
+	saved := false
+	defer func() {
+		if saved {
+			return
+		}
+		if restoreErr := restore(); restoreErr != nil {
+			// Logged as well: after a panic the result goes nowhere.
+			log.Printf("sync: put the old keys back: %v", restoreErr)
+			result = fmt.Errorf("%w; the old sync keys could not be put back (%v), so %s", result, restoreErr, syncSetUpAgain)
+		}
+	}()
 	err = saveSecretsFn(dir, s)
 	if err == nil {
 		// Load fails on a file that does not parse, so it is never replaced.
@@ -394,11 +442,6 @@ func saveSync(s syncsecret.Secrets, interval string) error {
 			err = fmt.Errorf("save config.toml: %w", err)
 		}
 	}
-	if err == nil {
-		return nil
-	}
-	if restoreErr := restore(); restoreErr != nil {
-		return fmt.Errorf("%w; the old sync keys could not be put back (%v), so %s", err, restoreErr, syncSetUpAgain)
-	}
+	saved = err == nil
 	return err
 }

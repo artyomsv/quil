@@ -64,7 +64,10 @@ type SyncSetupReqPayload struct {
 type SyncSetupRespPayload struct {
 	FailedStep string `json:"failed_step,omitempty"`
 	Code       string `json:"code,omitempty"`
-	Error      string `json:"error,omitempty"`
+	// KeepKey: the storage may hold the recovery key that was sent although the
+	// set-up failed, so the user must not throw it away.
+	KeepKey bool   `json:"keep_key,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type SyncOffRespPayload struct {

@@ -16,6 +16,15 @@ import (
 // the storage.
 var ErrUnsuitable = errors.New("the storage cannot be used for sync")
 
+// errPanic is a panic on a goroutine that runs the storage library. Unrecovered
+// it would end the process. It is not ErrUnavailable: a race with such a writer
+// failed, and is not made again until it passes.
+var errPanic = errors.New("the storage test failed inside the storage library")
+
+// panicError names the type of r only: the value can quote a request, and with
+// it a key.
+func panicError(r any) error { return fmt.Errorf("%w: panic (%T)", errPanic, r) }
+
 // ProbeError says at which step of Probe the storage failed, and how.
 type ProbeError struct {
 	Step string
@@ -53,9 +62,13 @@ type connOpener interface {
 // what it wrote. It sets no deadline for its steps: the caller gives ctx one.
 // A failure is a *ProbeError. Pass the Store from OpenS3 itself, not a wrapper:
 // a wrapper hides openConns, and the writers then may not overlap.
-func Probe(ctx context.Context, s Store) error {
+func Probe(ctx context.Context, s Store) (result error) {
 	p := &probe{s: s, dir: "v1/probe/" + rand.Text() + "/"}
-	defer p.cleanup(ctx)
+	defer func() {
+		if err := p.cleanup(ctx); err != nil && result == nil {
+			result = &ProbeError{Step: "cleanup", Err: err}
+		}
+	}()
 	p.object = p.newName("in/object")
 
 	for _, step := range []struct {
@@ -112,11 +125,13 @@ func (p *probe) newName(leaf string) string {
 
 // cleanup runs also after ctx has ended. The deletes go side by side, so that
 // one that hangs does not use up the time of the others. Their errors are
-// dropped: they say nothing that the steps have not.
-func (p *probe) cleanup(ctx context.Context) {
+// dropped: they say nothing that the steps have not. A panic is the exception,
+// and is returned.
+func (p *probe) cleanup(ctx context.Context) (panicked error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeCleanup)
 	defer cancel()
 	var wg sync.WaitGroup
+	var once sync.Once
 	slots := make(chan struct{}, probeWriters)
 	for _, name := range p.used {
 		slots <- struct{}{}
@@ -124,10 +139,16 @@ func (p *probe) cleanup(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-slots }()
+			defer func() {
+				if r := recover(); r != nil {
+					once.Do(func() { panicked = panicError(r) })
+				}
+			}()
 			_ = p.s.Delete(ctx, name)
 		}()
 	}
 	wg.Wait()
+	return panicked
 }
 
 // holds checks that the object has exactly this content and ETag.
@@ -293,6 +314,11 @@ func (p *probe) race(ctx context.Context, name string, create bool) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					errs[i] = panicError(r)
+				}
+			}()
 			<-start
 			etags[i], errs[i] = p.putIf(ctx, name, contents[i], cond)
 		}()

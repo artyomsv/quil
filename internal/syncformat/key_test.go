@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strings"
 	"testing"
@@ -111,6 +112,94 @@ func TestOpen_StopsAtLimit(t *testing.T) {
 	if _, err := k.Open(exact, 4); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("one byte over: err = %v, want ErrTooLarge", err)
 	}
+}
+
+// rawFrame is a zstd frame made by hand: magic number, descriptor, a 128 KB
+// window, then one last block that holds content as it is.
+func rawFrame(content []byte) []byte {
+	block := len(content)<<3 | 1
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38, byte(block), byte(block >> 8), byte(block >> 16)}
+	return append(frame, content...)
+}
+
+// The provider can cut a stored piece anywhere. No cut may open.
+func TestOpen_CutPiece(t *testing.T) {
+	k := newTestKey(t)
+	for name, plain := range map[string][]byte{
+		"small": []byte("CANARY-cut"),
+		"empty": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sealed := seal(t, k, plain)
+			for n := range len(sealed) {
+				if got, err := k.Open(sealed[:n], 1<<20); err == nil || got != nil {
+					t.Fatalf("cut to %d of %d bytes: got %d bytes, nil=%t, err = %v",
+						n, len(sealed), len(got), got == nil, err)
+				}
+			}
+		})
+	}
+}
+
+// The worst cut: the first zstd frame ends exactly where the first 64 KB age
+// chunk ends, so what remains is a whole frame.
+func TestOpen_CutAtChunkBorder(t *testing.T) {
+	const chunk, tag = 64 << 10, 16
+	k := newTestKey(t)
+	first := rawFrame(make([]byte, chunk-len(rawFrame(nil))))
+	second := rawFrame([]byte("x"))
+	sealed := sealFrame(t, k, append(first, second...))
+
+	got, err := k.Open(sealed, 1<<20)
+	if err != nil || len(got) != chunk-len(rawFrame(nil))+1 {
+		t.Fatalf("whole piece: got %d bytes, %v", len(got), err)
+	}
+	got, err = k.Open(sealed[:len(sealed)-len(second)-tag], 1<<20)
+	if !errors.Is(err, ErrDamaged) || got != nil {
+		t.Errorf("cut at the chunk border: got %d bytes, err = %v, want ErrDamaged", len(got), err)
+	}
+}
+
+// Bytes after the frame show whether Open read past its limit.
+func TestOpen_TrailingBytes(t *testing.T) {
+	k := newTestKey(t)
+	for name, tail := range map[string]string{"one byte": "?", "text": "CANARY-garbage"} {
+		sealed := sealFrame(t, k, append(rawFrame(make([]byte, 100)), tail...))
+		if _, err := k.Open(sealed, 10); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("%s, over the limit: err = %v, want ErrTooLarge", name, err)
+		}
+		for _, max := range []int64{100, 1 << 20} {
+			if got, err := k.Open(sealed, max); !errors.Is(err, ErrDamaged) || got != nil {
+				t.Errorf("%s, max %d: got %d bytes, err = %v, want ErrDamaged", name, max, len(got), err)
+			}
+		}
+	}
+	// Seal never writes an empty payload.
+	if got, err := k.Open(sealFrame(t, k, nil), 1<<20); !errors.Is(err, ErrDamaged) || got != nil {
+		t.Errorf("empty payload: got %d bytes, err = %v, want ErrDamaged", len(got), err)
+	}
+}
+
+func TestOpen_LimitBounds(t *testing.T) {
+	k := newTestKey(t)
+	sealed := seal(t, k, []byte("12345"))
+	if got, err := k.Open(sealed, math.MaxInt64); err != nil || string(got) != "12345" {
+		t.Errorf("MaxInt64: got %q, %v", got, err)
+	}
+	if got, err := k.Open(sealed, -1); !errors.Is(err, errNegativeLimit) || got != nil {
+		t.Errorf("-1: got %q, %v", got, err)
+	}
+}
+
+func TestZeroKey_RevealPanics(t *testing.T) {
+	defer func() {
+		const want = "syncformat: Reveal called on a zero Key"
+		if got := recover(); got != want {
+			t.Errorf("recover() = %v, want %q", got, want)
+		}
+	}()
+	text := (Key{}).Reveal()
+	t.Errorf("Reveal = %q, want a panic", text)
 }
 
 func TestEntryName_StableAndSeparated(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"unicode"
 
@@ -47,6 +48,8 @@ var (
 
 	// errNoKey: a zero Key, which only a programming mistake can produce.
 	errNoKey = errors.New("no recovery key")
+	// errNegativeLimit: also only a programming mistake.
+	errNegativeLimit = errors.New("the size limit is negative")
 )
 
 // Key is the recovery key. Only Reveal returns its text, so that a log line or
@@ -99,7 +102,13 @@ func newKey(identity *age.HybridIdentity) (Key, error) {
 }
 
 // Reveal returns the text of the key, "AGE-SECRET-KEY-PQ-1…".
-func (k Key) Reveal() string { return k.secret.identity.String() }
+func (k Key) Reveal() string {
+	// No error result: a stop is better than a user who writes down no key.
+	if k.secret == nil {
+		panic("syncformat: Reveal called on a zero Key")
+	}
+	return k.secret.identity.String()
+}
 
 // String hides the key from %v and %s.
 func (k Key) String() string { return redacted }
@@ -153,7 +162,10 @@ func (k Key) Open(sealed []byte, max int64) ([]byte, error) {
 	if k.secret == nil {
 		return nil, errNoKey
 	}
-	packed, err := age.Decrypt(bytes.NewReader(sealed), k.secret.identity)
+	if max < 0 {
+		return nil, errNegativeLimit
+	}
+	decrypted, err := age.Decrypt(bytes.NewReader(sealed), k.secret.identity)
 	if err != nil {
 		var noMatch *age.NoIdentityMatchError
 		if errors.As(err, &noMatch) {
@@ -161,7 +173,17 @@ func (k Key) Open(sealed []byte, max int64) ([]byte, error) {
 		}
 		return nil, ErrDamaged
 	}
-	unpacker, err := zstd.NewReader(packed,
+	// All of it before any unpacking. age reports a cut piece as an unexpected
+	// end, and zstd takes that for an ordinary end when it comes where a frame
+	// would start: the caller would get part of the data, or none, as success.
+	packed, err := io.ReadAll(decrypted)
+	// Seal writes a frame even for empty input, so nothing at all is damage.
+	if err != nil || len(packed) == 0 {
+		return nil, ErrDamaged
+	}
+	// Not a bytes.Buffer: for a small one the decoder unpacks everything at
+	// once, before the limit below applies.
+	unpacker, err := zstd.NewReader(bytes.NewReader(packed),
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxWindow(maxWindow))
 	if err != nil {
@@ -170,7 +192,11 @@ func (k Key) Open(sealed []byte, max int64) ([]byte, error) {
 	defer unpacker.Close()
 
 	// One byte past the limit tells "exactly max" from "more than max".
-	plain, err := io.ReadAll(io.LimitReader(unpacker, max+1))
+	limit := max
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	plain, err := io.ReadAll(io.LimitReader(unpacker, limit))
 	if err != nil {
 		return nil, ErrDamaged
 	}

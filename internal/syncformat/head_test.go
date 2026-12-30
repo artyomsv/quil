@@ -13,10 +13,18 @@ import (
 )
 
 var (
-	testEntry = strings.Repeat("ab", 32)
 	testHash  = strings.Repeat("0f", 32)
 	testPiece = strings.Repeat("c1", 16)
 )
+
+// entryOf is the entry name of the session of validHead.
+func entryOf(k Key) string { return k.EntryName("TEST-agent", "TEST-session") }
+
+// ownPieces renames the pieces, so that a version shares none with another.
+func ownPieces(v Version, first, second string) Version {
+	v.Pieces[0].Name, v.Pieces[1].Name = strings.Repeat(first, 16), strings.Repeat(second, 16)
+	return v
+}
 
 // validVersion has its ranges out of offset order, one empty file and one side
 // file, so that each bad case can change one thing.
@@ -40,24 +48,25 @@ func validVersion() *Version {
 	}
 }
 
-func validHead() Head {
-	older := *validVersion()
+func validHead(k Key) Head {
+	older := ownPieces(*validVersion(), "a5", "b6")
 	older.Reason = "conflict"
+	pending := ownPieces(*validVersion(), "e3", "f4")
 	return Head{
 		Version:   HeadVersion,
-		Entry:     testEntry,
+		Entry:     entryOf(k),
 		Agent:     "TEST-agent",
 		SessionID: "TEST-session",
 		Rel:       "TEST-project/TEST-session.jsonl",
 		Current:   validVersion(),
-		Pending:   validVersion(),
+		Pending:   &pending,
 		Older:     []Version{older},
-		Retired:   []Retired{{Name: testPiece, At: time.Unix(0, 0).UTC()}},
+		Retired:   []Retired{{Name: strings.Repeat("77", 16), At: time.Unix(0, 0).UTC()}},
 	}
 }
 
-func deletedHead() Head {
-	return Head{Version: HeadVersion, Entry: testEntry, Deleted: true}
+func deletedHead(k Key) Head {
+	return Head{Version: HeadVersion, Entry: entryOf(k), Agent: "TEST-agent", SessionID: "TEST-session", Deleted: true}
 }
 
 // sealRaw stores v without the checks of EncodeHead, as a hostile or faulty
@@ -73,7 +82,7 @@ func sealRaw(t *testing.T, k Key, v any) []byte {
 
 func TestHead_RoundTrip(t *testing.T) {
 	k := newTestKey(t)
-	full := validHead()
+	full := validHead(k)
 	full.AgentVersion, full.Title, full.LastPrompt = "TEST-1", "CANARY-title\x1b[31m", "CANARY-prompt"
 	full.PaneName, full.TabName, full.Note = "TEST-pane", "TEST-tab", "CANARY-note"
 	full.CWD, full.OS, full.Branch, full.Repo = "/TEST", "TEST-os", "TEST-branch", "host:a/b.git"
@@ -81,13 +90,13 @@ func TestHead_RoundTrip(t *testing.T) {
 	full.Owner, full.PreviousOwner = &PC{ID: "TEST-1", Name: "TEST-pc"}, &PC{ID: "TEST-2", Name: "TEST-old"}
 	full.Seq, full.WriteID, full.Written = 7, "TEST-write", time.Unix(0, 0).UTC()
 
-	for name, h := range map[string]Head{"full": full, "deleted": deletedHead()} {
+	for name, h := range map[string]Head{"full": full, "deleted": deletedHead(k)} {
 		t.Run(name, func(t *testing.T) {
 			sealed, err := EncodeHead(k, h)
 			if err != nil {
 				t.Fatalf("EncodeHead: %v", err)
 			}
-			got, err := DecodeHead(k, testEntry, sealed)
+			got, err := DecodeHead(k, entryOf(k), sealed)
 			if err != nil {
 				t.Fatalf("DecodeHead: %v", err)
 			}
@@ -100,7 +109,7 @@ func TestHead_RoundTrip(t *testing.T) {
 
 // The stored names are part of the format: a rename loses data of older heads.
 func TestHead_JSONNames(t *testing.T) {
-	h := validHead()
+	h := validHead(newTestKey(t))
 	h.AgentVersion, h.LastPrompt, h.PaneName, h.TabName = "x", "x", "x", "x"
 	h.PreviousOwner = &PC{}
 	plain, err := json.Marshal(h)
@@ -120,7 +129,7 @@ func TestHead_JSONNames(t *testing.T) {
 
 func TestDecodeHead_WrongEntry(t *testing.T) {
 	k := newTestKey(t)
-	sealed, err := EncodeHead(k, validHead())
+	sealed, err := EncodeHead(k, validHead(k))
 	if err != nil {
 		t.Fatalf("EncodeHead: %v", err)
 	}
@@ -133,10 +142,10 @@ func TestDecodeHead_Newer(t *testing.T) {
 	k := newTestKey(t)
 	// A field with another type, as a newer format can have.
 	sealed := sealRaw(t, k, map[string]any{"version": 2, "entry": 5})
-	if _, err := DecodeHead(k, testEntry, sealed); !errors.Is(err, ErrNewerFormat) {
+	if _, err := DecodeHead(k, entryOf(k), sealed); !errors.Is(err, ErrNewerFormat) {
 		t.Errorf("DecodeHead: got %v, want ErrNewerFormat", err)
 	}
-	h := validHead()
+	h := validHead(k)
 	h.Version = 2
 	if _, err := EncodeHead(k, h); !errors.Is(err, ErrNewerFormat) {
 		t.Errorf("EncodeHead: got %v, want ErrNewerFormat", err)
@@ -146,9 +155,10 @@ func TestDecodeHead_Newer(t *testing.T) {
 func TestDecodeHead_UnknownField(t *testing.T) {
 	k := newTestKey(t)
 	sealed := sealRaw(t, k, map[string]any{
-		"version": 1, "entry": testEntry, "deleted": true, "test_later_field": 1,
+		"version": 1, "entry": entryOf(k), "agent": "TEST-agent", "session_id": "TEST-session",
+		"deleted": true, "test_later_field": 1,
 	})
-	if _, err := DecodeHead(k, testEntry, sealed); err != nil {
+	if _, err := DecodeHead(k, entryOf(k), sealed); err != nil {
 		t.Fatalf("DecodeHead: %v", err)
 	}
 }
@@ -159,9 +169,9 @@ func TestDecodeHead_NotJSON(t *testing.T) {
 		"",
 		"CANARY",
 		// Valid but for the type of one field.
-		`{"version":1,"deleted":true,"entry":"` + testEntry + `","seq":"x"}`,
+		`{"version":1,"deleted":true,"agent":"TEST-agent","session_id":"TEST-session","entry":"` + entryOf(k) + `","seq":"x"}`,
 	} {
-		if _, err := DecodeHead(k, testEntry, seal(t, k, []byte(plain))); !errors.Is(err, ErrDamaged) {
+		if _, err := DecodeHead(k, entryOf(k), seal(t, k, []byte(plain))); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%q: got %v, want ErrDamaged", plain, err)
 		}
 	}
@@ -170,8 +180,8 @@ func TestDecodeHead_NotJSON(t *testing.T) {
 func TestDecodeHead_RefusesBadContent(t *testing.T) {
 	k := newTestKey(t)
 	// The cases below start from these, so they must pass.
-	for _, h := range []Head{validHead(), deletedHead()} {
-		if _, err := DecodeHead(k, testEntry, sealRaw(t, k, h)); err != nil {
+	for _, h := range []Head{validHead(k), deletedHead(k)} {
+		if _, err := DecodeHead(k, entryOf(k), sealRaw(t, k, h)); err != nil {
 			t.Fatalf("the valid head is refused: %v", err)
 		}
 	}
@@ -183,8 +193,6 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 	}
 	cases := map[string]change{
 		"format version 0": func(h *Head) { h.Version = 0 },
-		"short entry":      func(h *Head) { h.Entry = "ab" },
-		"upper-case entry": func(h *Head) { h.Entry = strings.ToUpper(testEntry) },
 
 		"name up":               name("../x"),
 		"name absolute":         name("/x"),
@@ -193,7 +201,7 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"name colon":            name("a:b"),
 		"name NUL byte":         name("a\x00b"),
 		"name control":          name("a\nb"),
-		"name star":             name("a*b"),
+		"name delete character": name("a\x7fb"),
 		"name device":           name("CON"),
 		"name device extension": name("a/NUL.txt"),
 		"name device space":     name("aux .txt"),
@@ -218,11 +226,11 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"piece name short":      func(h *Head) { h.Current.Pieces[0].Name = "c1" },
 		"piece name path":       func(h *Head) { h.Current.Pieces[0].Name = "../" + testPiece[3:] },
 		"retired name path":     func(h *Head) { h.Retired[0].Name = "../" + testPiece[3:] },
-		"deleted retired path":  func(h *Head) { *h = deletedHead(); h.Retired = []Retired{{Name: "../x"}} },
-		"deleted bad rel":       func(h *Head) { *h = deletedHead(); h.Rel = "../x" },
-		"deleted with current":  func(h *Head) { *h = deletedHead(); h.Current = validVersion() },
-		"deleted with pending":  func(h *Head) { *h = deletedHead(); h.Pending = validVersion() },
-		"deleted with older":    func(h *Head) { *h = deletedHead(); h.Older = []Version{*validVersion()} },
+		"deleted retired path":  func(h *Head) { *h = deletedHead(k); h.Retired = []Retired{{Name: "../x"}} },
+		"deleted bad rel":       func(h *Head) { *h = deletedHead(k); h.Rel = "../x" },
+		"deleted with current":  func(h *Head) { *h = deletedHead(k); h.Current = validVersion() },
+		"deleted with pending":  func(h *Head) { *h = deletedHead(k); h.Pending = validVersion() },
+		"deleted with older":    func(h *Head) { *h = deletedHead(k); h.Older = []Version{*validVersion()} },
 		"piece size too large":  func(h *Head) { h.Current.Pieces[0].Size = 9 },
 		"piece size too small":  func(h *Head) { h.Current.Pieces[0].Size = 7 },
 		"file index negative":   func(h *Head) { h.Current.Pieces[0].Ranges[0].File = -1 },
@@ -244,6 +252,42 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"gap in older":        func(h *Head) { h.Older[0].Pieces = h.Older[0].Pieces[:1] },
 		"file without ranges": func(h *Head) { h.Current.Files[1].Size = 1 },
 
+		"file is also a folder": name("session/subagents"),
+		"folder in other case":  name("SESSION/Subagents"),
+		// "subagents.txt" sorts between the two as plain text.
+		"folder with a name between": func(h *Head) {
+			h.Current.Files[1].Name = "session/subagents"
+			h.Current.Files = append(h.Current.Files, File{Name: "session/subagents.txt", SHA256: testHash})
+		},
+		"piece twice in one version": func(h *Head) {
+			empty := Piece{Name: testPiece[:30] + "00", SHA256: testHash}
+			h.Current.Pieces = append(h.Current.Pieces, empty, empty)
+		},
+		"shared piece with other hash": func(h *Head) {
+			p := &h.Older[0].Pieces[0]
+			p.Name, p.SHA256 = h.Current.Pieces[0].Name, strings.Repeat("1e", 32)
+		},
+		// Older piece 1 holds 6 bytes, current piece 0 holds 8.
+		"shared piece with other size": func(h *Head) { h.Older[0].Pieces[1].Name = h.Current.Pieces[0].Name },
+		"retired piece in current":     func(h *Head) { h.Retired[0].Name = h.Current.Pieces[0].Name },
+		"retired piece in pending":     func(h *Head) { h.Retired[0].Name = h.Pending.Pieces[0].Name },
+		"retired piece in older":       func(h *Head) { h.Retired[0].Name = h.Older[0].Pieces[0].Name },
+		"retired twice":                func(h *Head) { h.Retired = append(h.Retired, h.Retired[0]) },
+		"deleted retired twice": func(h *Head) {
+			*h = deletedHead(k)
+			h.Retired = []Retired{{Name: testPiece}, {Name: testPiece}}
+		},
+		"agent empty":      func(h *Head) { h.Agent, h.Entry = "", k.EntryName("", h.SessionID) },
+		"session id empty": func(h *Head) { h.SessionID, h.Entry = "", k.EntryName(h.Agent, "") },
+		"deleted agent empty": func(h *Head) {
+			*h = deletedHead(k)
+			h.Agent, h.Entry = "", k.EntryName("", h.SessionID)
+		},
+		"deleted session id empty": func(h *Head) {
+			*h = deletedHead(k)
+			h.SessionID, h.Entry = "", k.EntryName(h.Agent, "")
+		},
+
 		// Pending may have gaps, so only the check named can refuse these.
 		"overlap in pending": func(h *Head) {
 			h.Pending.Pieces[1].Ranges[0].Length, h.Pending.Pieces[1].Size = 7, 7
@@ -260,7 +304,7 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"file size huge":     func(h *Head) { h.Pending.Files[1].Size = 1<<40 + 1 },
 		"piece size huge": func(h *Head) {
 			h.Pending.Files[0].Size, h.Pending.Files[2].Size = 1<<40, 1<<40
-			h.Pending.Pieces = []Piece{{Name: testPiece, SHA256: testHash, Size: 2 << 40, Ranges: []Range{
+			h.Pending.Pieces = []Piece{{Name: testPiece[:30] + "00", SHA256: testHash, Size: 2 << 40, Ranges: []Range{
 				{File: 0, Length: 1 << 40},
 				{File: 2, Length: 1 << 40},
 			}}}
@@ -268,7 +312,7 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 	}
 	for label, apply := range cases {
 		t.Run(label, func(t *testing.T) {
-			h := validHead()
+			h := validHead(k)
 			apply(&h)
 			// Under its own name, so that a changed entry is not ErrWrongEntry.
 			if _, err := DecodeHead(k, h.Entry, sealRaw(t, k, h)); !errors.Is(err, ErrDamaged) {
@@ -289,36 +333,99 @@ func TestEncodeHead_Accepts(t *testing.T) {
 		"names like devices": func(h *Head) {
 			h.Current.Files[1].Name = "session/console.nul/COM10/com/.hidden"
 		},
-		"largest size": func(h *Head) { h.Pending.Files[1].Size = 1 << 40 },
+		"largest size":                     func(h *Head) { h.Pending.Files[1].Size = 1 << 40 },
+		"a name that starts like a folder": func(h *Head) { h.Current.Files[1].Name = "session/sub" },
+		"a piece shared by two versions": func(h *Head) {
+			h.Older[0].Pieces[0].Name = h.Current.Pieces[0].Name
+		},
 	}
 	for label, apply := range cases {
 		t.Run(label, func(t *testing.T) {
-			h := validHead()
+			h := validHead(k)
 			apply(&h)
 			sealed, err := EncodeHead(k, h)
 			if err != nil {
 				t.Fatalf("EncodeHead: %v", err)
 			}
-			if _, err := DecodeHead(k, testEntry, sealed); err != nil {
+			if _, err := DecodeHead(k, entryOf(k), sealed); err != nil {
 				t.Fatalf("DecodeHead: %v", err)
 			}
 		})
 	}
 }
 
+// The entry name of a head must be the one of the session inside it.
+func TestHead_EntryOfAnotherSession(t *testing.T) {
+	k := newTestKey(t)
+	for label, apply := range map[string]func(h *Head){
+		"other agent":      func(h *Head) { h.Agent = "TEST-other" },
+		"other session":    func(h *Head) { h.SessionID = "TEST-other" },
+		"short entry":      func(h *Head) { h.Entry = "ab" },
+		"upper-case entry": func(h *Head) { h.Entry = strings.ToUpper(h.Entry) },
+	} {
+		t.Run(label, func(t *testing.T) {
+			h := validHead(k)
+			apply(&h)
+			// Under its own name, so that only the session inside disagrees.
+			if _, err := DecodeHead(k, h.Entry, sealRaw(t, k, h)); !errors.Is(err, ErrWrongEntry) {
+				t.Errorf("DecodeHead: got %v, want ErrWrongEntry", err)
+			}
+			if _, err := EncodeHead(k, h); !errors.Is(err, ErrWrongEntry) {
+				t.Errorf("EncodeHead: got %v, want ErrWrongEntry", err)
+			}
+		})
+	}
+}
+
+// Characters that Windows cannot write, but that lead nowhere.
+func TestHead_RoundTripLinuxNames(t *testing.T) {
+	k := newTestKey(t)
+	h := validHead(k)
+	h.Current.Files[1].Name = `session/a<b>c"d|e?f*g`
+	h.Rel = `TEST<>"|?*/TEST.jsonl`
+	sealed, err := EncodeHead(k, h)
+	if err != nil {
+		t.Fatalf("EncodeHead: %v", err)
+	}
+	got, err := DecodeHead(k, entryOf(k), sealed)
+	if err != nil {
+		t.Fatalf("DecodeHead: %v", err)
+	}
+	if !reflect.DeepEqual(got, h) {
+		t.Errorf("got %+v, want %+v", got, h)
+	}
+}
+
+func TestEncodeHead_RefusesSessionNotUTF8(t *testing.T) {
+	k := newTestKey(t)
+	for label, apply := range map[string]func(h *Head){
+		"agent":      func(h *Head) { h.Agent = "CANARY-\xff" },
+		"session id": func(h *Head) { h.SessionID = "CANARY-\xff" },
+	} {
+		h := validHead(k)
+		apply(&h)
+		h.Entry = k.EntryName(h.Agent, h.SessionID)
+		if _, err := EncodeHead(k, h); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: got %v, want ErrDamaged", label, err)
+		}
+	}
+}
+
 // JSON replaces such bytes, so only EncodeHead can see them.
 func TestEncodeHead_RefusesNameNotUTF8(t *testing.T) {
-	h := validHead()
+	k := newTestKey(t)
+	h := validHead(k)
 	h.Current.Files[1].Name = "CANARY-\xff"
-	if _, err := EncodeHead(newTestKey(t), h); !errors.Is(err, ErrDamaged) {
+	if _, err := EncodeHead(k, h); !errors.Is(err, ErrDamaged) {
 		t.Fatalf("got %v, want ErrDamaged", err)
 	}
 }
 
 func TestEncodeHead_TooLarge(t *testing.T) {
-	h := validHead()
+	k := newTestKey(t)
+	h := validHead(k)
 	h.Note = strings.Repeat("x", 64<<20)
-	if _, err := EncodeHead(newTestKey(t), h); !errors.Is(err, ErrTooLarge) {
+	if _, err := EncodeHead(k, h); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("got %v, want ErrTooLarge", err)
 	}
 }

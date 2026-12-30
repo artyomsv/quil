@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -112,7 +113,11 @@ type Head struct {
 // EncodeHead seals h. It refuses what DecodeHead would refuse, so that no head
 // is stored that cannot be read again.
 func EncodeHead(k Key, h Head) ([]byte, error) {
-	if err := checkHead(h); err != nil {
+	// EntryName stops the program on a zero Key.
+	if k.secret == nil {
+		return nil, errNoKey
+	}
+	if err := checkHead(k, h); err != nil {
 		return nil, err
 	}
 	plain, err := json.Marshal(h)
@@ -151,7 +156,7 @@ func DecodeHead(k Key, entry string, sealed []byte) (Head, error) {
 	if h.Entry != entry {
 		return Head{}, ErrWrongEntry
 	}
-	if err := checkHead(h); err != nil {
+	if err := checkHead(k, h); err != nil {
 		return Head{}, err
 	}
 	return h, nil
@@ -161,14 +166,21 @@ func damaged(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrDamaged}, args...)...)
 }
 
-func checkHead(h Head) error {
+func checkHead(k Key, h Head) error {
 	switch {
 	case h.Version > HeadVersion:
 		return ErrNewerFormat
 	case h.Version != HeadVersion:
 		return damaged("format version %d", h.Version)
-	case !isHex(h.Entry, 64):
-		return damaged("entry name %q", h.Entry)
+	// JSON would change bytes that are not UTF-8, and the head would then not
+	// match its entry name.
+	case h.Agent == "" || !utf8.ValidString(h.Agent):
+		return damaged("agent %q", h.Agent)
+	case h.SessionID == "" || !utf8.ValidString(h.SessionID):
+		return damaged("session id %q", h.SessionID)
+	// A head moved to another name, or one that claims another session.
+	case h.Entry != k.EntryName(h.Agent, h.SessionID):
+		return ErrWrongEntry
 	}
 	if h.Rel != "" || !h.Deleted {
 		if !validName(h.Rel) {
@@ -178,25 +190,34 @@ func checkHead(h Head) error {
 	if h.Deleted && (h.Current != nil || h.Pending != nil || len(h.Older) > 0) {
 		return damaged("a deleted session has content")
 	}
+	used := map[string]Piece{} // every piece of every version, by name
 	if h.Current != nil {
-		if err := checkVersion(*h.Current, true); err != nil {
+		if err := checkVersion(*h.Current, true, used); err != nil {
 			return err
 		}
 	}
 	if h.Pending != nil {
-		if err := checkVersion(*h.Pending, false); err != nil {
+		if err := checkVersion(*h.Pending, false, used); err != nil {
 			return err
 		}
 	}
 	for _, v := range h.Older {
-		if err := checkVersion(v, true); err != nil {
+		if err := checkVersion(v, true, used); err != nil {
 			return err
 		}
 	}
+	retired := make(map[string]bool, len(h.Retired))
 	for _, r := range h.Retired {
 		// The name becomes part of the name of an object that is deleted.
 		if !isHex(r.Name, 32) {
 			return damaged("retired piece name %q", r.Name)
+		}
+		if retired[r.Name] {
+			return damaged("piece %q is retired twice", r.Name)
+		}
+		retired[r.Name] = true
+		if _, ok := used[r.Name]; ok {
+			return damaged("piece %q is retired and still used", r.Name)
 		}
 	}
 	return nil
@@ -204,22 +225,20 @@ func checkHead(h Head) error {
 
 // checkVersion checks one version. In a complete one the ranges cover every
 // file exactly once; an unfinished upload can still have gaps.
-func checkVersion(v Version, complete bool) error {
+// used collects the pieces of the versions checked so far.
+func checkVersion(v Version, complete bool, used map[string]Piece) error {
 	if v.Reason != "" && v.Reason != "rewritten" && v.Reason != "conflict" {
 		return damaged("version reason %q", v.Reason)
 	}
-	seen := make(map[string]bool, len(v.Files))
+	keys := make([]string, 0, len(v.Files))
 	for _, f := range v.Files {
 		if !validName(f.Name) {
 			return damaged("file name %q", f.Name)
 		}
-		// Windows and macOS would write two names that differ only in case
-		// into one file.
-		folded := strings.ToLower(strings.ToUpper(f.Name))
-		if seen[folded] {
-			return damaged("file %q is named twice", f.Name)
-		}
-		seen[folded] = true
+		// Folded, because Windows and macOS ignore case. No name holds a zero
+		// byte, and as the separator it sorts a folder right after a file of
+		// the same name.
+		keys = append(keys, strings.ReplaceAll(strings.ToLower(strings.ToUpper(f.Name)), "/", "\x00"))
 		if f.Size < 0 || f.Size > maxFileBytes {
 			return damaged("size of file %q", f.Name)
 		}
@@ -228,7 +247,16 @@ func checkVersion(v Version, complete bool) error {
 		}
 	}
 
+	slices.Sort(keys)
+	for i := 1; i < len(keys); i++ {
+		rest, ok := strings.CutPrefix(keys[i], keys[i-1])
+		if ok && (rest == "" || rest[0] == 0) {
+			return damaged("%q is named twice, or is a file and a folder", strings.ReplaceAll(keys[i-1], "\x00", "/"))
+		}
+	}
+
 	var ranges []Range
+	inVersion := make(map[string]bool, len(v.Pieces))
 	for _, p := range v.Pieces {
 		if !isHex(p.Name, 32) {
 			return damaged("piece name %q", p.Name)
@@ -239,6 +267,15 @@ func checkVersion(v Version, complete bool) error {
 		if p.Size < 0 || p.Size > maxFileBytes {
 			return damaged("size of piece %q", p.Name)
 		}
+		if inVersion[p.Name] {
+			return damaged("piece %q is listed twice", p.Name)
+		}
+		inVersion[p.Name] = true
+		// Versions can share a piece: it is one stored object.
+		if first, ok := used[p.Name]; ok && (first.SHA256 != p.SHA256 || first.Size != p.Size) {
+			return damaged("piece %q differs between versions", p.Name)
+		}
+		used[p.Name] = p
 		var sum int64
 		for _, r := range p.Ranges {
 			if r.File < 0 || r.File >= len(v.Files) {
@@ -290,14 +327,16 @@ func isHex(s string, n int) bool {
 }
 
 // validName accepts a relative, slash-separated path that stays in its
-// directory and can be written on every system. The rules are the same on all
-// of them, so that a head from Linux cannot carry a name that breaks Windows.
+// directory on every system, so that a head from Linux cannot reach outside it
+// on Windows. The characters < > " | ? * are accepted: they lead nowhere else,
+// Windows only fails to create such a file, and to refuse them would stop every
+// save of a Linux session that has one.
 func validName(name string) bool {
 	// JSON would replace bytes that are not UTF-8, and so change the name.
 	if !utf8.ValidString(name) {
 		return false
 	}
-	if strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || strings.ContainsRune(`\:*?"<>|`, r) }) {
+	if strings.ContainsFunc(name, func(r rune) bool { return r == '\\' || r == ':' || unicode.IsControl(r) }) {
 		return false
 	}
 	for part := range strings.SplitSeq(name, "/") {

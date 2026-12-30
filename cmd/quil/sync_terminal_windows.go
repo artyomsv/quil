@@ -17,3 +17,8 @@ func hideSyncInput(fd uintptr) error {
 	mode |= windows.ENABLE_PROCESSED_INPUT
 	return windows.SetConsoleMode(windows.Handle(fd), mode)
 }
+
+// syncMarksPaste is false: a console program receives the marks of a paste only
+// in the console's sequence input mode, in which the arrow keys and Ctrl+V of
+// the old console also change. The quiet time after a line break does it here.
+func syncMarksPaste() bool { return false }

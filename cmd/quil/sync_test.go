@@ -87,10 +87,11 @@ func newSyncRig(t *testing.T) *syncRig {
 	syncRequestFn = r.request
 	syncIsTerminalFn = func(*os.File) bool { return true }
 	r.signals, r.exited = make(chan os.Signal, 1), make(chan int, 8)
-	prevSignals, prevGet, prevRestore, prevRaw, prevExit := syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn
+	prevSignals, prevGet, prevRestore, prevRaw, prevExit, prevMarks := syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn, syncMarksPasteFn
 	t.Cleanup(func() {
-		syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn = prevSignals, prevGet, prevRestore, prevRaw, prevExit
+		syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn, syncMarksPasteFn = prevSignals, prevGet, prevRestore, prevRaw, prevExit, prevMarks
 	})
+	syncMarksPasteFn = func() bool { return false }
 	exitFn = func(c int) { r.exited <- c }
 	syncSignalsFn = func() (<-chan os.Signal, func()) { return r.signals, func() {} }
 	saved := &term.State{}
@@ -340,7 +341,7 @@ func TestSyncSetup_InputEndsAfterKey(t *testing.T) {
 
 func TestSyncSetup_AlreadySetUpAsksFirst(t *testing.T) {
 	r := newSyncRig(t)
-	r.status = ipc.SyncStatusRespPayload{Enabled: true, SetUp: true, Bucket: "TEST-old-bucket"}
+	r.status = ipc.SyncStatusRespPayload{Enabled: true, SetUp: true, Endpoint: "https://old.test.invalid", Bucket: "TEST-old-bucket"}
 	r.lines = []string{"n"}
 
 	if code := r.run(); code != 0 {
@@ -469,73 +470,68 @@ func TestSyncFailureText(t *testing.T) {
 	}
 }
 
-func TestSyncSetup_WarningAsksFirst(t *testing.T) {
-	r := newSyncRig(t)
-	r.test.Warning = "CANARY not encrypted"
-	r.lines = append(r.lines, "n")
-
-	if code := r.run(); code != 0 {
-		t.Fatalf("exit %d: %s", code, r.errOut.String())
-	}
-	r.assertNoSetUp()
-	assertSays(t, r.out.String(), "Warning: CANARY not encrypted", "Continue?")
-	if syncShownKey.MatchString(r.out.String()) {
-		t.Fatal("showed a key before the user agreed to continue")
-	}
-
-	r = newSyncRig(t)
-	r.test.Warning = "CANARY not encrypted"
-	r.lines = append(r.lines, "y")
-	r.secrets = append(r.secrets, r.typedKeyEnd)
-	if code := r.run(); code != 0 || countSent(r.sent, ipc.MsgSyncSetupReq) != 1 {
-		t.Fatalf("\"y\" did not continue: exit %d, sent %v: %s", code, r.sent, r.errOut.String())
-	}
-}
-
-// A secret pasted with CR LF leaves the LF for the next prompt, here a question:
-// that empty line must not answer it.
-func TestSyncSetup_WarningAfterAPastedSecret(t *testing.T) {
+// The user decides about a connection without encryption before anything goes to
+// the storage, and before the keys are typed.
+func TestSyncSetup_PlainHTTPAsksFirst(t *testing.T) {
 	for _, c := range []struct {
-		name, answers string
-		goesOn        bool
-	}{
-		{"yes", "y\r\n", true},
-		{"yes after more empty lines", strings.Repeat("\n", 8) + "yes\n", true},
-		{"no", "n\n", false},
-		{"another word", "CANARY\ny\n", false},
-		{"end of the input", "", false},
-		{"ten empty answers", strings.Repeat("\n", 9) + "y\n", false},
-	} {
+		name, answer string
+		goesOn       bool
+	}{{"no", "n", false}, {"Enter", "", false}, {"yes", "y", true}} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newSyncRig(t)
-			r.test.Warning = "CANARY not encrypted"
-			r.test.KeyExists = true
-			in := strings.NewReader(syncTestAccess + "\r\n" + syncTestSecret + "\r\n" + c.answers)
-			typeLine := syncLineFn
-			syncLineFn = func() (string, error) {
-				if len(r.lines) > 0 {
-					return typeLine()
-				}
-				return readInputLine(in)
-			}
-			key := newTypedSyncKey(t)
-			syncSecretFn = func() (string, error) {
-				if slices.Contains(r.sent, ipc.MsgSyncTestReq) {
-					return key, nil
-				}
-				return readHiddenLine(in)
-			}
+			r.lines = append([]string{"http://127.0.0.1:9000/", c.answer}, r.lines[1:]...)
+			r.secrets = append(r.secrets, r.typedKeyEnd)
 
 			if code := r.run(); code != 0 {
 				t.Fatalf("exit %d: %s", code, r.errOut.String())
 			}
-			if sent := slices.Contains(r.sent, ipc.MsgSyncSetupReq); sent != c.goesOn {
-				t.Fatalf("went on: %v, want %v\n%s", sent, c.goesOn, r.out.String())
+			assertSays(t, r.out.String(), "Warning: the connection to the storage is not encrypted.\nContinue? [y/N]: ")
+			if c.goesOn {
+				if countSent(r.sent, ipc.MsgSyncSetupReq) != 1 {
+					t.Fatalf("\"y\" did not continue: sent %v", r.sent)
+				}
+				return
 			}
-			if !c.goesOn {
-				assertSays(t, r.out.String(), syncNotSaved)
+			if want := []string{ipc.MsgSyncStatusReq}; !slices.Equal(r.sent, want) {
+				t.Fatalf("sent %v, want %v", r.sent, want)
 			}
+			if len(r.secrets) != 3 {
+				t.Fatal("asked for a key before the user agreed")
+			}
+			assertSays(t, r.out.String(), syncNotSaved)
 		})
+	}
+}
+
+func TestSyncSetup_RefusesABadEndpointAtOnce(t *testing.T) {
+	for _, endpoint := range []string{"http://TEST-host.invalid", "TEST-host", ""} {
+		r := newSyncRig(t)
+		r.lines[0] = endpoint
+		if code := r.run(); code != 1 {
+			t.Fatalf("%q: exit %d, want 1", endpoint, code)
+		}
+		if countSent(r.sent, ipc.MsgSyncTestReq) != 0 || len(r.secrets) != 2 {
+			t.Errorf("%q: went on, sent %v", endpoint, r.sent)
+		}
+		assertSays(t, r.errOut.String(), "http", syncNotSaved)
+	}
+}
+
+// What the daemon could not clean up is told and changes nothing else.
+func TestSyncSetup_ShowsTheDaemonsWarnings(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		r := newSyncRig(t)
+		r.test.Warning = "CANARY\x1b[31m test"
+		r.setup.Warning = "CANARY\x1b[31m set-up"
+		want := 0
+		if failed {
+			r.setup.Error, want = "CANARY failure", 1
+		}
+		r.secrets = append(r.secrets, r.typedKeyEnd)
+		if code := r.run(); code != want {
+			t.Fatalf("exit %d, want %d: %s", code, want, r.errOut.String())
+		}
+		assertSays(t, r.out.String(), "Warning: CANARY[31m test.\n", "Warning: CANARY[31m set-up.\n")
 	}
 }
 
@@ -926,7 +922,7 @@ func TestSyncSetup_EmptyKeyAnswers(t *testing.T) {
 			}
 			if c.code != 0 {
 				r.assertNoSetUp()
-				assertSays(t, r.errOut.String(), "10 empty answers in a row")
+				assertSays(t, r.errOut.String(), "no usable answer in 10 tries")
 			}
 		})
 	}
@@ -964,24 +960,135 @@ func TestSyncSetup_StoredValuesFromAHandEditedConfig(t *testing.T) {
 	}
 }
 
-// A pasted "access\r\n" leaves the LF for the next prompt: it must not answer it.
+// Pasted with the line break of the copied text: each paste answers its own
+// prompt, and what is left of it does not answer the next one.
 func TestSyncSetup_PastedCRLF(t *testing.T) {
 	r := newSyncRig(t)
 	r.test.KeyExists = true
 	key := newTypedSyncKey(t)
-	in := strings.NewReader(syncTestAccess + "\r\n" + syncTestSecret + "\r\n" + key + "\r\n")
-	syncSecretFn = func() (string, error) { return readHiddenLine(in) }
+	in, terminal := io.Pipe()
+	t.Cleanup(func() { terminal.Close() })
+	hidden := &hiddenInput{r: in, quiet: 300 * time.Millisecond}
+	pastes := []string{syncTestAccess + "\r\n", syncTestSecret + "\r\n", key[:40] + "\r\n" + key[40:] + "\r\n"}
+	syncSecretFn = func() (string, error) {
+		if len(pastes) == 0 {
+			return "", errors.New("CANARY asked once more")
+		}
+		next := pastes[0]
+		pastes = pastes[1:]
+		go io.WriteString(terminal, next)
+		return hidden.readLine()
+	}
 
 	if code := r.run(); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.errOut.String())
 	}
 	got := r.setupReq
-	if got.AccessKey != syncTestAccess || got.SecretKey != syncTestSecret || got.RecoveryKey != key {
+	if got.AccessKey != syncTestAccess || got.SecretKey != syncTestSecret {
 		t.Fatalf("sent access %q, secret %q", got.AccessKey, got.SecretKey)
+	}
+	if strings.Join(strings.Fields(got.RecoveryKey), "") != key {
+		t.Fatal("the key of two lines was not sent whole")
 	}
 }
 
-func TestReadHiddenLine(t *testing.T) {
+// Both keys pasted at the first prompt: neither is used, and none of it answers
+// the second one.
+func TestSyncSetup_SeveralLinesAreNoStorageKey(t *testing.T) {
+	r := newSyncRig(t)
+	r.secrets = append([]func() (string, error){r.typed(syncTestAccess + "\n" + syncTestSecret)}, r.secrets...)
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+
+	if code := r.run(); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.errOut.String())
+	}
+	if got := r.setupReq; got.AccessKey != syncTestAccess || got.SecretKey != syncTestSecret {
+		t.Fatalf("sent access %q, secret %q", got.AccessKey, got.SecretKey)
+	}
+	assertSays(t, r.out.String(), "That was more than one line")
+}
+
+// A prompt is on the screen only while the echo is off.
+func TestSyncSetup_HiddenPromptsComeAfterTheEchoIsOff(t *testing.T) {
+	r := newSyncRig(t)
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	prompts := 0
+	out := writerFunc(func(p []byte) (int, error) {
+		if hidden := strings.Contains(string(p), "(input is hidden): "); hidden {
+			prompts++
+			if !r.raw.Load() {
+				t.Errorf("printed %q while the terminal echoes", p)
+			}
+		} else if r.raw.Load() && strings.Contains(string(p), "\n") {
+			t.Errorf("printed the line %q in raw mode", p)
+		}
+		return r.out.Write(p)
+	})
+	if code := runSyncSetupInterruptible(out, &r.errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.errOut.String())
+	}
+	if prompts != 3 {
+		t.Errorf("%d hidden prompts, want 3", prompts)
+	}
+
+	// Without a way to hide the input there is no prompt to answer.
+	r = newSyncRig(t)
+	r.rawErr = errors.New("CANARY no raw mode")
+	if r.run(); strings.Contains(r.out.String(), "Access key") {
+		t.Error("asked for a key with the echo on")
+	}
+}
+
+// The marks are turned off again on every path, or the shell gets them.
+func TestSyncSetup_PasteMarksEndWithTheAnswer(t *testing.T) {
+	for name, last := range map[string]func(*syncRig) func() (string, error){
+		"an answer": func(r *syncRig) func() (string, error) { return r.typedKeyEnd },
+		"a cancel": func(r *syncRig) func() (string, error) {
+			return func() (string, error) { return "", errNoEnter }
+		},
+		"a signal": func(r *syncRig) func() (string, error) {
+			return func() (string, error) { r.interrupt(); return "", errNoEnter }
+		},
+		"an error": func(*syncRig) func() (string, error) {
+			return func() (string, error) { return "", errors.New("CANARY read failed") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSyncRig(t)
+			syncMarksPasteFn = func() bool { return true }
+			r.secrets = append(r.secrets, last(r))
+			r.run()
+			out := r.out.String()
+			if on, off := strings.Count(out, syncPasteOn), strings.Count(out, syncPasteOff); on != 3 || off != 3 {
+				t.Errorf("turned on %d times and off %d times, want 3", on, off)
+			}
+			if strings.LastIndex(out, syncPasteOff) < strings.LastIndex(out, syncPasteOn) {
+				t.Error("the marks stay on")
+			}
+		})
+	}
+}
+
+// With no location to compare, the command does not claim that it is the same.
+func TestSyncSetup_UnknownOldLocation(t *testing.T) {
+	r := newSyncRig(t)
+	r.status = ipc.SyncStatusRespPayload{Enabled: true, Error: "CANARY no valid storage"}
+	r.lines = append([]string{"y"}, r.lines...)
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	if code := r.run(); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.errOut.String())
+	}
+	out := r.out.String()
+	assertSays(t, out, "Sync is on, but its stored keys cannot be used.\n",
+		"Quil cannot tell which storage location was set up before.\n"+
+			"If you now choose another one, keep the recovery key of the old location too:\n")
+	if strings.Contains(out, "(endpoint") || strings.Contains(out, "another storage location than before") {
+		t.Errorf("named a location it does not know:\n%s", out)
+	}
+}
+
+func TestHiddenInput(t *testing.T) {
+	accented := string(rune(0xE9))
 	for _, c := range []struct {
 		in, want string
 		err      error
@@ -990,18 +1097,72 @@ func TestReadHiddenLine(t *testing.T) {
 		{"CANARY\n", "CANARY", nil},
 		{"CANARX\x7fY\x08Y\r", "CANARY", nil},
 		{"typo\x15CANARY\r", "CANARY", nil},
-		{"\u00e9x\x7f\r", "\u00e9", nil},
+		{accented + "x\x7f\r", accented, nil},
 		// What was typed is not a value without Enter.
 		{"CANARY", "", errNoEnter},
 		{"CANARY\x03\r", "", errNoEnter},
 		{"CANARY\x04\r", "", errNoEnter},
 		{"CANARY\x1a\r", "", errNoEnter},
 		{"CANARY\x1c\r", "", errNoEnter},
+		// One paste is one answer.
+		{"CANARY\r\n", "CANARY", nil},
+		{"CANARY\r\nTEST\r\n", "CANARY\nTEST", nil},
+		{"CANARY\nTEST", "", errNoEnter},
+		{"CANARY\r\n\x03", "", errNoEnter},
+		// With the marks of a paste.
+		{"\x1b[200~CANARY\x1b[201~\r", "CANARY", nil},
+		{"\x1b[200~CANARY\r\nTEST\x1b[201~\r", "CANARY\nTEST", nil},
+		{"\x1b[200~CANARY\r\n\x1b[201~", "CANARY", nil},
+		{"\x1b[200~CANARY\x03", "", errNoEnter},
+		// Arrow keys, a function key and Escape alone.
+		{"CAN\x1b[A\x1b[1;5CARY\x1bOP\x1b\r", "CANARY", nil},
 	} {
-		got, err := readHiddenLine(strings.NewReader(c.in))
-		if got != c.want || !errors.Is(err, c.err) {
+		h := &hiddenInput{r: strings.NewReader(c.in), quiet: time.Minute}
+		if got, err := h.readLine(); got != c.want || !errors.Is(err, c.err) {
 			t.Errorf("%q: got %q, %v", c.in, got, err)
 		}
+	}
+}
+
+// One typed Enter is enough, and the read that waits then serves the next prompt.
+func TestHiddenInput_OneEnterEndsATypedAnswer(t *testing.T) {
+	in, terminal := io.Pipe()
+	defer terminal.Close()
+	h := &hiddenInput{r: in, quiet: 20 * time.Millisecond}
+	for _, want := range []string{"CANARY-A", "CANARY-B"} {
+		type answer struct {
+			text string
+			err  error
+		}
+		got := make(chan answer, 1)
+		go func() {
+			text, err := h.readLine()
+			got <- answer{text, err}
+		}()
+		io.WriteString(terminal, want+"\r")
+		select {
+		case a := <-got:
+			if a.text != want || a.err != nil {
+				t.Fatalf("got %q, %v; want %q", a.text, a.err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("one Enter did not end the answer")
+		}
+	}
+}
+
+// Inside a marked paste no pause ends the answer.
+func TestHiddenInput_AMarkedPasteHasNoTimeLimit(t *testing.T) {
+	in, terminal := io.Pipe()
+	defer terminal.Close()
+	h := &hiddenInput{r: in, quiet: time.Millisecond}
+	go func() {
+		io.WriteString(terminal, "\x1b[200~CANARY\r\n")
+		time.Sleep(100 * time.Millisecond)
+		io.WriteString(terminal, "TEST\x1b[201~\r")
+	}()
+	if got, err := h.readLine(); got != "CANARY\nTEST" || err != nil {
+		t.Fatalf("got %q, %v", got, err)
 	}
 }
 

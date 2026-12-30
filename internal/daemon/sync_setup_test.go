@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -559,6 +560,101 @@ func TestSyncTest_KeyLookupFailureIsNotNoKey(t *testing.T) {
 	}
 }
 
+// seedSyncHead stores a session that another PC saved.
+func seedSyncHead(t *testing.T, m *objstore.Memory) {
+	t.Helper()
+	if _, _, err := m.Put(context.Background(), "v1/heads/TEST-entry", []byte("TEST-head"), objstore.Cond{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Saved sessions without a key object: a new key would not open them.
+func TestSync_SessionsWithoutAKey(t *testing.T) {
+	r := newSyncRig(t)
+	s := syncStorageAt("a")
+	m := r.store(s.Endpoint)
+	seedSyncHead(t, m)
+
+	got := r.test(t, s)
+	if got.Code != ipc.SyncCodeKeyMissing || got.KeyExists || got.FailedStep != "" ||
+		got.Error != "this storage has saved sessions but no recovery key object; choose another prefix" {
+		t.Fatalf("test = %+v", got)
+	}
+	for _, create := range []bool{true, false} {
+		setup := r.setup(t, s, newSyncKey(t).Reveal(), create)
+		if setup.Code != ipc.SyncCodeKeyMissing || setup.Error == "" || setup.KeepKey {
+			t.Fatalf("setup, create %v = %+v", create, setup)
+		}
+		if storedSyncKey(t, m) != nil {
+			t.Fatal("a key was written over the sessions of another one")
+		}
+		wantNoSetup(t)
+	}
+
+	// With the key there, sessions are the normal case.
+	key := newSyncKey(t)
+	seedSyncKey(t, m, key)
+	if got := r.test(t, s); got.Error != "" || !got.KeyExists {
+		t.Fatalf("test with a key = %+v", got)
+	}
+	if got := r.setup(t, s, newSyncKey(t).Reveal(), true); got.Code != ipc.SyncCodeKeyExists {
+		t.Fatalf("setup with a new key = %+v", got)
+	}
+	if got := r.setup(t, s, key.Reveal(), false); got.Error != "" {
+		t.Fatalf("setup with the key = %+v", got)
+	}
+}
+
+// Not knowing whether there are sessions is not "no sessions".
+func TestSync_SessionListingFails(t *testing.T) {
+	r := newSyncRig(t)
+	s := syncStorageAt("a")
+	m := r.store(s.Endpoint)
+	m.Fault = func(op, name string) error {
+		if op == "list" && name == "v1/heads/" {
+			return objstore.ErrUnavailable
+		}
+		return nil
+	}
+	if got := r.test(t, s); got.Code != ipc.SyncCodeUnavailable || got.Error == "" || got.KeyExists {
+		t.Fatalf("test = %+v", got)
+	}
+	got := r.setup(t, s, newSyncKey(t).Reveal(), true)
+	if got.Code != ipc.SyncCodeUnavailable || got.KeepKey {
+		t.Fatalf("setup = %+v", got)
+	}
+	if storedSyncKey(t, m) != nil {
+		t.Fatal("a key was written")
+	}
+	wantNoSetup(t)
+}
+
+func TestSync_LogsTheCause(t *testing.T) {
+	var buf safeBuffer
+	t.Cleanup(logger.Save())
+	logger.Init("debug", &buf)
+	r := newSyncRig(t)
+	s := syncStorageAt("a")
+	r.store(s.Endpoint).Fault = func(op, _ string) error {
+		if op == "put" {
+			return objstore.ErrRegion
+		}
+		return nil
+	}
+	tested := r.test(t, s)
+	set := r.setup(t, s, newSyncKey(t).Reveal(), true)
+	if tested.Error == "" || set.Error == "" {
+		t.Fatalf("test = %+v, setup = %+v", tested, set)
+	}
+	for what, text := range map[string]string{"storage test": tested.Error, "set-up": set.Error} {
+		want := fmt.Sprintf("sync: %s failed: step \"write\", code \"region\": %q", what, text)
+		// The logger may quote the line once more.
+		if !strings.Contains(strings.ReplaceAll(buf.String(), `\`, ""), strings.ReplaceAll(want, `\`, "")) {
+			t.Errorf("the log has no %s:\n%s", want, buf.String())
+		}
+	}
+}
+
 func TestSyncTest_Codes(t *testing.T) {
 	r := newSyncRig(t)
 	for name, tc := range map[string]struct {
@@ -570,6 +666,8 @@ func TestSyncTest_Codes(t *testing.T) {
 		"denied":      {"put", objstore.ErrDenied, ipc.SyncCodeDenied, "write"},
 		"clock":       {"put", objstore.ErrClock, ipc.SyncCodeClock, "write"},
 		"bucket":      {"put", objstore.ErrNoBucket, ipc.SyncCodeNoBucket, "write"},
+		"region":      {"put", objstore.ErrRegion, ipc.SyncCodeRegion, "write"},
+		"not s3":      {"put", objstore.ErrNotFound, ipc.SyncCodeNotS3, "write"},
 		"unsupported": {"put", objstore.ErrUnsupported, ipc.SyncCodeUnsupported, "write"},
 		"unavailable": {"put", objstore.ErrUnavailable, ipc.SyncCodeUnavailable, "write"},
 		// An object written a moment before is not there.
@@ -792,7 +890,8 @@ func TestSyncRequests_NeverLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Both captures hold the requests, so their silence means something.
-	if !strings.Contains(buf.String(), "ipc recv: sync_setup_req") || !strings.Contains(string(audit), "sync_setup_req") {
+	if !strings.Contains(buf.String(), "ipc recv: sync_setup_req") || !strings.Contains(string(audit), "sync_setup_req") ||
+		!strings.Contains(buf.String(), "sync: set-up failed: ") {
 		t.Fatalf("the logs do not show the requests:\n%s\n%s", buf.String(), audit)
 	}
 	for where, text := range map[string]string{"quild.log": buf.String(), "audit.log": string(audit),

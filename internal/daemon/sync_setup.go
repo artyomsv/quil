@@ -35,6 +35,8 @@ const (
 
 	// syncKeyObject shows that the storage has a recovery key, and which.
 	syncKeyObject = "v1/key"
+	// syncHeads is where the saved sessions are, one object for each.
+	syncHeads = "v1/heads/"
 	// maxSyncKeyObject is far above the size of one sealed line.
 	maxSyncKeyObject = 64 << 10
 
@@ -81,6 +83,14 @@ func runSync[T any](d *Daemon, conn *ipc.Conn, id, respType string, refuse func(
 	}()
 }
 
+// logSyncFailure gives quild.log the cause of a failure. It takes no part of
+// the request: that holds the keys. text is the answer's Error, which holds none.
+func logSyncFailure(what, step, code, text string) {
+	if text != "" {
+		log.Printf("sync: %s failed: step %q, code %q: %q", what, step, code, text)
+	}
+}
+
 // The decode errors below are not repeated to the client: they can quote the
 // payload, which holds keys.
 const malformedSync = "malformed payload"
@@ -95,7 +105,9 @@ func (d *Daemon) handleSyncTestReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	runSync(d, conn, msg.ID, ipc.MsgSyncTestResp, refuse, func(ctx context.Context) ipc.SyncTestRespPayload {
-		return testSync(ctx, req)
+		resp := testSync(ctx, req)
+		logSyncFailure("storage test", resp.FailedStep, resp.Code, resp.Error)
+		return resp
 	})
 }
 
@@ -116,7 +128,9 @@ func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	runSync(d, conn, msg.ID, ipc.MsgSyncSetupResp, refuse, func(ctx context.Context) ipc.SyncSetupRespPayload {
-		return setUpSync(ctx, req, &keepKey, refuse)
+		resp := setUpSync(ctx, req, &keepKey, refuse)
+		logSyncFailure("set-up", resp.FailedStep, resp.Code, resp.Error)
+		return resp
 	})
 }
 
@@ -263,17 +277,58 @@ func syncCode(err error) string {
 		{objstore.ErrDenied, ipc.SyncCodeDenied},
 		{objstore.ErrClock, ipc.SyncCodeClock},
 		{objstore.ErrNoBucket, ipc.SyncCodeNoBucket},
+		{objstore.ErrRegion, ipc.SyncCodeRegion},
+		{objstore.ErrNotS3, ipc.SyncCodeNotS3},
 		{objstore.ErrUnsupported, ipc.SyncCodeUnsupported},
 		{objstore.ErrUnavailable, ipc.SyncCodeUnavailable},
 		{context.DeadlineExceeded, ipc.SyncCodeUnavailable},
 		{context.Canceled, ipc.SyncCodeUnavailable},
 		{syncformat.ErrWrongKey, ipc.SyncCodeWrongKey},
+		{errSyncKeyMissing, ipc.SyncCodeKeyMissing},
 	} {
 		if errors.Is(err, c.err) {
 			return c.code
 		}
 	}
 	return ""
+}
+
+var (
+	errSyncKeyMissing = errors.New("this storage has saved sessions but no recovery key object; choose another prefix")
+	// errSyncHeadFound ends a listing at its first name.
+	errSyncHeadFound = errors.New("a saved session was found")
+)
+
+// checkSyncKeyNotLost runs before anything says that the storage has no key, or
+// makes one: a new key does not open the sessions that are there. The sessions
+// are looked for before the key: another PC's set-up, running now, writes its
+// key before any session, so sessions seen here and then no key means a loss.
+func checkSyncKeyNotLost(ctx context.Context, store objstore.Store) error {
+	err := store.List(ctx, syncHeads, func(objstore.Object) error { return errSyncHeadFound })
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, errSyncHeadFound) {
+		return fmt.Errorf("look for saved sessions on the storage: %w", err)
+	}
+	exists, err := hasSyncKey(ctx, store)
+	if err == nil && !exists {
+		return errSyncKeyMissing
+	}
+	return err
+}
+
+// hasSyncKey reports whether the storage has a recovery key. Only "not found" is
+// a no: a wrong one would lead the user to make a second key.
+func hasSyncKey(ctx context.Context, store objstore.Store) (bool, error) {
+	_, _, err := store.Get(ctx, syncKeyObject, maxSyncKeyObject)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, objstore.ErrNotFound):
+		return false, nil
+	}
+	return false, fmt.Errorf("look for a recovery key on the storage: %w", err)
 }
 
 func testSync(ctx context.Context, req ipc.SyncTestReqPayload) ipc.SyncTestRespPayload {
@@ -284,17 +339,10 @@ func testSync(ctx context.Context, req ipc.SyncTestReqPayload) ipc.SyncTestRespP
 	resp := ipc.SyncTestRespPayload{Warning: target.warning}
 	store, step, err := probeStorage(ctx, target.config)
 	if err == nil {
-		// Only "not found" means no key: a wrong "no" would lead the user to
-		// make a second one.
-		_, _, err = store.Get(ctx, syncKeyObject, maxSyncKeyObject)
-		switch {
-		case err == nil:
-			resp.KeyExists = true
-		case errors.Is(err, objstore.ErrNotFound):
-			err = nil
-		default:
-			err = fmt.Errorf("look for a recovery key on the storage: %w", err)
-		}
+		err = checkSyncKeyNotLost(ctx, store)
+	}
+	if err == nil {
+		resp.KeyExists, err = hasSyncKey(ctx, store)
 	}
 	if err != nil {
 		resp.FailedStep, resp.Code, resp.Error = step, syncCode(err), err.Error()
@@ -382,6 +430,10 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
 		resp := fail(syncCode(err), err)
 		resp.FailedStep = step
 		return resp
+	}
+	// Again, because the storage can have changed since its test.
+	if err := checkSyncKeyNotLost(ctx, store); err != nil {
+		return fail(syncCode(err), err)
 	}
 	if req.CreateKey {
 		*keepKey = true // unknown while the write runs

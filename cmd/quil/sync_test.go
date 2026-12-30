@@ -393,24 +393,51 @@ func TestSyncSetup_RedirectedOutputRefused(t *testing.T) {
 
 func TestSyncSetup_ClockMessage(t *testing.T) {
 	r := newSyncRig(t)
-	r.test = ipc.SyncTestRespPayload{FailedStep: "write", Code: ipc.SyncCodeClock, Error: "CANARY daemon text"}
+	r.test = ipc.SyncTestRespPayload{FailedStep: "write", Code: ipc.SyncCodeClock, Error: "CANARY\x1b[31m daemon\ntext"}
 
 	if code := r.run(); code != 1 {
 		t.Fatalf("exit %d, want 1", code)
 	}
 	r.assertNoSetUp()
-	got := r.errOut.String()
-	assertSays(t, got, "This storage cannot be used: write\n", "Correct the clock of this PC")
-	if strings.Contains(got, "CANARY daemon text") {
-		t.Errorf("printed the daemon's text although the code says what to do:\n%s", got)
+	assertSays(t, r.errOut.String(), "This storage cannot be used: write\n",
+		"Correct the clock of this PC and try again.\nDetails: CANARY[31m daemontext\n"+syncNotSaved+"\n")
+}
+
+// The cause is shown after a failed set-up too.
+func TestSyncSetup_FailureDetails(t *testing.T) {
+	r := newSyncRig(t)
+	r.setup = ipc.SyncSetupRespPayload{FailedStep: "write", Code: ipc.SyncCodeRegion, Error: "CANARY daemon text"}
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+
+	if code := r.run(); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
 	}
+	assertSays(t, r.errOut.String(), "Check the region", "\nDetails: CANARY daemon text\nSync was not set up.\n")
+}
+
+// A new key would not open the sessions that are there.
+func TestSyncSetup_NoNewKeyOverSavedSessions(t *testing.T) {
+	r := newSyncRig(t)
+	r.test = ipc.SyncTestRespPayload{Code: ipc.SyncCodeKeyMissing, Error: "CANARY daemon text"}
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+
+	if code := r.run(); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	r.assertNoSetUp()
+	if out := r.out.String(); syncShownKey.MatchString(out) || strings.Contains(out, "Recovery key") {
+		t.Fatalf("offered or asked for a key:\n%s", out)
+	}
+	assertSays(t, r.errOut.String(), "choose another prefix", syncNotSaved)
 }
 
 func TestSyncFailureText(t *testing.T) {
 	for _, c := range []struct{ code, step, want string }{
 		{ipc.SyncCodeDenied, "", "Check the access key"},
 		{ipc.SyncCodeNoBucket, "", "bucket does not exist"},
-		{ipc.SyncCodeUnsuitable, "", "overwriting each other. Use another provider"},
+		{ipc.SyncCodeRegion, "", "Check the region"},
+		{ipc.SyncCodeNotS3, "", "Check the endpoint"},
+		{ipc.SyncCodeKeyMissing, "", "choose another prefix"},
 		{ipc.SyncCodeUnsupported, "write", "wrong access key"},
 		{ipc.SyncCodeUnavailable, "", "try again"},
 		{ipc.SyncCodeWrongKey, "", "not the recovery key of this storage"},
@@ -418,8 +445,23 @@ func TestSyncFailureText(t *testing.T) {
 		{ipc.SyncCodeBusy, "", "Another sync"},
 		{"", "", "CANARY daemon text"},
 	} {
-		if got := syncFailureText(c.code, c.step, "CANARY daemon text"); !strings.Contains(got, c.want) {
+		got := syncFailureText(c.code, c.step, "CANARY daemon text")
+		if !strings.Contains(got, c.want) {
 			t.Errorf("code %q: %q has no %q", c.code, got, c.want)
+		}
+		// Once, and as details only below an advice.
+		if strings.Count(got, "CANARY daemon text") != 1 || strings.Contains(got, "\nDetails: CANARY") != (c.code != "") {
+			t.Errorf("code %q: %q does not show the daemon's text once", c.code, got)
+		}
+	}
+	const overwrites, lost = "overwriting each other. Use another provider.", "did not give back what was written. Use another provider."
+	for step, want := range map[string]string{
+		"write": lost, "read": lost, "list": lost, "delete": lost,
+		"refuse a second first write": overwrites, "refuse an old write": overwrites, "accept a current write": overwrites,
+		"accept only one of 8 writes at the same time": overwrites,
+	} {
+		if got := syncFailureText(ipc.SyncCodeUnsuitable, step, ""); !strings.HasSuffix(got, want) {
+			t.Errorf("unsuitable at %q: %q", step, got)
 		}
 	}
 	if got := syncFailureText(ipc.SyncCodeUnsupported, "read", ""); strings.Contains(got, "access key") {
@@ -450,6 +492,53 @@ func TestSyncSetup_WarningAsksFirst(t *testing.T) {
 	}
 }
 
+// A secret pasted with CR LF leaves the LF for the next prompt, here a question:
+// that empty line must not answer it.
+func TestSyncSetup_WarningAfterAPastedSecret(t *testing.T) {
+	for _, c := range []struct {
+		name, answers string
+		goesOn        bool
+	}{
+		{"yes", "y\r\n", true},
+		{"yes after more empty lines", strings.Repeat("\n", 8) + "yes\n", true},
+		{"no", "n\n", false},
+		{"another word", "CANARY\ny\n", false},
+		{"end of the input", "", false},
+		{"ten empty answers", strings.Repeat("\n", 9) + "y\n", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSyncRig(t)
+			r.test.Warning = "CANARY not encrypted"
+			r.test.KeyExists = true
+			in := strings.NewReader(syncTestAccess + "\r\n" + syncTestSecret + "\r\n" + c.answers)
+			typeLine := syncLineFn
+			syncLineFn = func() (string, error) {
+				if len(r.lines) > 0 {
+					return typeLine()
+				}
+				return readInputLine(in)
+			}
+			key := newTypedSyncKey(t)
+			syncSecretFn = func() (string, error) {
+				if slices.Contains(r.sent, ipc.MsgSyncTestReq) {
+					return key, nil
+				}
+				return readHiddenLine(in)
+			}
+
+			if code := r.run(); code != 0 {
+				t.Fatalf("exit %d: %s", code, r.errOut.String())
+			}
+			if sent := slices.Contains(r.sent, ipc.MsgSyncSetupReq); sent != c.goesOn {
+				t.Fatalf("went on: %v, want %v\n%s", sent, c.goesOn, r.out.String())
+			}
+			if !c.goesOn {
+				assertSays(t, r.out.String(), syncNotSaved)
+			}
+		})
+	}
+}
+
 const syncKeepLine = "Keep your recovery key. Without it, nobody can open your saved sessions."
 
 // syncKeepText is written out: the words decide whether a user keeps a key.
@@ -457,7 +546,7 @@ const syncKeepText = "KEEP the recovery key that was shown: the storage may alre
 	"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
 	"Use the same endpoint, bucket and prefix.\n" +
 	"If that set-up accepts this key, it is your recovery key: keep it for good.\n" +
-	"It is not in use only if a set-up of that same location finishes with another key.\n" +
+	"Delete it only after a set-up of that same location has finished with another key.\n" +
 	"Endpoint: https://s3.test.invalid\nBucket: TEST-bucket\nPrefix: quil\n"
 
 // What the user reads about a new key when the set-up did not succeed decides
@@ -550,7 +639,9 @@ func countSent(sent []string, msgType string) int {
 func TestSyncSetup_StoredValuesAreTheDefaults(t *testing.T) {
 	status := ipc.SyncStatusRespPayload{Enabled: true, SetUp: true, Endpoint: "https://old.test.invalid",
 		Region: "TEST-old-region", Bucket: "TEST-old-bucket", Prefix: "TEST/old"}
-	const moved = "This is another storage location than before."
+	const moved = "This is another storage location than before. What is in the old one stays there.\n" +
+		"The old location needs its own recovery key. Keep its recovery key too:\n" +
+		"once this set-up has finished, this PC keeps only the recovery key of the new location.\n"
 	for _, c := range []struct {
 		name  string
 		lines []string

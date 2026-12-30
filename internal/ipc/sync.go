@@ -19,12 +19,17 @@ const (
 	SyncCodeDenied      = "denied"
 	SyncCodeClock       = "clock"
 	SyncCodeNoBucket    = "no_bucket"
+	SyncCodeRegion      = "region"
+	SyncCodeNotS3       = "not_s3"
 	SyncCodeUnsuitable  = "unsuitable"
 	SyncCodeUnsupported = "unsupported"
 	SyncCodeUnavailable = "unavailable"
 	SyncCodeWrongKey    = "wrong_key"
 	SyncCodeKeyExists   = "key_exists"
-	SyncCodeBusy        = "busy"
+	// SyncCodeKeyMissing: the storage has saved sessions and no recovery key
+	// object. A new key could not open them.
+	SyncCodeKeyMissing = "key_missing"
+	SyncCodeBusy       = "busy"
 )
 
 // SyncStorage is what reaches a storage.

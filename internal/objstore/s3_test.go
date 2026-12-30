@@ -96,6 +96,12 @@ func TestS3_ErrorMapping(t *testing.T) {
 		{"no bucket on list", list, 404, "NoSuchBucket", ErrNoBucket},
 		{"no bucket on delete", del, 404, "NoSuchBucket", ErrNoBucket},
 		{"no object", get, 404, "NoSuchKey", ErrNotFound},
+		{"malformed authorization", put, 400, "AuthorizationHeaderMalformed", ErrRegion},
+		{"invalid region", put, 400, "InvalidRegion", ErrRegion},
+		{"other region's address", put, 301, "PermanentRedirect", ErrRegion},
+		{"other region's address on get", get, 301, "PermanentRedirect", ErrRegion},
+		{"other region's address on list", list, 301, "PermanentRedirect", ErrRegion},
+		{"redirect of a new bucket", put, 307, "TemporaryRedirect", ErrUnavailable},
 		{"unavailable", put, 503, "SlowDown", ErrUnavailable},
 		{"unavailable delete", del, 503, "SlowDown", ErrUnavailable},
 		{"not implemented", put, 501, "NotImplemented", ErrUnsupported},
@@ -533,6 +539,61 @@ func TestS3_AnswerThatIsNotS3(t *testing.T) {
 			srv := fakeServer(t, answer(c.status, c.body))
 			if err := c.op(openAt(t, srv.URL, "")); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The two usual mistakes in a set-up must not read as "use another provider".
+func TestS3_ProbeNamesAWrongEndpointOrRegion(t *testing.T) {
+	webServer := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, "<!DOCTYPE html><html><head><title>404</title></head><body><p>Not Found</body></html>")
+	}
+	// locationThen answers the question for the region with location.
+	locationThen := func(location, other http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("location") {
+				location(w, r)
+				return
+			}
+			other(w, r)
+		}
+	}
+	denied := answer(403, `<Error><Code>AccessDenied</Code></Error>`)
+	malformed := answer(400, `<Error><Code>AuthorizationHeaderMalformed</Code><Region>test-region</Region></Error>`)
+	moved := answer(301, `<Error><Code>PermanentRedirect</Code></Error>`)
+
+	for name, c := range map[string]struct {
+		region string
+		h      http.HandlerFunc
+		want   error
+	}{
+		"web server":                      {"us-east-1", webServer, ErrNotS3},
+		"web server, no region":           {"", webServer, ErrNotS3},
+		"wrong region":                    {"us-east-1", malformed, ErrRegion},
+		"another region's address":        {"us-east-1", moved, ErrRegion},
+		"no region, which cannot be read": {"", locationThen(denied, malformed), ErrRegion},
+		"no region, another's address":    {"", moved, ErrRegion},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := OpenS3(Config{
+				Endpoint: fakeServer(t, c.h).URL, Region: c.region, Bucket: testBucket,
+				AccessKey: testAccess, SecretKey: testSecret,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			err = Probe(ctx, s)
+			var failed *ProbeError
+			if !errors.As(err, &failed) || failed.Step != "write" {
+				t.Fatalf("got %v, want a failure of the first write", err)
+			}
+			if !errors.Is(err, c.want) || errors.Is(err, ErrUnsuitable) || errors.Is(err, ErrNoBucket) {
+				t.Errorf("got %v, want only %v", err, c.want)
 			}
 		})
 	}

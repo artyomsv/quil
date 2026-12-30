@@ -452,12 +452,22 @@ func (s *s3Store) wrap(ctx context.Context, op string, err error) error {
 	if !errors.As(err, &answer) {
 		return fmt.Errorf("s3 %s: %w (%s)", op, ErrUnavailable, transportCause(err))
 	}
-	kind := ErrUnavailable
+	kind, code := ErrUnavailable, answer.Code
 	switch answer.Code {
 	case "NoSuchKey":
 		kind = ErrNotFound
 	case "NoSuchBucket":
 		kind = ErrNoBucket
+		// The library also gives this code to a 404 without an S3 error document,
+		// for a request that names no object: with no region configured, that is
+		// the first request, and a web server answers it so.
+		if answer.XMLName.Local == "" {
+			kind, code = ErrNotS3, ""
+		}
+	// The library corrects the region by itself only when it is not configured
+	// and the answer names the right one, and then only for a later request.
+	case "AuthorizationHeaderMalformed", "InvalidRegion", "PermanentRedirect":
+		kind = ErrRegion
 	case "PreconditionFailed", "ConditionalRequestConflict":
 		kind = ErrPrecondition
 	case "RequestTimeTooSkewed":
@@ -480,7 +490,6 @@ func (s *s3Store) wrap(ctx context.Context, op string, err error) error {
 			}
 		}
 	}
-	code := answer.Code
 	if !plainCode.MatchString(code) || strings.Contains(code, s.accessKey) || strings.Contains(code, s.secretKey) {
 		code = fmt.Sprintf("HTTP %d", answer.StatusCode)
 	}

@@ -44,6 +44,10 @@ func (e *ProbeError) Error() string {
 func (e *ProbeError) Unwrap() error { return e.Err }
 
 const (
+	// stepWrite is the first step. Until it has passed, nothing says that the
+	// endpoint is a storage at all.
+	stepWrite = "write"
+
 	probeWriters = 8
 	// probeRaces is how many races of each kind must end with one winner: one
 	// such race says little about a storage that is unsafe for a short moment.
@@ -81,7 +85,7 @@ func Probe(ctx context.Context, s Store) (result error) {
 		name string
 		run  func(context.Context) error
 	}{
-		{"write", p.write},
+		{stepWrite, p.write},
 		{"read", p.read},
 		{"list", p.list},
 		{"refuse a second first write", p.refuseSecondFirstWrite},
@@ -91,7 +95,7 @@ func Probe(ctx context.Context, s Store) (result error) {
 		{"delete", p.delete},
 	} {
 		if err := step.run(ctx); err != nil {
-			return &ProbeError{Step: step.name, Err: verdict(err)}
+			return &ProbeError{Step: step.name, Err: verdict(step.name, err)}
 		}
 	}
 	return nil
@@ -103,7 +107,12 @@ var errRefusedAll = fmt.Errorf("%w: it refused every write of the current versio
 
 // verdict marks the errors that, in this test, only a storage that misbehaves
 // gives: every object asked for was written a moment before, by nobody else.
-func verdict(err error) error {
+// The first write asks for nothing, so "not found" there is the answer of an
+// ordinary web server.
+func verdict(step string, err error) error {
+	if step == stepWrite && errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("%w: %v", ErrNotS3, err)
+	}
 	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrPrecondition) || errors.Is(err, ErrTooLarge) {
 		// %v: the caller must not take this for an ordinary refused write.
 		return fmt.Errorf("%w: %v", ErrUnsuitable, err)
@@ -359,7 +368,7 @@ func (p *probe) race(ctx context.Context, name string, create bool) error {
 // result does not depend on which writer got which. A lost answer comes last:
 // it alone is worth another race.
 func rank(err error) int {
-	first := []error{ErrDenied, ErrClock, ErrNoBucket, ErrUnsupported}
+	first := []error{ErrDenied, ErrClock, ErrNoBucket, ErrRegion, ErrNotS3, ErrUnsupported}
 	for i, kind := range first {
 		if errors.Is(err, kind) {
 			return i

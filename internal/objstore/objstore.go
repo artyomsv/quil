@@ -52,8 +52,14 @@ var (
 	ErrDenied       = errors.New("access denied")
 	ErrClock        = errors.New("this computer's clock is too far from the server's")
 	ErrNoBucket     = errors.New("bucket does not exist")
-	ErrUnavailable  = errors.New("storage unavailable")
-	ErrTooLarge     = errors.New("object is too large")
+	// ErrRegion: the request was signed for another region than the bucket's, or
+	// sent to another region's address.
+	ErrRegion = errors.New("wrong region for this bucket")
+	// ErrNotS3: something answered at the endpoint, but not an S3 storage.
+	// Before Probe has written its first object, "not found" means this too.
+	ErrNotS3       = errors.New("the endpoint did not answer like an S3 storage")
+	ErrUnavailable = errors.New("storage unavailable")
+	ErrTooLarge    = errors.New("object is too large")
 	// ErrUnsupported: the storage does not offer what was asked, or what a
 	// later write needs, so trying again cannot help. After a Put the object
 	// can exist: a weak ETag is seen only once the write is made.

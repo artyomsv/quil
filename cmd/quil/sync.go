@@ -31,7 +31,8 @@ const (
 	syncConfirmTries   = 3
 	// syncKeyTries is how often an existing recovery key is asked for.
 	syncKeyTries = 3
-	// syncEmptyAnswers is how many empty answers in a row end a key prompt.
+	// syncEmptyAnswers is how many empty answers in a row end a prompt that asks
+	// again after one.
 	syncEmptyAnswers = 10
 )
 
@@ -49,7 +50,12 @@ const (
 		"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
 		"Use the same endpoint, bucket and prefix.\n" +
 		"If that set-up accepts this key, it is your recovery key: keep it for good.\n" +
-		"It is not in use only if a set-up of that same location finishes with another key."
+		"Delete it only after a set-up of that same location has finished with another key."
+	// It stays true when this set-up is cancelled or fails: the old key is then
+	// the one that this PC keeps.
+	syncOtherLocation = "This is another storage location than before. What is in the old one stays there.\n" +
+		"The old location needs its own recovery key. Keep its recovery key too:\n" +
+		"once this set-up has finished, this PC keeps only the recovery key of the new location."
 	syncUnknownResult = "It is not known whether the set-up finished."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
 )
@@ -255,6 +261,23 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 		return err == nil && (v == "y" || v == "yes")
 	}
 
+	// yesAfterSecret is yes for a question that follows hidden input. Where a
+	// pasted secret ended with CR LF, the LF is still there and reads as an empty
+	// answer, which is not the user's.
+	yesAfterSecret := func(prompt string) bool {
+		for range syncEmptyAnswers {
+			v, err := ask(prompt + " [y/n]: ")
+			if err != nil {
+				return false
+			}
+			if v != "" {
+				v = strings.ToLower(v)
+				return v == "y" || v == "yes"
+			}
+		}
+		return false
+	}
+
 	// Asked before anything is typed: it also finds an old or a dead daemon.
 	var status ipc.SyncStatusRespPayload
 	if err := syncCall(ipc.MsgSyncStatusReq, struct{}{}, &status); err != nil {
@@ -336,7 +359,7 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 	// Both sides as the daemon stores them.
 	location := syncLocation(storage.Endpoint, storage.Bucket, storage.Prefix)
 	if status.Endpoint != "" && location != syncLocation(status.Endpoint, status.Bucket, status.Prefix) {
-		fmt.Fprintln(out, "This is another storage location than before. What is in the old one stays there.")
+		fmt.Fprintln(out, syncOtherLocation)
 	}
 	keepKey := fmt.Sprintf("%s\nEndpoint: %s\nBucket: %s\nPrefix: %s", syncKeepShownKey,
 		textsafe.Strip(location[0]), textsafe.Strip(location[1]), textsafe.Strip(location[2]))
@@ -361,7 +384,7 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 		fmt.Fprintf(errOut, "%s\n%s\n", syncFailureText(test.Code, test.FailedStep, test.Error), syncNotSaved)
 		return 1
 	}
-	if test.Warning != "" && !yes("Continue?") {
+	if test.Warning != "" && !yesAfterSecret("Continue?") {
 		fmt.Fprintln(out, syncNotSaved)
 		return 0
 	}
@@ -486,9 +509,21 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 	return 0
 }
 
-// syncFailureText is what the user can do about a failure. It acts on the code;
-// the daemon's text is shown only when there is none it knows.
+// syncFailureText is what the user can do about a failure, and then the daemon's
+// own text: the advice names the usual cause, which need not be the one here.
 func syncFailureText(code, step, daemonText string) string {
+	advice, details := syncAdvice(code, step), textsafe.Strip(daemonText)
+	switch {
+	case advice == "":
+		return details
+	case details == "":
+		return advice
+	}
+	return advice + "\nDetails: " + details
+}
+
+// syncAdvice is "" for a code that has none.
+func syncAdvice(code, step string) string {
 	switch code {
 	case ipc.SyncCodeDenied:
 		return "The storage refused access. Check the access key, the secret key, and that this key\n" +
@@ -497,7 +532,20 @@ func syncFailureText(code, step, daemonText string) string {
 		return "The storage refused the time of the request. Correct the clock of this PC and try again."
 	case ipc.SyncCodeNoBucket:
 		return "This bucket does not exist. Check the bucket name and the endpoint."
+	case ipc.SyncCodeRegion:
+		return "The region is not the right one for this bucket. Check the region.\n" +
+			"If you gave none, enter the region of the bucket."
+	case ipc.SyncCodeNotS3:
+		return "The endpoint did not answer like an S3 storage. Check the endpoint."
+	case ipc.SyncCodeKeyMissing:
+		return "This storage has saved sessions but no recovery key object.\n" +
+			"Run `quil sync setup` again and choose another prefix."
 	case ipc.SyncCodeUnsuitable:
+		switch step {
+		// The other steps test the conditions of a write.
+		case "write", "read", "list", "delete":
+			return "This storage did not give back what was written. Use another provider."
+		}
 		return "This storage cannot stop two PCs from overwriting each other. Use another provider."
 	case ipc.SyncCodeUnsupported:
 		text := "The storage does not support a request that sync needs. Use another provider."
@@ -516,7 +564,7 @@ func syncFailureText(code, step, daemonText string) string {
 	case ipc.SyncCodeBusy:
 		return "Another sync set-up, test or off is running. Try again when it has finished."
 	}
-	return textsafe.Strip(daemonText)
+	return ""
 }
 
 func runSyncStatus(out, errOut io.Writer) int {

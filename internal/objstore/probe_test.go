@@ -219,6 +219,15 @@ func brokenCases() []brokenCase {
 			store: withPut(func(*brokenStore, context.Context, string, []byte, Cond) (string, time.Time, error) {
 				return failPut(ErrPrecondition)
 			})},
+		// Nothing was asked for, so nothing can be missing: no storage answered.
+		{name: "write not found", step: write, want: ErrNotS3,
+			store: withPut(func(*brokenStore, context.Context, string, []byte, Cond) (string, time.Time, error) {
+				return failPut(ErrNotFound)
+			})},
+		{name: "wrong region", step: write, want: ErrRegion,
+			store: withPut(func(*brokenStore, context.Context, string, []byte, Cond) (string, time.Time, error) {
+				return failPut(ErrRegion)
+			})},
 		{name: "answer of the write lost", step: write, want: ErrUnavailable,
 			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
 				if _, _, err := b.Memory.Put(ctx, name, data, c); err != nil {
@@ -291,6 +300,20 @@ func brokenCases() []brokenCase {
 			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
 				if c.IfNoneMatch {
 					return failPut(ErrUnsupported)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
+		{name: "conditional write not found", step: second, want: ErrUnsuitable,
+			store: withPut(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond) (string, time.Time, error) {
+				if c.IfNoneMatch {
+					return failPut(ErrNotFound)
+				}
+				return b.Memory.Put(ctx, name, data, c)
+			})},
+		{name: "a concurrent write with the wrong region", step: race, want: ErrRegion, races: probeWriters,
+			store: withRace(func(b *brokenStore, ctx context.Context, name string, data []byte, c Cond, nth int) (string, time.Time, error) {
+				if nth == 1 {
+					return failPut(ErrRegion)
 				}
 				return b.Memory.Put(ctx, name, data, c)
 			})},
@@ -641,7 +664,7 @@ func TestProbe_TakesOneRefusedCurrentWrite(t *testing.T) {
 }
 
 func TestProbe_ChoosesOneOfSeveralErrors(t *testing.T) {
-	order := []error{ErrDenied, ErrClock, ErrNoBucket, ErrUnsupported, ErrUnavailable}
+	order := []error{ErrDenied, ErrClock, ErrNoBucket, ErrRegion, ErrNotS3, ErrUnsupported, ErrUnavailable}
 	for i, want := range order {
 		// Every writer fails, with want or one that comes after it, dealt out
 		// both ways round.

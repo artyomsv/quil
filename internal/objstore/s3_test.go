@@ -482,6 +482,7 @@ func TestS3_AnswerThatIsNotS3(t *testing.T) {
 		body   string
 	}{
 		{"get 202 page", get, 202, page},
+		{"get 206", get, 206, "part"},
 		{"put 202 page", put, 202, page},
 		{"put 202 empty", put, 202, ""},
 		{"list 200 error", list, 200, refusal},
@@ -523,6 +524,53 @@ func TestS3_AnswerThatIsNotS3(t *testing.T) {
 			srv := fakeServer(t, answer(c.status, c.body))
 			if err := c.op(openAt(t, srv.URL, "")); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// With no region configured the server is asked for it.
+func TestS3_BucketLocation(t *testing.T) {
+	const (
+		declaration = `<?xml version="1.0" encoding="UTF-8"?>`
+		namespace   = ` xmlns="http://s3.amazonaws.com/doc/2006-03-01/"`
+	)
+	for name, c := range map[string]struct {
+		status int
+		body   string
+		ok     bool
+	}{
+		// us-east-1, as AWS and MinIO answer it.
+		"the default region": {200, declaration + "<LocationConstraint" + namespace + "/>", true},
+		"a named region":     {200, declaration + "<LocationConstraint" + namespace + ">eu-central-1</LocationConstraint>", true},
+		"a web page":         {200, `<html></html>`, false},
+		"nothing":            {200, "", false},
+		"an error":           {200, `<Error><Code>AccessDenied</Code></Error>`, false},
+		"a 202":              {202, "<LocationConstraint/>", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var writes atomic.Int32
+			location := answer(c.status, c.body)
+			srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("location") {
+					location(w, r)
+					return
+				}
+				writes.Add(1)
+				answerObject(w)
+			})
+			s, err := OpenS3(Config{
+				Endpoint: srv.URL, Bucket: testBucket, AccessKey: testAccess, SecretKey: testSecret,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = put(s)
+			switch {
+			case c.ok && (err != nil || writes.Load() != 1):
+				t.Fatalf("%d writes, %v", writes.Load(), err)
+			case !c.ok && (!errors.Is(err, ErrUnavailable) || writes.Load() != 0):
+				t.Fatalf("%d writes, %v; want ErrUnavailable", writes.Load(), err)
 			}
 		})
 	}

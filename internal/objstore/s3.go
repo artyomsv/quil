@@ -141,8 +141,9 @@ const maxAnswer = 16 << 20
 
 // transport sees each answer before the library does. It notes the Date header,
 // which the library's PutObject does not return, and it refuses answers the
-// library would take for success: any XML document for an empty listing, and
-// any 200 or 202 for a delete.
+// library would take for success: any XML document for an empty listing, any
+// web page for the region us-east-1, a part of an object for the whole, and any
+// 200 or 202 for a delete.
 type transport struct{ next http.RoundTripper }
 
 func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -160,16 +161,21 @@ func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	query := r.URL.Query()
 	listing := r.Method == http.MethodGet && query.Has("prefix")
+	location := r.Method == http.MethodGet && query.Has("location")
 	switch {
 	case r.Method == http.MethodDelete:
 		return checkDelete(resp)
-	case listing || r.Method == http.MethodGet && query.Has("location"):
+	// Each GET asks for the whole of something: a 206 is a part passed off as it.
+	case r.Method == http.MethodGet && resp.StatusCode != http.StatusOK:
+		resp.Body.Close()
+		return notS3(resp), nil
+	case listing || location:
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}
-		if len(body) > maxAnswer || listing && !isListing(resp.StatusCode, body, state) {
+		if len(body) > maxAnswer || listing && !isListing(body, state) || location && !isLocation(body) {
 			return notS3(resp), nil
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
@@ -179,13 +185,13 @@ func (t transport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // isListing also refuses a continuation token seen before in this listing,
 // which would go round for ever.
-func isListing(status int, body []byte, state *callState) bool {
+func isListing(body []byte, state *callState) bool {
 	var page struct {
 		XMLName               xml.Name
 		IsTruncated           bool
 		NextContinuationToken string
 	}
-	if status != http.StatusOK || xml.Unmarshal(body, &page) != nil || page.XMLName.Local != "ListBucketResult" {
+	if xml.Unmarshal(body, &page) != nil || page.XMLName.Local != "ListBucketResult" {
 		return false
 	}
 	if state != nil && page.IsTruncated && page.NextContinuationToken != "" {
@@ -198,6 +204,14 @@ func isListing(status int, body []byte, state *callState) bool {
 		state.tokens[page.NextContinuationToken] = true
 	}
 	return true
+}
+
+// isLocation: the library reads the text of any root element as the region, so
+// a web page would be cached as us-east-1. For that region S3 itself answers an
+// empty LocationConstraint.
+func isLocation(body []byte) bool {
+	var answer struct{ XMLName xml.Name }
+	return xml.Unmarshal(body, &answer) == nil && answer.XMLName.Local == "LocationConstraint"
 }
 
 // checkDelete lets through 204, and 200 with nothing in it, which the library
@@ -288,11 +302,6 @@ func (s *s3Store) Get(ctx context.Context, name string, max int64) ([]byte, Obje
 	body, info, _, err := minio.Core{Client: s.retrying}.GetObject(call, s.bucket, s.prefix+name, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, Object{}, s.wrap(ctx, "get", err)
-	}
-	// The library returns neither a body nor an error for a 202 that holds some
-	// other XML.
-	if body == nil {
-		return nil, Object{}, fmt.Errorf("s3 get: %w (not an S3 answer)", ErrUnavailable)
 	}
 	defer body.Close()
 	if err := checkETag(info.ETag); err != nil {

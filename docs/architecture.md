@@ -1127,6 +1127,21 @@ Out of scope for this phase, deliberately: MCP tools for groups or notes, authen
 - Changing the cage means `sbx rm --force <name>`; an existing sandbox is reused as it is.
 - Full guide: [The sbx backend](sandbox-panes.md#the-sbx-backend-docker-sandboxes); the invariants live in `.claude/rules/sandbox.md`.
 
+## ADR-38: Session Sync — age, S3 and Conditional Writes
+
+**Context:** a Claude Code or Codex conversation is a file on one PC. To continue it on another PC after the first one died, a copy must be on storage that the user brings. That storage belongs to someone else and can keep the data for years. Two PCs share it, with no service between them, and either one can sleep at any moment.
+
+**Decision:** data is encrypted on the PC with [age](https://age-encryption.org), stored on any S3-compatible storage, and protected against two writers by conditional writes (`If-Match`, `If-None-Match`). This version has the key, the storage layer and the set-up (`quil sync setup`, behind `QUIL_SYNC_PREVIEW=1`). It saves no sessions yet.
+
+**Implementation:**
+
+- **The format.** A sealed piece is age around zstd (`internal/syncformat`), so the user can open the data with those two tools and no Quil. The age identity is a hybrid one (ML-KEM-768 and X25519), which also covers a future quantum computer. Entry names are an HMAC of agent and session id, so each PC finds the same name and the provider learns nothing from it. The provider still sees sizes, times and counts.
+- **The key is the user's only way back.** The recovery key is the age identity itself. Quil has no service that could reset it or keep a second copy. Set-up shows a new key once and asks for its last characters before it uses it. The daemon keeps it, with the storage keys, in an owner-only file (`internal/syncsecret`); if the PC dies, only the user's copy remains.
+- **No timed lock.** A sleeping laptop would lose such a lock and then come back and write. A conditional write has no time in it: the storage accepts a write only when the object is still the one the writer saw.
+- **The storage test.** Some S3-compatible storages accept a conditional header and ignore it, without an error. Two PCs would then overwrite each other and neither would know. So set-up writes test objects first, including parallel writes of which exactly one may win (`internal/objstore`). A provider that ignores the conditions is refused. A test cannot prove that a storage is atomic; it finds the ones that are not in the runs it makes.
+
+**Consequences:** a lost recovery key means that nobody can open the saved data. Some providers cannot be used at all. A new recovery key is never written over an existing one, so a second PC enters the key of the first. The plan for saving and opening sessions is in [Session Archive and Sync](roadmap/session-sync.md).
+
 ## Storage Layout
 
 ```

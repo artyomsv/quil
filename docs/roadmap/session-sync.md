@@ -5,7 +5,7 @@
 | Priority | — |
 | Effort | Large (five phases, each useful alone) |
 | Impact | High |
-| Status | Phase 1 in progress |
+| Status | Phase 1 done (v1.106.0). Phase 2 in progress (artyomsv/quil#318): set-up behind a preview switch, no session is saved yet |
 | Depends on | — |
 
 ## Problem
@@ -41,7 +41,7 @@ reminder of what the session was about.
 |---|---|
 | Default | Sync and summaries are off until the user turns them on |
 | Local history while sync is on | Kept |
-| Local history on archive, sync on | Removed, only after the stored copy is verified |
+| Local history on archive, sync on | The local archive entry stays, as with sync off, so restore works without internet and a lost recovery key does not lose the session |
 | Local history on archive, sync off | Moved to a local archive folder, because it is the only copy. On macOS copied, and the original kept: Quil cannot tell there who has it open |
 | Storage | S3-compatible object storage |
 | Encryption | On the PC, before upload |
@@ -71,11 +71,14 @@ The user must confirm that the recovery key is saved. **Without it nobody can op
 1. If the agent is busy, Quil offers to wait or cancel.
 2. Quil updates the summary.
 3. Quil stops the agent, so that the session file no longer changes.
-4. Quil saves the final state.
-5. Quil verifies the saved copy: it reads it back, decrypts it and compares the hashes.
-6. Quil removes the pane, then the local history.
+4. Quil saves the session into the local archive, as in phase 1. With sync on, it also makes the
+   final save to the storage and releases the session.
+5. Quil verifies the local copy: it reads it back and compares it.
+6. Quil removes the pane, then the agent's own session files. The local archive entry stays.
 
-If step 4 or 5 fails, nothing is removed. The pane stays and can be resumed. A failed summary
+If the local copy fails, nothing is removed. The pane stays and can be resumed. If only the save to
+the storage fails, the archive still completes, Quil says that the stored copy is older, and it tries
+again later. A failed summary
 does not stop an archive.
 
 Archive never removes the worktree by default. It can offer to, through the existing
@@ -121,7 +124,6 @@ session_interval = "1m"       # check for changed sessions
 code_snapshots = true
 code_interval = "5m"          # check for changed code
 max_file_mb = 25              # larger untracked files are skipped and reported
-keep_versions = 20            # older versions per session
 
 # One block for each repository that may sync ignored files.
 [[sync.secret_files]]
@@ -139,9 +141,9 @@ max_per_day = 20              # sessions, most recently used first
 
 The defaults are proposals. Measure them in phase 5 before they are fixed.
 
-- Each scalar setting is a row in `internal/config/settings.go`, in new groups `sync` and
-  `summary`. The TUI and the browser's Settings page both use that table, so their validation
-  cannot differ.
+- In the `sync` group only `session_interval` can be edited. `enabled` changes through set-up and
+  `quil sync off`, and the storage values need the storage test. The browser's Settings page writes
+  to the same table (`internal/config/settings.go`). The scalar `summary` settings are rows there too.
 - The secret-file list needs its own small dialog, because the table holds single values only.
 - Changes apply without a daemon restart. A hand edit of the TOML file applies at the next start.
 - **The recovery key and the storage secret are never in `config.toml`** and never in the settings
@@ -162,10 +164,10 @@ show state, so sync continues with no client attached.
 | OpenCode | — | Later; it needs its own export |
 
 - Files are read, never locked. A save ends at the last complete line.
-- The files mostly grow at the end, so they are split into chunks and only new chunks are uploaded.
+- The files mostly grow at the end, so only the new part is uploaded, as small pieces that are joined later.
   A file that was rewritten is uploaded again.
-- An agent can change its session id (`/clear`, `/resume`). Quil follows the id it already tracks
-  for each pane, and keeps the earlier ids as history of the same archive entry.
+- An agent can change its session id (`/clear`, `/resume`). The new id is a new session with its own
+  entry, and the old one stays.
 - Claude groups sessions by folder. Restore writes the file under the escaped form of the **new**
   folder (`claudesessions.EscapeCWD`). It does not rewrite paths inside the conversation; the first
   prompt can tell the agent the new path.
@@ -173,24 +175,29 @@ show state, so sync continues with no client attached.
 ### Storage layout
 
 ```
-<prefix>/pcs/<pc>                 encrypted list of the PC's projects, tabs and panes
-<prefix>/sessions/<entry>/head    encrypted manifest: the current version
-<prefix>/blobs/<name>             encrypted chunks, never changed after upload
+<prefix>/v1/key                       proves that the recovery key is the right one
+<prefix>/v1/heads/<entry>             the encrypted manifest of one session
+<prefix>/v1/pieces/<entry>/<random>   encrypted pieces, never changed after upload
+<prefix>/pcs/<pc>                     phase 4: encrypted list of a PC's projects, tabs and panes
 ```
 
-The manifest holds: agent, session ids, title, pane name, notes, summary, repository, branch,
-base commit, owner PC, generation, time, and the chunk list with hashes.
-
-Chunks are uploaded first and the manifest last. A PC that dies during an upload leaves the
-previous version intact. Blob names are keyed hashes, so the provider cannot match them to known
-content. Unused blobs are deleted only after a grace period.
+- There is one entry for each session, not for each pane. `/clear` starts a new session and so a new
+  entry; the old one stays and can be opened. `<entry>` is a keyed hash of the agent and the session
+  id, so each PC finds it without a table.
+- The manifest holds: agent, session id, title, pane name, notes, summary, repository, branch,
+  owner PC, a sequence number that goes up on each write, time, and the pieces with their hashes.
+- Pieces are uploaded first and the manifest last. A PC that dies during an upload leaves the
+  previous version intact.
+- Piece names are random and never used twice. A piece is deleted only after the owner has written a
+  manifest that retires it, and after a grace period.
+- The 5 newest versions from before a rewritten session file are kept.
 
 ### Ownership
 
 There is no lock with a timeout, because a sleeping laptop would lose it and then return.
 
-- `head` names the owner and a generation number, and is replaced only with a conditional write
-  (`If-Match`). Take-over writes a new owner and a higher generation.
+- The manifest names the owner and its sequence number, and is replaced only with a conditional write
+  (`If-Match`). Take-over writes a new owner.
 - When the old PC returns, its write is refused. It stops uploads for that session and tells the
   user. Its local file is kept, so nothing written there is lost.
 - Setup refuses storage without conditional writes, because without them two PCs can overwrite
@@ -201,11 +208,11 @@ There is no lock with a timeout, because a sleeping laptop would lose it and the
 ### Encryption
 
 Use a reviewed format, [age](https://age-encryption.org), rather than a design of our own. This is
-a new dependency and needs its own ADR.
+a new dependency; see [ADR-38](../architecture.md).
 
 - The provider still sees object sizes, times and counts.
 - Encryption does not prove that data is current. The provider could return an old version. Each PC
-  remembers the highest generation it saw and warns when it gets a lower one.
+  remembers the highest sequence number it saw and refuses a lower one.
 - Restored data is untrusted input: refuse absolute paths, `..`, links and names that are invalid
   on this OS, and write only inside the selected folder.
 
@@ -287,8 +294,9 @@ one, Quil says that the conversation goes to a new company.
 | 4 | Restore a full workspace | Replace a dead PC |
 | 5 | Summaries | Know what a session is about |
 
-Phase 1 defines the archive entry and its manifest. Later phases add a storage backend and fields,
-so phase 1 must be built against a storage interface from the start.
+Phase 1 defines the archive entry and its manifest. Phase 2 keeps the storage in its own package
+(`internal/objstore`), and a download becomes a local archive entry, so the restore of phase 1 stays
+as it is.
 
 Until phase 3, archive must warn when the worktree has unpushed work, and must not offer to remove it.
 
@@ -335,7 +343,7 @@ What this means:
 - **Ownership:** two daemons, one store, take-over, then the first one returns.
 - **Paths:** Windows to macOS and back, long paths, non-ASCII names.
 - **Git:** the user's index, branch and stash are identical before and after a snapshot.
-- **Hostile data:** changed chunks, an old manifest, `..` in names.
+- **Hostile data:** changed pieces, an old manifest, `..` in names.
 - **Secrets:** no key, storage secret or file content in any log, IPC reply or settings response.
 
 ## Not in the first version

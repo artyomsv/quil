@@ -147,6 +147,9 @@ func main() {
 		case "daemon":
 			handleDaemon()
 			return
+		case "sync":
+			handleSync()
+			return
 		case "clients":
 			handleClients()
 			return

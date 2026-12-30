@@ -41,6 +41,7 @@ Quil makes these network connections itself:
 | GitHub: download Quil again, or download it for a remote machine | When you agree to repair a missing `quild`, or set up a remote host | Do not agree to it |
 | GitHub: the newest release of a pane's tool, and its download | When that tool reports a problem that an update can fix; the download only when you ask for it | Set `offer_update = false` in the [plugin's file](plugin-reference.md) |
 | Hosts that you configure (`--remote`, `--connect`, `[[destinations]]`) | When you add or use them | Remove them |
+| The S3-compatible storage at the address that you enter: a storage test with small test objects, and the object that checks your recovery key | Only when you run `quil sync setup`, a preview command that is off unless `QUIL_SYNC_PREVIEW=1`. This version tests the storage and sends no sessions | Do not run the set-up. A proxy is used only when you set `HTTPS_PROXY`, and never for an `http://` address |
 
 The release checks and downloads are plain, unauthenticated requests. They carry no identifier and no workspace data. GitHub sees your IP address, as it does for any visitor: see the [GitHub privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement). The settings are in [`config.toml`](configuration.md).
 

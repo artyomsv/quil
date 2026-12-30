@@ -26,6 +26,9 @@ Client-daemon model:
 - `internal/daemon/` — Session manager, message routing, event queue (`event.go` — bounded, mutex-protected, watcher pub/sub for MCP)
 - `internal/persist/` — Atomic workspace/buffer persistence (JSON snapshots, binary ghost buffers)
 - `internal/archive/` — the local session archive: one directory per closed agent pane (manifest + session files), every copy read back and compared, published by rename. Knows no panes and no IPC; `internal/daemon/archive.go` decides what is stored and when originals go (`.claude/rules/daemon-lifecycle.md`)
+- `internal/syncformat/` — session sync's recovery key (post-quantum age identity), entry names and sealed pieces; no network, no disk (ADR-38)
+- `internal/objstore/` — the S3-compatible store with conditional writes, the storage test and the in-memory store; knows no sessions. `minio-go` is imported nowhere else
+- `internal/syncsecret/` — the recovery key and storage keys in the owner-only `$QUIL_HOME/sync/secret.json`, never in `config.toml`, a log or an answer to a client
 - `internal/atomicfile/` — the one safe write for every file quil rewrites (config, bindings, templates, instances, plugin files): a unique `<base>.*.tmp` temp + rename + one retry. The temp name keeps the target's stem so `ipc.IsQuilHomeEntry` accepts a crash leftover
 - `internal/fsync/` — flushes the names in a directory (`Dir`) and in all above it (`Up`) to the disk, on Windows too; a disk that cannot is `errors.ErrUnsupported`, never success. For a caller that deletes the only other copy next (the archive, `persist.Flush`)
 - `internal/logtail/` — reads the end of a log file (`Tail`, link-refusing) and joins the MCP logs (`JoinDir`); the TUI log viewer and the browser's Logs page share it
@@ -299,7 +302,7 @@ Project docs are now organized as a navigable tree under `docs/` (with the index
 - `docs/security.md` — tokens, rights levels, the TCP listener, audit log, Windows ACL status
 - `docs/sharing-a-workspace.md` — user guide in simple words: listener set-up, token examples per level, `--connect` locally and through an ssh tunnel, error messages
 - `docs/web.md` — user guide for `quil web`: start, the login code, ssh access, token mode, size, limits, troubleshooting by banner and close code
-- `docs/architecture.md` — 37 ADRs (moved from root `ARCHITECTURE.md`)
+- `docs/architecture.md` — 38 ADRs (moved from root `ARCHITECTURE.md`)
 - `docs/vision.md` — Project vision (moved from root `VISION.md`)
 - `docs/prd.md` — Original v1 PRD, historical reference (moved from root `PRD.md`)
 - `docs/roadmap.md` — Milestone status + planned work (moved from root `ROADMAP.md`)

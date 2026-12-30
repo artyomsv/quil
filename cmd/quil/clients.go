@@ -162,11 +162,21 @@ func runTokenRevoke(args []string, out, errOut io.Writer) int {
 	return 0
 }
 
-// sendTokenRequest talks to the LOCAL daemon (auto-started like the TUI does).
+// notRunError marks a failure after which the daemon certainly did nothing: it
+// was never reached, or it refused the request.
+type notRunError struct{ error }
+
+func (e notRunError) Unwrap() error { return e.error }
+
 func sendTokenRequest(msgType string, payload any) (*ipc.Message, error) {
+	return requestDaemon(msgType, payload, tokenRequestTimeout)
+}
+
+// requestDaemon talks to the LOCAL daemon (auto-started like the TUI does).
+func requestDaemon(msgType string, payload any, timeout time.Duration) (*ipc.Message, error) {
 	client, err := tokenDialFn()
 	if err != nil {
-		return nil, err
+		return nil, notRunError{err}
 	}
 	defer client.Close()
 	msg, err := ipc.NewMessage(msgType, payload)
@@ -177,7 +187,7 @@ func sendTokenRequest(msgType string, payload any) (*ipc.Message, error) {
 	if err := client.Send(msg); err != nil {
 		return nil, err
 	}
-	resp, err := client.ReceiveByID(msg.ID, tokenRequestTimeout)
+	resp, err := client.ReceiveByID(msg.ID, timeout)
 	if err != nil {
 		// Only silence suggests an older daemon. A closed connection is a
 		// daemon that had the request and went away — a create or revoke may
@@ -191,7 +201,7 @@ func sendTokenRequest(msgType string, payload any) (*ipc.Message, error) {
 	if resp.Type == ipc.MsgError {
 		var p ipc.ErrorPayload
 		_ = resp.DecodePayload(&p) // an undecodable error still refuses; the message is just empty
-		return nil, fmt.Errorf("daemon refused: %s", p.Message)
+		return nil, notRunError{fmt.Errorf("daemon refused: %s", p.Message)}
 	}
 	return resp, nil
 }

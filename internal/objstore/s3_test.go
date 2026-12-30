@@ -1,0 +1,447 @@
+package objstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	testAccess = "CANARY-access"
+	testSecret = "CANARY-secret"
+	testBucket = "test-bucket"
+)
+
+// fakeServer drains each request body first, so the client always gets the
+// handler's answer rather than a broken pipe.
+func fakeServer(t *testing.T, h http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		h(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func openAt(t *testing.T, endpoint, prefix string) Store {
+	t.Helper()
+	s, err := OpenS3(Config{
+		Endpoint: endpoint, Region: "us-east-1", Bucket: testBucket, Prefix: prefix,
+		AccessKey: testAccess, SecretKey: testSecret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func answerError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, "<Error><Code>%s</Code><Message>%s</Message></Error>", code, message)
+}
+
+func answerObject(w http.ResponseWriter) {
+	w.Header().Set("ETag", `"abc"`)
+	w.Header().Set("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT")
+}
+
+func put(s Store) error {
+	_, _, err := s.Put(context.Background(), "n", []byte("x"), Cond{IfNoneMatch: true})
+	return err
+}
+
+func get(s Store) error {
+	_, _, err := s.Get(context.Background(), "n", 10)
+	return err
+}
+
+func list(s Store) error {
+	return s.List(context.Background(), "", func(Object) error { return nil })
+}
+
+func del(s Store) error { return s.Delete(context.Background(), "n") }
+
+func TestS3_ErrorMapping(t *testing.T) {
+	cases := []struct {
+		name   string
+		op     func(Store) error
+		status int
+		code   string
+		want   error
+	}{
+		{"precondition", put, 412, "PreconditionFailed", ErrPrecondition},
+		{"precondition without a known code", put, 412, "SomethingElse", ErrPrecondition},
+		{"conflict", put, 409, "ConditionalRequestConflict", ErrPrecondition},
+		{"other conflict", put, 409, "OperationAborted", ErrUnavailable},
+		{"denied", put, 403, "AccessDenied", ErrDenied},
+		{"unknown access key", put, 403, "InvalidAccessKeyId", ErrDenied},
+		{"clock", put, 403, "RequestTimeTooSkewed", ErrClock},
+		{"no bucket on put", put, 404, "NoSuchBucket", ErrNoBucket},
+		{"no bucket on get", get, 404, "NoSuchBucket", ErrNoBucket},
+		{"no bucket on list", list, 404, "NoSuchBucket", ErrNoBucket},
+		{"no bucket on delete", del, 404, "NoSuchBucket", ErrNoBucket},
+		{"no object", get, 404, "NoSuchKey", ErrNotFound},
+		{"unavailable", put, 503, "SlowDown", ErrUnavailable},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				answerError(w, c.status, c.code, "refused")
+			})
+			err := c.op(openAt(t, srv.URL, ""))
+			if !errors.Is(err, c.want) {
+				t.Fatalf("got %v, want %v", err, c.want)
+			}
+			// A retried conditional write could report its own success as a
+			// lost race.
+			if n := requests.Load(); n != 1 {
+				t.Errorf("%d requests, want 1", n)
+			}
+		})
+	}
+
+	t.Run("delete of a missing object", func(t *testing.T) {
+		srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			answerError(w, 404, "NoSuchKey", "gone")
+		})
+		if err := del(openAt(t, srv.URL, "")); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("closed connection", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		})
+		err := put(openAt(t, srv.URL, ""))
+		if !errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPrecondition) {
+			t.Fatalf("got %v, want ErrUnavailable", err)
+		}
+		if n := requests.Load(); n != 1 {
+			t.Errorf("%d requests, want 1", n)
+		}
+	})
+
+	t.Run("certificate not trusted", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			answerObject(w)
+		}))
+		t.Cleanup(srv.Close)
+		if err := put(openAt(t, srv.URL, "")); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("got %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("answer without an ETag", func(t *testing.T) {
+		srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Last-Modified", "Thu, 01 Jan 1970 00:00:00 GMT")
+		})
+		s := openAt(t, srv.URL, "")
+		if err := put(s); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("put: %v, want ErrUnavailable", err)
+		}
+		if err := get(s); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("get: %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestS3_CancelledPutIsNotARefusal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	srv := fakeServer(t, func(http.ResponseWriter, *http.Request) {
+		cancel() // the request arrived; its answer never will
+		<-release
+	})
+	t.Cleanup(func() { close(release) }) // runs before srv.Close
+	_, _, err := openAt(t, srv.URL, "").Put(ctx, "n", []byte("x"), Cond{IfNoneMatch: true})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrPrecondition) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
+
+func TestS3_ErrorsHideSecrets(t *testing.T) {
+	leak := testAccess + " " + testSecret
+	handlers := map[string]http.HandlerFunc{
+		"in the message": func(w http.ResponseWriter, _ *http.Request) {
+			answerError(w, 403, "AccessDenied", leak)
+		},
+		"as the code": func(w http.ResponseWriter, _ *http.Request) {
+			answerError(w, 400, testSecret, leak)
+		},
+		"in a body that is not XML": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(400)
+			fmt.Fprint(w, leak)
+		},
+		"in the error headers": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("x-minio-error-code", testAccess)
+			w.Header().Set("x-minio-error-desc", leak)
+			w.WriteHeader(400)
+		},
+	}
+	for name, h := range handlers {
+		for opName, op := range map[string]func(Store) error{"put": put, "get": get, "list": list, "delete": del} {
+			t.Run(name+"/"+opName, func(t *testing.T) {
+				err := op(openAt(t, fakeServer(t, h).URL, ""))
+				if err == nil {
+					t.Fatal("no error")
+				}
+				if msg := err.Error(); strings.Contains(msg, testAccess) || strings.Contains(msg, testSecret) {
+					t.Fatalf("the error holds a key: %s", msg)
+				}
+			})
+		}
+	}
+
+	// A real key has no hyphen, so it can look like an S3 code.
+	t.Run("a key that looks like a code", func(t *testing.T) {
+		const secret = "CANARYSECRET"
+		srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			answerError(w, 400, secret, "")
+		})
+		s, err := OpenS3(Config{
+			Endpoint: srv.URL, Region: "us-east-1", Bucket: testBucket,
+			AccessKey: testAccess, SecretKey: secret,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := put(s); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("the error holds the key: %v", err)
+		}
+	})
+}
+
+func TestS3_NoRedirectToOtherHost(t *testing.T) {
+	var reached atomic.Int32
+	other := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		answerObject(w)
+	})
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	})
+	s := openAt(t, srv.URL, "")
+	for name, op := range map[string]func(Store) error{"put": put, "get": get} {
+		if err := op(s); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: %v, want ErrUnavailable", name, err)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("%d requests followed the redirect", n)
+	}
+}
+
+func TestS3_ConditionsAndETags(t *testing.T) {
+	var got http.Header
+	var path string
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		got, path = r.Header.Clone(), r.URL.Path
+		answerObject(w)
+	})
+	// An IP address and localhost both need path style: there is no
+	// bucket.localhost or bucket.127.0.0.1 to connect to.
+	for _, endpoint := range []string{srv.URL, strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)} {
+		s := openAt(t, endpoint, "pre/")
+		etag, _, err := s.Put(context.Background(), "v1/heads/x", []byte("x"), Cond{IfMatch: "abc"})
+		if err != nil || etag != "abc" {
+			t.Fatalf("%s: etag %q, err %v", endpoint, etag, err)
+		}
+		if path != "/"+testBucket+"/pre/v1/heads/x" {
+			t.Errorf("%s: path %q", endpoint, path)
+		}
+		if got.Get("If-Match") != `"abc"` || got.Get("If-None-Match") != "" {
+			t.Errorf("IfMatch sent %q / %q", got.Get("If-Match"), got.Get("If-None-Match"))
+		}
+		if err := put(s); err != nil {
+			t.Fatal(err)
+		}
+		if got.Get("If-None-Match") != "*" || got.Get("If-Match") != "" {
+			t.Errorf("IfNoneMatch sent %q / %q", got.Get("If-None-Match"), got.Get("If-Match"))
+		}
+	}
+}
+
+func TestS3_ServerTime(t *testing.T) {
+	dates := map[string]string{
+		"one":    "Fri, 02 Jan 1970 00:00:00 GMT",
+		"two":    "Sat, 03 Jan 1970 00:00:00 GMT",
+		"broken": "yesterday",
+		"none":   "",
+	}
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if date := dates[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]; date != "" {
+			w.Header().Set("Date", date)
+		} else {
+			w.Header()["Date"] = nil // stops net/http adding its own
+		}
+		answerObject(w)
+	})
+	s := openAt(t, srv.URL, "")
+	var wg sync.WaitGroup
+	for range 20 {
+		for name, date := range dates {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				want, _ := http.ParseTime(date) // zero for "broken" and "none"
+				_, at, err := s.Put(context.Background(), name, []byte("x"), Cond{})
+				if err != nil || !at.Equal(want) {
+					t.Errorf("%s: time %v, want %v, err %v", name, at, want, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+}
+
+func TestS3_GetStopsAtMax(t *testing.T) {
+	// No Content-Length, and no end: only a read that stops at max returns.
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		answerObject(w)
+		chunk := []byte(strings.Repeat("x", 4096))
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+	start := time.Now()
+	data, _, err := openAt(t, srv.URL, "").Get(context.Background(), "n", 10)
+	if !errors.Is(err, ErrTooLarge) || data != nil {
+		t.Fatalf("got %d bytes, %v; want ErrTooLarge", len(data), err)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatal("Get read on after max")
+	}
+}
+
+func TestS3_GetCutShortIsUnavailable(t *testing.T) {
+	srv := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		answerObject(w)
+		w.Header().Set("Content-Length", "100")
+		fmt.Fprint(w, "half")
+	})
+	data, _, err := openAt(t, srv.URL, "").Get(context.Background(), "n", 1000)
+	if !errors.Is(err, ErrUnavailable) || data != nil {
+		t.Fatalf("got %q, %v; want ErrUnavailable", data, err)
+	}
+}
+
+func TestS3_ListAddsAndRemovesPrefix(t *testing.T) {
+	var asked, key string
+	srv := fakeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = r.URL.Query().Get("prefix")
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>%s</Key>`+
+			`<ETag>"abc"</ETag><Size>3</Size><LastModified>1970-01-01T00:00:00Z</LastModified>`+
+			`</Contents></ListBucketResult>`, key)
+	})
+	s := openAt(t, srv.URL, "pre/")
+
+	key = "pre/v1/heads/x"
+	var got []Object
+	err := s.List(context.Background(), "v1/heads/", func(o Object) error {
+		got = append(got, o)
+		return nil
+	})
+	if err != nil || asked != "pre/v1/heads/" {
+		t.Fatalf("asked for %q, err %v", asked, err)
+	}
+	if len(got) != 1 || got[0].Name != "v1/heads/x" || got[0].ETag != "abc" || got[0].Size != 3 {
+		t.Fatalf("listed %+v", got)
+	}
+
+	key = "elsewhere/x"
+	if err := list(s); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a name outside the prefix: %v, want ErrUnavailable", err)
+	}
+}
+
+func TestTransferTimeout(t *testing.T) {
+	for size, want := range map[int64]time.Duration{
+		0:               30 * time.Second,
+		100<<10 - 1:     30 * time.Second,
+		100 << 10:       31 * time.Second,
+		100 * 100 << 10: 130 * time.Second,
+	} {
+		if got := transferTimeout(size); got != want {
+			t.Errorf("transferTimeout(%d) = %v, want %v", size, got, want)
+		}
+	}
+}
+
+func TestCheckEndpoint(t *testing.T) {
+	cases := []struct {
+		raw        string
+		ok, warned bool
+	}{
+		{"https://x", true, false},
+		{"https://x:9000/", true, false},
+		{"http://127.0.0.1:9000", true, true},
+		{"http://[::1]:9000", true, true},
+		{"http://localhost:9000", true, true},
+		{"http://192.168.1.5", true, true},
+		{"http://10.0.0.1", true, true},
+		{"http://example.com", false, false},
+		{"http://8.8.8.8", false, false},
+		{"ftp://x", false, false},
+		{"x", false, false},
+		{"", false, false},
+		{"https://", false, false},
+		{"https://:9000", false, false},
+		{"https://CANARY-user:CANARY-pass@host", false, false},
+		{"https://CANARY-user:CANARY-pass@host:bad", false, false},
+		{"https://host/path", false, false},
+		{"https://host?q=1", false, false},
+		{"https://host?", false, false},
+		{"https://host#f", false, false},
+	}
+	for _, c := range cases {
+		warning, err := CheckEndpoint(c.raw)
+		if (err == nil) != c.ok || (warning != "") != c.warned {
+			t.Errorf("CheckEndpoint(%q) = %q, %v", c.raw, warning, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "CANARY") {
+			t.Errorf("CheckEndpoint repeats the input: %v", err)
+		}
+	}
+}
+
+func TestOpenS3_Refuses(t *testing.T) {
+	good := Config{Endpoint: "https://x", Bucket: testBucket, AccessKey: testAccess, SecretKey: testSecret}
+	if _, err := OpenS3(good); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Config){
+		"plain http":    func(c *Config) { c.Endpoint = "http://example.com" },
+		"no bucket":     func(c *Config) { c.Bucket = "" },
+		"no access key": func(c *Config) { c.AccessKey = "" },
+		"no secret key": func(c *Config) { c.SecretKey = "" },
+	} {
+		c := good
+		change(&c)
+		if _, err := OpenS3(c); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

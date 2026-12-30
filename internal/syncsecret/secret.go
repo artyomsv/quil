@@ -5,16 +5,17 @@ package syncsecret
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
-	"github.com/artyomsv/quil/internal/atomicfile"
+	"github.com/artyomsv/quil/internal/fsync"
 	"github.com/artyomsv/quil/internal/ipc"
-	"github.com/artyomsv/quil/internal/persist"
 )
 
 // The name starts with "quil-" so that ipc.ProtectDir takes it for quil's own.
@@ -79,11 +80,11 @@ func Check(dir string) error {
 		return err
 	}
 	// The name is one that ProtectDir takes for quil's, if a crash leaves it.
-	f, err := os.CreateTemp(dir, "quil-check.*.tmp")
+	tmp, err := writeTemp(filepath.Join(dir, "quil-check"), []byte("quil"))
 	if err != nil {
 		return fmt.Errorf("write to the sync folder: %w", err)
 	}
-	if err := errors.Join(f.Close(), os.Remove(f.Name())); err != nil {
+	if err := errors.Join(flushNames(dir), os.Remove(tmp)); err != nil {
 		return fmt.Errorf("write to the sync folder: %w", err)
 	}
 	return nil
@@ -128,7 +129,12 @@ func Backup(dir string) (restore func() error, err error) {
 		case existed && err == nil && bytes.Equal(now, old):
 			return nil
 		case existed:
-			return write(path, old)
+			// The file is what it was, also when the disk cannot confirm it. After a
+			// power cut it would be the new one, which holds the old keys as well.
+			if err := write(path, old); !errors.Is(err, errNotConfirmed) {
+				return err
+			}
+			return nil
 		case errors.Is(err, fs.ErrNotExist):
 			return nil
 		}
@@ -136,17 +142,73 @@ func Backup(dir string) (restore func() error, err error) {
 	}, nil
 }
 
+// errNotConfirmed is a disk that may still lose what was written.
+var errNotConfirmed = fmt.Errorf("the disk with quil's folder cannot confirm that a file is saved, "+
+	"so a power cut could lose the sync keys (%w)", errors.ErrUnsupported)
+
+// write replaces the file at path and returns once the disk has it: config.toml
+// names a storage only after that. The steps are those of atomicfile, with two
+// more: the file belongs to this account alone from its first moment, and its
+// content is on the disk before it gets the name, so that a power cut leaves the
+// old keys or the new ones.
 func write(path string, data []byte) error {
-	if err := atomicfile.Write(path, data); err != nil {
+	// What a process that was killed here left behind holds keys too.
+	if old, err := filepath.Glob(path + ".*.tmp"); err == nil {
+		for _, tmp := range old {
+			os.Remove(tmp)
+		}
+	}
+	tmp, err := writeTemp(path, data)
+	if err != nil {
 		return fmt.Errorf("write the sync secrets: %w", err)
 	}
-	if err := ipc.ProtectFile(path); err != nil {
-		return fmt.Errorf("protect the sync secrets: %w", err)
+	// On Windows a rename fails while another program reads the old file.
+	if err = os.Rename(tmp, path); err != nil {
+		time.Sleep(50 * time.Millisecond)
+		err = os.Rename(tmp, path)
 	}
-	// Without this a power cut could keep the later save of config.toml and lose
-	// this one. Some disks cannot confirm a write; that is no reason to refuse them.
-	if err := persist.Flush(path); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("write the sync secrets: %w", err)
+	}
+	if err := flushNames(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("write the sync secrets to the disk: %w", err)
+	}
+	return nil
+}
+
+// writeTemp makes a new private file beside path, with data on the disk.
+func writeTemp(path string, data []byte) (tmp string, err error) {
+	tmp = path + "." + rand.Text() + ".tmp"
+	f, err := ipc.CreatePrivateFile(tmp)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// flushDirFn is a seam: a test's disk can confirm a write.
+var flushDirFn = fsync.Dir
+
+// flushNames has the disk confirm the names in dir, and dir's own, which can be
+// new. Further up nothing is: config.toml is beside dir, so a power cut that
+// takes the folder above takes both. All systems quil runs on have this call,
+// Windows as well (see internal/fsync); a disk that refuses it is an error.
+func flushNames(dir string) error {
+	for _, d := range []string{dir, filepath.Dir(dir)} {
+		if err := flushDirFn(d); errors.Is(err, errors.ErrUnsupported) {
+			return errNotConfirmed
+		} else if err != nil {
+			return err
+		}
 	}
 	return nil
 }

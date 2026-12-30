@@ -197,3 +197,67 @@ func TestSecrets_KeepsThePreviousStorage(t *testing.T) {
 		t.Error("the old secrets are still in the file")
 	}
 }
+
+// Every step before the last leaves the old secrets or the new ones, each file
+// is private from its first moment, and what a kill left is gone.
+func TestSecrets_WriteTemp(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sync")
+	if err := Save(dir, testSecrets("A"), nil); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, fileName)
+	tmp, err := writeTemp(path, []byte("CANARY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warning, err := ipc.DirAccessWarning(tmp); err != nil || warning != "" {
+		t.Errorf("the new file: warning %q, error %v", warning, err)
+	}
+	if !ipc.IsQuilHomeEntry(filepath.Base(tmp)) {
+		t.Errorf("ProtectDir would refuse a folder that holds %s", filepath.Base(tmp))
+	}
+	if err := Save(dir, testSecrets("B"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("the folder holds %d entries, want 1; error %v", len(entries), err)
+	}
+}
+
+// A disk that cannot confirm a write is refused, before and at the save. An undo
+// on it is no failure: the bytes are back.
+func TestSecrets_ADiskThatCannotConfirm(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sync")
+	a := testSecrets("A")
+	if err := Save(dir, a, nil); err != nil {
+		t.Fatal(err)
+	}
+	restore, err := Backup(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := flushDirFn
+	t.Cleanup(func() { flushDirFn = prev })
+	for _, failing := range []string{dir, filepath.Dir(dir)} {
+		flushDirFn = func(d string) error {
+			if d == failing {
+				return fmt.Errorf("TEST: %w", errors.ErrUnsupported)
+			}
+			return prev(d)
+		}
+		for name, try := range map[string]func() error{
+			"Check": func() error { return Check(dir) },
+			"Save":  func() error { return Save(dir, testSecrets("B"), &a) },
+		} {
+			if err := try(); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
+				t.Errorf("%s: %v, want a refusal", name, err)
+			}
+		}
+		if err := restore(); err != nil {
+			t.Errorf("restore: %v", err)
+		}
+		if got, err := Load(dir, a.Storage); err != nil || got != a {
+			t.Errorf("after the undo: equal %v, error %v", got == a, err)
+		}
+	}
+}

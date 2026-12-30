@@ -95,3 +95,16 @@ func TestUp_TopDirectoryOnce(t *testing.T) {
 	known.add(child, identify(dir)) // another directory had the name then
 	run(1, "a new directory with that name")
 }
+
+func TestFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "TEST-file")
+	if err := File(path); !os.IsNotExist(err) {
+		t.Errorf("a missing file: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("TEST"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := File(path); err != nil {
+		t.Errorf("a file: %v", err)
+	}
+}

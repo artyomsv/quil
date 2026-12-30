@@ -26,3 +26,19 @@ func TestSecrets_FileACLIsProtected(t *testing.T) {
 		t.Fatalf("the access list is inherited: %s", got)
 	}
 }
+
+// The new file has that list before it holds a key: until the rename it is only
+// a temporary one, and nothing would protect it later if a kill left it there.
+func TestSecrets_TempFileACLIsProtected(t *testing.T) {
+	tmp, err := writeTemp(filepath.Join(t.TempDir(), fileName), []byte("CANARY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(tmp, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sd.String(); !strings.HasPrefix(got, "D:P") {
+		t.Fatalf("the access list is inherited: %s", got)
+	}
+}

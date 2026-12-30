@@ -23,6 +23,21 @@ func Dir(path string) error {
 	return nil
 }
 
+// File flushes the content of the file at path and its name, and with it a
+// rename to that name. It does not look further up: use it when the directory
+// was there before. The error is errors.ErrUnsupported as for Dir.
+func File(path string) error {
+	// Opened for writing because Windows refuses to flush a read-only handle.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return Dir(filepath.Dir(path))
+}
+
 // Up flushes each directory and every one above it, because any of them can be
 // new. Links are resolved first: a new name is where the link leads.
 //

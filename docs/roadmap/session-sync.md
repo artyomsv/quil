@@ -57,10 +57,10 @@ reminder of what the session was about.
 
 `quil sync setup` (and the same steps from F1 → Settings → Sync):
 
-1. Enter the storage endpoint, bucket and access key.
-2. On the first PC, Quil creates a recovery key and shows it once. On another PC, the user
+1. Enter the storage endpoint, region, bucket, prefix, access key and secret key.
+2. Quil tests the storage: write, read, conditional write, delete.
+3. On the first PC, Quil creates a recovery key and shows it once. On another PC, the user
    enters the existing one.
-3. Quil tests the storage: write, read, conditional write, delete.
 
 The user must confirm that the recovery key is saved. **Without it nobody can open the data.**
 

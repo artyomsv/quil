@@ -43,11 +43,31 @@ type syncRig struct {
 	lines   []string
 	secrets []func() (string, error)
 
-	sent      []string
-	tested    ipc.SyncTestReqPayload
-	setupReq  ipc.SyncSetupReqPayload
-	note      string
-	noteAtReq string
+	sent     []string
+	tested   ipc.SyncTestReqPayload
+	setupReq ipc.SyncSetupReqPayload
+
+	// The terminal: its state, its signals and what the command exited with.
+	raw       atomic.Bool
+	rawErr    error
+	signals   chan os.Signal
+	exited    chan int
+	onSetup   func()
+	afterLine map[string]func()
+}
+
+// interrupt is Ctrl+C from outside, and returns when the handler has ended the
+// command: exitFn is stubbed and returns.
+func (r *syncRig) interrupt() {
+	r.signals <- os.Interrupt
+	select {
+	case code := <-r.exited:
+		if code != 1 {
+			r.t.Errorf("cancel exited with %d, want 1", code)
+		}
+	case <-time.After(10 * time.Second):
+		r.t.Error("Ctrl+C did not end the command")
+	}
 }
 
 func newSyncRig(t *testing.T) *syncRig {
@@ -66,17 +86,48 @@ func newSyncRig(t *testing.T) *syncRig {
 	})
 	syncRequestFn = r.request
 	syncIsTerminalFn = func(*os.File) bool { return true }
+	r.signals, r.exited = make(chan os.Signal, 1), make(chan int, 8)
+	prevSignals, prevGet, prevRestore, prevRaw, prevExit := syncSignalsFn, termGetStateFn, termRestoreFn, termMakeRawFn, exitFn
+	t.Cleanup(func() {
+		syncSignalsFn, termGetStateFn, termRestoreFn, termMakeRawFn, exitFn = prevSignals, prevGet, prevRestore, prevRaw, prevExit
+	})
+	exitFn = func(c int) { r.exited <- c }
+	syncSignalsFn = func() (<-chan os.Signal, func()) { return r.signals, func() {} }
+	saved := &term.State{}
+	termGetStateFn = func() (*term.State, error) { return saved, nil }
+	termRestoreFn = func(s *term.State) error {
+		if s != saved {
+			t.Error("restored another state than the one that was taken")
+		}
+		r.raw.Store(false)
+		return nil
+	}
+	termMakeRawFn = func() error {
+		if r.rawErr == nil {
+			r.raw.Store(true)
+		}
+		return r.rawErr
+	}
 	syncLineFn = func() (string, error) {
+		if r.raw.Load() {
+			t.Error("a visible line was read while the terminal was raw")
+		}
 		if len(r.lines) == 0 {
 			return "", io.EOF
 		}
 		v := r.lines[0]
 		r.lines = r.lines[1:]
+		if hook := r.afterLine[v]; hook != nil {
+			hook()
+		}
 		return v, nil
 	}
 	syncSecretFn = func() (string, error) {
+		if !r.raw.Load() {
+			t.Error("a secret was read while the terminal echoed")
+		}
 		if len(r.secrets) == 0 {
-			return "", io.EOF
+			return "", errNoEnter
 		}
 		next := r.secrets[0]
 		r.secrets = r.secrets[1:]
@@ -108,7 +159,9 @@ func (r *syncRig) request(msgType string, payload any) (*ipc.Message, error) {
 		return reply(r.t, ipc.MsgSyncTestResp, r.test), nil
 	case ipc.MsgSyncSetupReq:
 		r.setupReq = payload.(ipc.SyncSetupReqPayload)
-		r.noteAtReq = r.note
+		if r.onSetup != nil {
+			r.onSetup()
+		}
 		if r.setupErr != nil {
 			return nil, r.setupErr
 		}
@@ -125,9 +178,7 @@ func (r *syncRig) request(msgType string, payload any) (*ipc.Message, error) {
 	return nil, nil
 }
 
-func (r *syncRig) run() int {
-	return runSyncSetup(&r.out, &r.errOut, func(s string) { r.note = s })
-}
+func (r *syncRig) run() int { return runSyncSetupInterruptible(&r.out, &r.errOut) }
 
 func (r *syncRig) assertNoSetUp() {
 	r.t.Helper()
@@ -221,9 +272,8 @@ func TestSyncSetup_NewKeyFlow(t *testing.T) {
 	assertSays(t, out,
 		"This is your recovery key. Save it now, outside this PC.\n"+
 			"Without it, nobody can open your saved sessions. Quil cannot show it again.",
-		"scrollback", "Sync is set up. This preview does not save sessions yet.")
-	// Stopping now can leave the key on the storage.
-	assertSays(t, r.noteAtReq, "KEEP the recovery key")
+		"scrollback", "Sync is set up. This preview does not save sessions yet.",
+		"Paste each key only when its own prompt asks for it. Other prompts show what you type.")
 	for _, secret := range []string{syncTestAccess, syncTestSecret} {
 		if strings.Contains(out, secret) {
 			t.Errorf("%s was printed", secret)
@@ -281,9 +331,7 @@ func TestSyncSetup_InputEndsAfterKey(t *testing.T) {
 	if !syncShownKey.MatchString(r.out.String()) {
 		t.Fatal("the input ended before a key was shown")
 	}
-	assertSays(t, r.errOut.String(), "Nothing was saved.", "not in use")
-	// What Ctrl+C would print at the confirmation.
-	assertSays(t, r.note, "not in use")
+	assertSays(t, r.errOut.String(), "\nCancelled. "+syncNotSaved+" "+syncKeyNotInUse+"\n")
 }
 
 func TestSyncSetup_AlreadySetUpAsksFirst(t *testing.T) {
@@ -388,7 +436,21 @@ func TestSyncSetup_WarningAsksFirst(t *testing.T) {
 	if syncShownKey.MatchString(r.out.String()) {
 		t.Fatal("showed a key before the user agreed to continue")
 	}
+
+	r = newSyncRig(t)
+	r.test.Warning = "CANARY not encrypted"
+	r.lines = append(r.lines, "y")
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	if code := r.run(); code != 0 || countSent(r.sent, ipc.MsgSyncSetupReq) != 1 {
+		t.Fatalf("\"y\" did not continue: exit %d, sent %v: %s", code, r.sent, r.errOut.String())
+	}
 }
+
+// syncKeepText is written out: the words decide whether a user keeps a key.
+const syncKeepText = "KEEP the recovery key that was shown: the storage may already use it.\n" +
+	"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
+	"Use the same endpoint, bucket and prefix. Keep this key until a set-up of that same location has finished.\n" +
+	"Endpoint: https://s3.test.invalid\nBucket: TEST-bucket\nPrefix: quil\n"
 
 // What the user reads about a new key when the set-up did not succeed decides
 // whether they keep it.
@@ -416,6 +478,9 @@ func TestSyncSetup_WhatToDoWithTheNewKey(t *testing.T) {
 			}
 			got := r.errOut.String()
 			assertSays(t, got, c.want)
+			if c.want == keep {
+				assertSays(t, got, syncKeepText)
+			}
 			other := keep
 			if c.want == keep {
 				other = drop
@@ -451,7 +516,7 @@ func TestSync_StatusAndOff(t *testing.T) {
 	if code := runSyncCommand([]string{"quil", "sync", "off"}, &r.out, &r.errOut); code != 0 {
 		t.Fatalf("off: exit %d", code)
 	}
-	assertSays(t, r.out.String(), "Saving stops. The stored data and the keys stay.")
+	assertSays(t, r.out.String(), "Sync is off. The stored keys and the data on the storage stay.")
 }
 
 // newTypedSyncKey is a key made for the test, for a user to type.
@@ -477,7 +542,7 @@ func countSent(sent []string, msgType string) int {
 func TestSyncSetup_StoredValuesAreTheDefaults(t *testing.T) {
 	status := ipc.SyncStatusRespPayload{Enabled: true, SetUp: true, Endpoint: "https://old.test.invalid",
 		Region: "TEST-old-region", Bucket: "TEST-old-bucket", Prefix: "TEST/old"}
-	const moved = "This is another storage location."
+	const moved = "This is another storage location than before."
 	for _, c := range []struct {
 		name  string
 		lines []string
@@ -567,71 +632,256 @@ func TestSyncSetup_AsksForTheKeyAgain(t *testing.T) {
 	}
 }
 
-// stubTerminal stands in for the terminal's state calls and Ctrl+C. It returns
-// the number of restores so far, and the channel that carries the signals.
-func stubTerminal(t *testing.T) (restored func() int, signals chan os.Signal) {
-	t.Helper()
-	prevSignals, prevGet, prevRestore := syncSignalsFn, termGetStateFn, termRestoreFn
-	t.Cleanup(func() { syncSignalsFn, termGetStateFn, termRestoreFn = prevSignals, prevGet, prevRestore })
-	signals = make(chan os.Signal, 1)
-	syncSignalsFn = func() (<-chan os.Signal, func()) { return signals, func() {} }
-	saved := &term.State{}
-	termGetStateFn = func() (*term.State, error) { return saved, nil }
-	var n atomic.Int32
-	termRestoreFn = func(s *term.State) error {
-		if s != saved {
-			t.Error("restored another state than the one that was taken")
-		}
-		n.Add(1)
-		return nil
-	}
-	return func() int { return int(n.Load()) }, signals
-}
-
-func TestSyncSetup_TerminalRestoredAfterInput(t *testing.T) {
+func TestSyncSetup_TerminalRestored(t *testing.T) {
 	for name, last := range map[string]func(*syncRig) func() (string, error){
 		"normal input": func(r *syncRig) func() (string, error) { return r.typedKeyEnd },
 		"input error": func(*syncRig) func() (string, error) {
 			return func() (string, error) { return "", errors.New("CANARY read failed") }
 		},
+		"panic": func(*syncRig) func() (string, error) {
+			return func() (string, error) { panic("CANARY panic") }
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newSyncRig(t)
-			restored, _ := stubTerminal(t)
 			r.secrets = append(r.secrets, last(r))
 
-			runSyncCommand([]string{"quil", "sync", "setup"}, &r.out, &r.errOut)
-			if restored() != 1 {
-				t.Fatalf("restored %d times, want 1", restored())
+			func() {
+				defer func() { _ = recover() }()
+				runSyncCommand([]string{"quil", "sync", "setup"}, &r.out, &r.errOut)
+			}()
+			if r.raw.Load() {
+				t.Fatal("the terminal was left raw")
 			}
 		})
 	}
 }
 
-func TestSyncSetup_CtrlCRestoresTheTerminal(t *testing.T) {
+// With the echo on, or with no way back from raw mode, nothing secret is read.
+func TestSyncSetup_NoHiddenReadWithoutRawMode(t *testing.T) {
 	r := newSyncRig(t)
-	restored, signals := stubTerminal(t)
-	exited := make(chan int, 1)
-	prevExit := exitFn
-	exitFn = func(c int) { exited <- c }
-	t.Cleanup(func() { exitFn = prevExit })
-	// Ctrl+C while the confirmation of a new key is read.
+	r.rawErr = errors.New("CANARY no raw mode")
+
+	if code := r.run(); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if len(r.secrets) != 2 || countSent(r.sent, ipc.MsgSyncTestReq) != 0 {
+		t.Fatalf("read a secret: %d left, sent %v", len(r.secrets), r.sent)
+	}
+	assertSays(t, r.errOut.String(), "hide the input: CANARY no raw mode")
+}
+
+// The whole line: the main flow goes on here only because exitFn returns, and
+// whatever it printed then would contradict the cancel.
+const (
+	syncCancelledNotInUse = "\nCancelled. Nothing was saved. The recovery key that was shown is not in use. You can delete it.\n"
+	syncCancelledSending  = "\nCancelled. The daemon was still setting up.\n" + syncKeepText
+)
+
+// hookWriter runs a hook at the first write that holds mark.
+type hookWriter struct {
+	w    io.Writer
+	mark string
+	hook func()
+}
+
+func (h *hookWriter) Write(p []byte) (int, error) {
+	n, err := h.w.Write(p)
+	if h.hook != nil && strings.Contains(string(p), h.mark) {
+		hook := h.hook
+		h.hook = nil
+		hook()
+	}
+	return n, err
+}
+
+func TestSyncSetup_CancelDuringTheConfirmation(t *testing.T) {
+	r := newSyncRig(t)
+	// The right characters, returned after the signal.
 	r.secrets = append(r.secrets, func() (string, error) {
-		signals <- os.Interrupt
-		select {
-		case code := <-exited:
-			// Before this returns: the restore at the end has not run yet.
-			if code != 1 || restored() != 1 {
-				t.Errorf("exit %d after %d restores, want 1 after 1", code, restored())
-			}
-		case <-time.After(10 * time.Second):
-			t.Error("Ctrl+C did not end the command")
-		}
-		return "", io.EOF
+		r.interrupt()
+		return r.typedKeyEnd()
 	})
 
-	runSyncCommand([]string{"quil", "sync", "setup"}, &r.out, &r.errOut)
-	assertSays(t, r.errOut.String(), "Cancelled. Nothing was saved.", "is not in use")
+	r.run()
+	r.assertNoSetUp()
+	if got := r.errOut.String(); got != syncCancelledNotInUse {
+		t.Fatalf("said %q", got)
+	}
+	if r.raw.Load() {
+		t.Fatal("the terminal was left raw")
+	}
+}
+
+// A hidden line that did not end with Enter is a cancel, signal or not.
+func TestSyncSetup_HiddenInputWithoutEnterIsACancel(t *testing.T) {
+	r := newSyncRig(t)
+	r.secrets = append(r.secrets, func() (string, error) {
+		v, _ := r.typedKeyEnd()
+		return v, errNoEnter
+	})
+
+	r.run()
+	r.assertNoSetUp()
+	if got := r.errOut.String(); got != syncCancelledNotInUse {
+		t.Fatalf("said %q", got)
+	}
+	select {
+	case <-r.exited:
+	default:
+		t.Fatal("the command did not exit")
+	}
+}
+
+func TestSyncSetup_CancelBeforeTheRequest(t *testing.T) {
+	r := newSyncRig(t)
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	// Between the last answer and the request.
+	out := &hookWriter{w: &r.out, mark: "scrollback", hook: r.interrupt}
+
+	runSyncSetupInterruptible(out, &r.errOut)
+	r.assertNoSetUp()
+	if got := r.errOut.String(); got != syncCancelledNotInUse {
+		t.Fatalf("said %q", got)
+	}
+}
+
+func TestSyncSetup_CancelWhileSending(t *testing.T) {
+	r := newSyncRig(t)
+	r.secrets = append(r.secrets, r.typedKeyEnd)
+	var said string
+	r.onSetup = func() {
+		r.interrupt()
+		said = r.errOut.String()
+	}
+
+	r.run()
+	if said != syncCancelledSending {
+		t.Fatalf("said %q", said)
+	}
+}
+
+func TestSyncSetup_NoHiddenReadAfterACancel(t *testing.T) {
+	r := newSyncRig(t)
+	r.afterLine = map[string]func(){" TEST-bucket": r.interrupt}
+
+	r.run()
+	if len(r.secrets) != 2 || r.raw.Load() {
+		t.Fatalf("read a secret after the cancel: %d left", len(r.secrets))
+	}
+	if got := r.errOut.String(); got != "\nCancelled. Nothing was saved.\n" {
+		t.Fatalf("said %q", got)
+	}
+}
+
+// A signal that the handler has not taken yet stops the next step too.
+func TestSyncCancel_PendingSignal(t *testing.T) {
+	prevExit := exitFn
+	exitFn = func(int) {}
+	t.Cleanup(func() { exitFn = prevExit })
+	signals := make(chan os.Signal, 1)
+	var errOut bytes.Buffer
+	c := &syncCancel{signals: signals, restore: func() {}, errOut: &errOut, note: "CANARY before"}
+	signals <- os.Interrupt
+
+	if c.setNote("CANARY after") {
+		t.Fatal("went on with a cancel pending")
+	}
+	if got := errOut.String(); got != "\nCancelled. CANARY before\n" {
+		t.Fatalf("said %q", got)
+	}
+}
+
+func TestSyncSetup_EmptyKeyAnswers(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		keyExists bool
+		empty     int
+		code      int
+	}{
+		{"existing key after nine", true, 9, 0},
+		{"existing key, ten", true, 10, 1},
+		{"confirmation after nine", false, 9, 0},
+		{"confirmation, ten", false, 10, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSyncRig(t)
+			r.test.KeyExists = c.keyExists
+			for range c.empty {
+				r.secrets = append(r.secrets, r.typed(""))
+			}
+			if c.keyExists {
+				r.secrets = append(r.secrets, r.typed(newTypedSyncKey(t)))
+			} else {
+				// Two wrong ones after them: the empty answers used no try.
+				r.secrets = append(r.secrets, r.typed("wrong1"), r.typed("wrong2"), r.typedKeyEnd)
+			}
+
+			if code := r.run(); code != c.code {
+				t.Fatalf("exit %d, want %d: %s", code, c.code, r.errOut.String())
+			}
+			if c.code != 0 {
+				r.assertNoSetUp()
+				assertSays(t, r.errOut.String(), "10 empty answers in a row")
+			}
+		})
+	}
+}
+
+func TestSyncSetup_StoredValuesFromAHandEditedConfig(t *testing.T) {
+	r := newSyncRig(t)
+	r.status = ipc.SyncStatusRespPayload{Enabled: true, Endpoint: "https://old.test.invalid/",
+		Bucket: "TEST\x1b[2Jbucket", Prefix: " TEST/old/ ", Error: "CANARY\x1b[31m error"}
+	// A new bucket has to be typed, the others are kept.
+	r.lines = []string{"y", "", "", "TEST-new", ""}
+	r.test.KeyExists = true
+	r.secrets = append(r.secrets, r.typed(newTypedSyncKey(t)))
+
+	if code := r.run(); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.errOut.String())
+	}
+	out := r.out.String()
+	if strings.Contains(out, "\x1b") {
+		t.Fatalf("a control character reached the terminal:\n%q", out)
+	}
+	assertSays(t, out, "Sync is on, but its stored keys cannot be used", "Note: CANARY[31m error", "Bucket: ")
+	if strings.Contains(out, "Sync is already set up") || strings.Contains(out, "Bucket [") {
+		t.Fatalf("claimed a set-up, or offered the value that cannot be shown:\n%s", out)
+	}
+
+	// The same place written by hand is not another one.
+	r = newSyncRig(t)
+	r.status = ipc.SyncStatusRespPayload{SetUp: true, Endpoint: "https://old.test.invalid/", Bucket: " TEST-bucket ", Prefix: "/TEST/old/"}
+	r.lines = []string{"y", "https://old.test.invalid", "", "TEST-bucket", "TEST/old"}
+	r.test.KeyExists = true
+	r.secrets = append(r.secrets, r.typed(newTypedSyncKey(t)))
+	if code := r.run(); code != 0 || strings.Contains(r.out.String(), "another storage location") {
+		t.Fatalf("exit %d:\n%s", code, r.out.String())
+	}
+}
+
+func TestReadHiddenLine(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		err      error
+	}{
+		{"CANARY\r", "CANARY", nil},
+		{"CANARY\n", "CANARY", nil},
+		{"CANARX\x7fY\x08Y\r", "CANARY", nil},
+		{"typo\x15CANARY\r", "CANARY", nil},
+		{"\u00e9x\x7f\r", "\u00e9", nil},
+		// What was typed is not a value without Enter.
+		{"CANARY", "", errNoEnter},
+		{"CANARY\x03\r", "", errNoEnter},
+		{"CANARY\x04\r", "", errNoEnter},
+		{"CANARY\x1a\r", "", errNoEnter},
+		{"CANARY\x1c\r", "", errNoEnter},
+	} {
+		got, err := readHiddenLine(strings.NewReader(c.in))
+		if got != c.want || !errors.Is(err, c.err) {
+			t.Errorf("%q: got %q, %v", c.in, got, err)
+		}
+	}
 }
 
 // The next answer may be hidden input, so a line read must leave it unread.

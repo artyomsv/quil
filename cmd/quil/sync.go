@@ -7,15 +7,17 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/term"
 
 	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/syncformat"
+	"github.com/artyomsv/quil/internal/textsafe"
 )
 
 const (
@@ -29,6 +31,8 @@ const (
 	syncConfirmTries   = 3
 	// syncKeyTries is how often an existing recovery key is asked for.
 	syncKeyTries = 3
+	// syncEmptyAnswers is how many empty answers in a row end a key prompt.
+	syncEmptyAnswers = 10
 )
 
 // What the user reads about the recovery key and about what was saved. The key
@@ -42,7 +46,7 @@ const (
 	syncKeyNotInUse  = "The recovery key that was shown is not in use. You can delete it."
 	syncKeepShownKey = "KEEP the recovery key that was shown: the storage may already use it.\n" +
 		"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
-		"If it shows a new key instead, the old one is not in use."
+		"Use the same endpoint, bucket and prefix. Keep this key until a set-up of that same location has finished."
 	syncUnknownResult = "It is not known whether the set-up finished."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
 )
@@ -58,14 +62,17 @@ var (
 	}
 	termGetStateFn = func() (*term.State, error) { return term.GetState(os.Stdin.Fd()) }
 	termRestoreFn  = func(s *term.State) error { return term.Restore(os.Stdin.Fd(), s) }
+	// Raw, so that hidden input is read here and its end is known: see
+	// readHiddenLine. It also turns echo off.
+	termMakeRawFn = func() error {
+		_, err := term.MakeRaw(os.Stdin.Fd())
+		return err
+	}
 
 	syncRequestFn    = sendSyncRequest
 	syncIsTerminalFn = syncTerminalCheck
 	syncLineFn       = func() (string, error) { return readInputLine(os.Stdin) }
-	syncSecretFn     = func() (string, error) {
-		b, err := term.ReadPassword(os.Stdin.Fd())
-		return string(b), err
-	}
+	syncSecretFn     = func() (string, error) { return readHiddenLine(os.Stdin) }
 )
 
 func handleSync() { exitFn(runSyncCommand(os.Args, os.Stdout, os.Stderr)) }
@@ -97,11 +104,65 @@ func runSyncCommand(args []string, out, errOut io.Writer) int {
 	return 1
 }
 
-// runSyncSetupInterruptible runs the set-up and leaves the terminal as it found
-// it. ReadPassword restores it only when it returns, and a signal that ends the
-// process would leave the user's shell without echo.
+var (
+	// errNoEnter is hidden input that ended in any way but Enter: Ctrl+C,
+	// Ctrl+Break or the end of the input.
+	errNoEnter       = errors.New("the input ended without Enter")
+	errSyncCancelled = errors.New("cancelled")
+)
+
+// syncCancel is shared by the set-up and the signal handler, so that what a
+// cancel says stays true: the message, and whether a request still goes out,
+// are decided under one lock.
+type syncCancel struct {
+	mu      sync.Mutex
+	signals <-chan os.Signal
+	restore func()
+	errOut  io.Writer
+	// note is what is true if the command stops now.
+	note string
+	done bool
+}
+
+// cancel ends the command. It keeps the lock until the process has ended
+// (exitFn does not return), so nothing changes after the message.
+func (c *syncCancel) cancel() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cancelLocked()
+}
+
+func (c *syncCancel) cancelLocked() {
+	if c.done {
+		return
+	}
+	c.done = true
+	c.restore()
+	fmt.Fprintf(c.errOut, "\nCancelled. %s\n", c.note)
+	exitFn(1)
+}
+
+// step runs fn unless the command is cancelled. A signal that waits for the
+// handler cancels here.
+func (c *syncCancel) step(fn func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.signals) > 0 {
+		c.cancelLocked()
+	}
+	if c.done {
+		return false
+	}
+	fn()
+	return true
+}
+
+func (c *syncCancel) setNote(note string) bool { return c.step(func() { c.note = note }) }
+
+// runSyncSetupInterruptible runs the set-up with Ctrl+C handled, and leaves the
+// terminal as it found it: a process that ends during hidden input would leave
+// the user's shell without echo.
 func runSyncSetupInterruptible(out, errOut io.Writer) int {
-	var note atomic.Pointer[string]
 	// An error means stdin is no terminal: there is nothing to restore.
 	state, stateErr := termGetStateFn()
 	restore := func() {
@@ -113,6 +174,7 @@ func runSyncSetupInterruptible(out, errOut io.Writer) int {
 		}
 	}
 	signals, stop := syncSignalsFn()
+	c := &syncCancel{signals: signals, restore: restore, errOut: errOut, note: syncNotSaved}
 	done := make(chan struct{})
 	defer func() {
 		stop()
@@ -123,31 +185,27 @@ func runSyncSetupInterruptible(out, errOut io.Writer) int {
 		select {
 		case <-done:
 		case <-signals:
-			restore()
-			text := syncNotSaved
-			if p := note.Load(); p != nil {
-				text = *p
-			}
-			fmt.Fprintf(errOut, "\nCancelled. %s\n", text)
-			exitFn(1)
+			c.cancel()
 		}
 	}()
-	return runSyncSetup(out, errOut, func(s string) { note.Store(&s) })
+	return runSyncSetup(out, errOut, c, stateErr)
 }
 
-// runSyncSetup asks for the storage and its keys. onInterrupt receives, each
-// time it changes, what is true if the user stops the command now.
-func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
+// runSyncSetup asks for the storage and its keys. stateErr is why the terminal's
+// state is not known, when it is not.
+func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 	// Both: a redirected stdout would put a new recovery key in a file.
 	if !syncIsTerminalFn(os.Stdin) || !syncIsTerminalFn(os.Stdout) {
 		fmt.Fprintln(errOut, "quil sync setup needs a terminal, because it reads secrets as hidden input.\n"+
 			"Run it in a terminal window, without a pipe or a redirect.")
 		return 1
 	}
-	onInterrupt(syncNotSaved)
 
 	fail := func(err error) int {
-		fmt.Fprintf(errOut, "quil sync setup: %v\n%s\n", err, syncNotSaved)
+		// The cancel has said what there is to say.
+		if !errors.Is(err, errSyncCancelled) {
+			fmt.Fprintf(errOut, "quil sync setup: %v\n%s\n", err, syncNotSaved)
+		}
 		return 1
 	}
 	ask := func(prompt string) (string, error) {
@@ -157,10 +215,39 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 	}
 	askHidden := func(prompt string) (string, error) {
 		fmt.Fprint(out, prompt)
+		// Never read while the echo may be on, or while it could not be put back.
+		rawErr := stateErr
+		if !c.step(func() {
+			if rawErr == nil {
+				rawErr = termMakeRawFn()
+			}
+		}) {
+			return "", errSyncCancelled
+		}
+		if rawErr != nil {
+			return "", fmt.Errorf("hide the input: %w", rawErr)
+		}
 		v, err := syncSecretFn()
+		if errors.Is(err, errNoEnter) {
+			c.cancel()
+			return "", errSyncCancelled
+		}
+		if !c.step(c.restore) {
+			return "", errSyncCancelled
+		}
 		// The Enter that ends hidden input is not echoed either.
 		fmt.Fprintln(out)
 		return strings.TrimSpace(v), err
+	}
+	// askKeyText repeats a key prompt whose answer is empty, so that a stray
+	// Enter does not use up a try.
+	askKeyText := func(prompt string) (string, error) {
+		for range syncEmptyAnswers {
+			if v, err := askHidden(prompt); err != nil || v != "" {
+				return v, err
+			}
+		}
+		return "", fmt.Errorf("%d empty answers in a row", syncEmptyAnswers)
 	}
 	yes := func(prompt string) bool {
 		v, err := ask(prompt + " [y/N]: ")
@@ -174,11 +261,16 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		return fail(err)
 	}
 	if status.Error != "" {
-		fmt.Fprintf(out, "Note: %s\n", status.Error)
+		fmt.Fprintf(out, "Note: %s\n", textsafe.Strip(status.Error))
 	}
+	fmt.Fprintln(out, "Paste each key only when its own prompt asks for it. Other prompts show what you type.")
 	if status.SetUp || status.Enabled {
-		fmt.Fprintf(out, "Sync is already set up (endpoint %s, bucket %s, prefix %s).\n",
-			status.Endpoint, status.Bucket, status.Prefix)
+		what := "Sync is already set up"
+		if !status.SetUp {
+			what = "Sync is on, but its stored keys cannot be used"
+		}
+		fmt.Fprintf(out, "%s (endpoint %s, bucket %s, prefix %s).\n", what,
+			textsafe.Strip(status.Endpoint), textsafe.Strip(status.Bucket), textsafe.Strip(status.Prefix))
 		if !yes("Set it up again?") {
 			fmt.Fprintln(out, syncNotSaved)
 			return 0
@@ -189,9 +281,16 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 	// move sync to another place by accident. The keys are never offered.
 	stored := ipc.SyncStorage{Prefix: config.DefaultSyncPrefix}
 	if status.Endpoint != "" {
-		stored.Endpoint, stored.Region, stored.Bucket = status.Endpoint, status.Region, status.Bucket
+		// A hand-edited value that cannot be shown as it is, is not offered.
+		offer := func(v string) string {
+			if textsafe.HasStripped(v) {
+				return ""
+			}
+			return v
+		}
+		stored.Endpoint, stored.Region, stored.Bucket = offer(status.Endpoint), offer(status.Region), offer(status.Bucket)
 		if status.Prefix != "" {
-			stored.Prefix = status.Prefix
+			stored.Prefix = offer(status.Prefix)
 		}
 	}
 	askDefault := func(label, def, note string) (string, error) {
@@ -231,11 +330,16 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		}
 		*q.value = v
 	}
-	// Compared as the daemon stores them.
-	if status.Endpoint != "" && (strings.TrimSuffix(storage.Endpoint, "/") != stored.Endpoint ||
-		storage.Bucket != stored.Bucket || strings.Trim(storage.Prefix, "/") != stored.Prefix) {
-		fmt.Fprintln(out, "This is another storage location. Sessions saved in the old one stay there.")
+	if storage.Prefix == "" {
+		storage.Prefix = config.DefaultSyncPrefix
 	}
+	// Both sides as the daemon stores them.
+	location := syncLocation(storage.Endpoint, storage.Bucket, storage.Prefix)
+	if status.Endpoint != "" && location != syncLocation(status.Endpoint, status.Bucket, status.Prefix) {
+		fmt.Fprintln(out, "This is another storage location than before. What is in the old one stays there.")
+	}
+	keepKey := fmt.Sprintf("%s\nEndpoint: %s\nBucket: %s\nPrefix: %s", syncKeepShownKey,
+		textsafe.Strip(location[0]), textsafe.Strip(location[1]), textsafe.Strip(location[2]))
 
 	fmt.Fprintln(out, "Testing the storage. This can take up to a minute.")
 	var test ipc.SyncTestRespPayload
@@ -243,7 +347,7 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		return fail(err)
 	}
 	if test.Warning != "" {
-		fmt.Fprintf(out, "Warning: %s.\n", test.Warning)
+		fmt.Fprintf(out, "Warning: %s.\n", textsafe.Strip(test.Warning))
 	}
 	if test.Error != "" || test.Code != "" {
 		switch {
@@ -267,7 +371,7 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 	// askKey asks until the text is a recovery key; a typing error costs no request.
 	askKey := func() (string, error) {
 		for keyTries < syncKeyTries {
-			v, err := askHidden("Recovery key (input is hidden): ")
+			v, err := askKeyText("Recovery key (input is hidden): ")
 			if err != nil {
 				return "", fmt.Errorf("read the input: %w", err)
 			}
@@ -292,14 +396,19 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 			return fail(err)
 		}
 		text := key.Reveal()
-		onInterrupt(syncNotSaved + " " + syncKeyNotInUse)
+		if !c.setNote(syncNotSaved + " " + syncKeyNotInUse) {
+			return 1
+		}
 		fmt.Fprintf(out, "\n%s\n\n%s\n\n", syncKeyWarning, text)
 		notUsed := func(why string) int {
 			fmt.Fprintf(errOut, "quil sync setup: %s\n%s %s\n", why, syncNotSaved, syncKeyNotInUse)
 			return 1
 		}
 		for try := 1; ; try++ {
-			v, err := askHidden(fmt.Sprintf("Type the last %d characters of the key (input is hidden): ", syncConfirmChars))
+			v, err := askKeyText(fmt.Sprintf("Type the last %d characters of the key (input is hidden): ", syncConfirmChars))
+			if errors.Is(err, errSyncCancelled) {
+				return 1
+			}
 			if err != nil {
 				return notUsed("read the input: " + err.Error())
 			}
@@ -317,10 +426,13 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 
 	var setup ipc.SyncSetupRespPayload
 	for {
+		sending := "The daemon was still setting up.\n" + syncSeeStatus
 		if req.CreateKey {
-			onInterrupt("The daemon was still setting up.\n" + syncKeepShownKey)
-		} else {
-			onInterrupt("The daemon was still setting up.\n" + syncSeeStatus)
+			sending = "The daemon was still setting up.\n" + keepKey
+		}
+		// The last moment a cancel stops the request.
+		if !c.setNote(sending) {
+			return 1
 		}
 		fmt.Fprintln(out, "Setting up. This can take up to a minute.")
 		setup = ipc.SyncSetupRespPayload{}
@@ -334,7 +446,7 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 				fmt.Fprintln(errOut, "Sync was not set up.")
 			// The daemon may have done all of it and only the answer is missing.
 			case req.CreateKey:
-				fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncKeepShownKey)
+				fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, keepKey)
 			default:
 				fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncSeeStatus)
 			}
@@ -343,7 +455,9 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		if !test.KeyExists || setup.Code != ipc.SyncCodeWrongKey || keyTries == syncKeyTries {
 			break
 		}
-		onInterrupt(syncNotSaved)
+		if !c.setNote(syncNotSaved) {
+			return 1
+		}
 		fmt.Fprintln(out, "This is not the recovery key of this storage. Try again.")
 		v, err := askKey()
 		if err != nil {
@@ -358,7 +472,7 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		fmt.Fprintf(errOut, "%s\nSync was not set up.\n", syncFailureText(setup.Code, setup.FailedStep, setup.Error))
 		switch {
 		case setup.KeepKey:
-			fmt.Fprintln(errOut, syncKeepShownKey)
+			fmt.Fprintln(errOut, keepKey)
 		case req.CreateKey:
 			fmt.Fprintln(errOut, syncKeyNotInUse)
 		}
@@ -393,12 +507,12 @@ func syncFailureText(code, step, daemonText string) string {
 	case ipc.SyncCodeWrongKey:
 		return "This is not the recovery key of this storage. Run `quil sync setup` again and enter the right key."
 	case ipc.SyncCodeKeyExists:
-		return "Another PC made a recovery key on this storage meanwhile.\n" +
+		return "This storage got a recovery key meanwhile, from another PC or an earlier set-up.\n" +
 			"Run `quil sync setup` again and enter that key."
 	case ipc.SyncCodeBusy:
 		return "Another sync set-up, test or off is running. Try again when it has finished."
 	}
-	return daemonText
+	return textsafe.Strip(daemonText)
 }
 
 func runSyncStatus(out, errOut io.Writer) int {
@@ -410,7 +524,7 @@ func runSyncStatus(out, errOut io.Writer) int {
 	// An error with nothing else is a config the daemon could not read: it does
 	// not know whether sync is on.
 	if p.Error != "" && !p.Enabled && p.Endpoint == "" {
-		fmt.Fprintf(errOut, "quil sync status: %s\n", p.Error)
+		fmt.Fprintf(errOut, "quil sync status: %s\n", textsafe.Strip(p.Error))
 		return 1
 	}
 	if p.Enabled {
@@ -422,7 +536,7 @@ func runSyncStatus(out, errOut io.Writer) int {
 		{"Endpoint", p.Endpoint}, {"Bucket", p.Bucket}, {"Prefix", p.Prefix}, {"Error", p.Error},
 	} {
 		if line[1] != "" {
-			fmt.Fprintf(out, "%s: %s\n", line[0], line[1])
+			fmt.Fprintf(out, "%s: %s\n", line[0], textsafe.Strip(line[1]))
 		}
 	}
 	return 0
@@ -442,7 +556,7 @@ func runSyncOff(out, errOut io.Writer) int {
 		fmt.Fprintf(errOut, "quil sync off: %s\n", syncFailureText(p.Code, "", p.Error))
 		return 1
 	}
-	fmt.Fprintln(out, "Sync is off. Saving stops. The stored data and the keys stay.")
+	fmt.Fprintln(out, "Sync is off. The stored keys and the data on the storage stay.")
 	return 0
 }
 
@@ -491,6 +605,54 @@ func readInputLine(r io.Reader) (string, error) {
 			if errors.Is(err, io.EOF) && len(line) > 0 {
 				return string(line), nil
 			}
+			return "", err
+		}
+	}
+}
+
+// syncLocation is the place a set-up writes to, as the daemon stores it.
+func syncLocation(endpoint, bucket, prefix string) [3]string {
+	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if prefix == "" {
+		prefix = config.DefaultSyncPrefix
+	}
+	return [3]string{strings.TrimSuffix(strings.TrimSpace(endpoint), "/"), strings.TrimSpace(bucket), prefix}
+}
+
+// readHiddenLine reads one line from a terminal in raw mode. Only Enter ends it
+// with a value. The library's ReadPassword cannot say how its line ended: on
+// Windows Ctrl+Break ends a console read, and it returns what was typed so far
+// as if Enter had been pressed. In raw mode Ctrl+C is a byte and no signal.
+func readHiddenLine(r io.Reader) (string, error) {
+	var line []rune
+	var pending []byte
+	var b [1]byte
+	for {
+		n, err := r.Read(b[:])
+		if n > 0 {
+			switch b[0] {
+			case '\r', '\n':
+				return string(line), nil
+			case 0x03, 0x04, 0x1a, 0x1c: // Ctrl+C, Ctrl+D, Ctrl+Z, Ctrl+\
+				return "", errNoEnter
+			case 0x08, 0x7f: // Backspace
+				if len(line) > 0 {
+					line = line[:len(line)-1]
+				}
+			case 0x15: // Ctrl+U
+				line = line[:0]
+			default:
+				pending = append(pending, b[0])
+				if utf8.FullRune(pending) {
+					c, _ := utf8.DecodeRune(pending)
+					line, pending = append(line, c), pending[:0]
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return "", errNoEnter
+		}
+		if err != nil {
 			return "", err
 		}
 	}

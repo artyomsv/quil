@@ -32,6 +32,7 @@ type Config struct {
 	Reconnect    ReconnectConfig    `toml:"reconnect"`
 	Sandbox      SandboxConfig      `toml:"sandbox"`
 	Agents       AgentsConfig       `toml:"agents"`
+	Sync         SyncConfig         `toml:"sync"`
 	// Listener is the daemon's token-authenticated TCP listener.
 	Listener ListenerConfig `toml:"listener"`
 	// Destinations are the ADDITIONAL daemons this client attaches to beside
@@ -44,6 +45,29 @@ type Config struct {
 	// make one flag mean two different things.
 	Destinations []Destination `toml:"destinations"`
 }
+
+// SyncConfig is session sync's own section. The keys are not here: the
+// browser's Settings page reads this file, so they are in SyncDir
+// (internal/syncsecret). Only the daemon writes it, at set-up and off.
+type SyncConfig struct {
+	Enabled bool `toml:"enabled"`
+	// Endpoint is the S3-compatible storage's URL.
+	Endpoint string `toml:"endpoint"`
+	// Region "" asks the server.
+	Region string `toml:"region"`
+	Bucket string `toml:"bucket"`
+	// Prefix is the folder in the bucket, without slashes at its ends.
+	Prefix string `toml:"prefix"`
+	// SessionInterval is how often changed sessions are looked for.
+	SessionInterval string `toml:"session_interval"`
+}
+
+const (
+	// DefaultSyncPrefix is the folder used when none is named.
+	DefaultSyncPrefix = "quil"
+	// MinSyncSessionInterval keeps the check from running all the time.
+	MinSyncSessionInterval = 30 * time.Second
+)
 
 // ListenerConfig configures the loopback TCP listener.
 type ListenerConfig struct {
@@ -790,6 +814,7 @@ type KeybindingsConfig struct {
 
 func Default() Config {
 	return Config{
+		Sync: SyncConfig{Prefix: DefaultSyncPrefix, SessionInterval: "1m"},
 		Daemon: DaemonConfig{
 			SnapshotInterval:   "30s",
 			AutoStart:          true,
@@ -1228,6 +1253,11 @@ func EventsDir() string {
 // /clear, compaction, or /resume rotations.
 func SessionsDir() string {
 	return filepath.Join(QuilDir(), "sessions")
+}
+
+// SyncDir holds session sync's own files, among them its secrets.
+func SyncDir() string {
+	return filepath.Join(QuilDir(), "sync")
 }
 
 // ArchiveDir holds the archived agent sessions, one directory per entry

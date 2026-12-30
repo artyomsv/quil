@@ -116,6 +116,8 @@ type Daemon struct {
 	// looping the message would otherwise stack goroutines each running a full
 	// process enumeration.
 	killRunning atomic.Bool
+	// syncBusy single-flights session sync's set-up, test and off (sync_setup.go).
+	syncBusy atomic.Bool
 	// hellos records which conns identified themselves as quil processes.
 	hellos      *helloRegistry
 	collectorWG sync.WaitGroup
@@ -2103,6 +2105,16 @@ func (d *Daemon) handleMessage(conn *ipc.Conn, msg *ipc.Message) {
 		d.handleTokenListReq(conn, msg)
 	case ipc.MsgTokenRevokeReq:
 		d.handleTokenRevokeReq(conn, msg)
+
+	// Session sync set-up. All but the status carry keys: class local.
+	case ipc.MsgSyncTestReq:
+		d.handleSyncTestReq(conn, msg)
+	case ipc.MsgSyncSetupReq:
+		d.handleSyncSetupReq(conn, msg)
+	case ipc.MsgSyncOffReq:
+		d.handleSyncOffReq(conn, msg)
+	case ipc.MsgSyncStatusReq:
+		d.handleSyncStatusReq(conn, msg)
 
 	default:
 		d.replyError(conn, msg, ipc.ErrCodeUnknownType, "unknown message type")

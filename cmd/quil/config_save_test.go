@@ -58,3 +58,33 @@ func TestSaveExitConfig_RuntimeDestinationSurvives(t *testing.T) {
 		t.Fatalf("destinations %v, check %v", got.Destinations, got.Update.Check)
 	}
 }
+
+// The daemon writes [sync] at set-up, while a TUI that started before it holds a
+// config without one: its exit save must not put that back.
+func TestSaveExitConfig_KeepsSyncSetUpMeanwhile(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	path := config.ConfigPath()
+	launch := config.Default()
+	if err := config.Save(path, launch); err != nil {
+		t.Fatal(err)
+	}
+	want := config.SyncConfig{
+		Enabled: true, Endpoint: "https://TEST-storage", Region: "test-region",
+		Bucket: "test-bucket", Prefix: "test-prefix", SessionInterval: "5m",
+	}
+	if err := config.Mutate(path, func(c *config.Config) { c.Sync = want }); err != nil {
+		t.Fatal(err)
+	}
+	current := config.Clone(launch)
+	current.Logging.Level = "debug"
+	if err := saveExitConfig(path, launch, current); err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sync != want || got.Logging.Level != "debug" {
+		t.Fatalf("sync %+v, level %q", got.Sync, got.Logging.Level)
+	}
+}

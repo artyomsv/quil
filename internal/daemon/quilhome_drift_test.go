@@ -28,7 +28,7 @@ func TestQuilHomeEntriesKnownToProtectDir(t *testing.T) {
 		config.ProjectGroupsPath(), config.NotesDir(), config.NotesConflictsDir(),
 		config.AgentWorktreesPath(), config.ArchiveDir(),
 		config.SharedImportPath(), config.EventsDir(), config.SessionsDir(),
-		config.UpdateDir(), config.TemplatesPath(), config.BindingsPath(),
+		config.UpdateDir(), config.TemplatesPath(), config.BindingsPath(), config.SyncDir(),
 		config.RecentCWDsPath(""), config.RecentCWDsPath("user@host"),
 		config.SandboxImagePath(""), config.SandboxImagePath("user@host"),
 		config.RemoteProjectsPath(""), config.RemoteProjectsPath("user@host"),

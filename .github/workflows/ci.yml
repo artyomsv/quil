@@ -222,7 +222,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
         with:
           go-version: '1.25'
-      - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/...
+      - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/... ./internal/syncsecret/...
 
   changelog:
     if: github.event_name == 'pull_request'

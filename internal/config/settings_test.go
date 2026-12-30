@@ -78,6 +78,10 @@ func TestSettings_AcceptAndRefuse(t *testing.T) {
 		{"sandbox.default_image", strings.Repeat("é", 256), false, ""},
 		{"sandbox.sign_in", "shared", true, "shared"},
 		{"sandbox.sign_in", "magic", false, ""},
+		{"sync.session_interval", " 30s ", true, "30s"},
+		{"sync.session_interval", "5m", true, "5m"},
+		{"sync.session_interval", "29s", false, ""},
+		{"sync.session_interval", "often", false, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.key+"="+c.in, func(t *testing.T) {

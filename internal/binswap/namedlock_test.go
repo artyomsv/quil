@@ -222,3 +222,35 @@ func TestLockByName_ANumberAlwaysHasItsOwner(t *testing.T) {
 		}
 	}
 }
+
+// The folder can hold anything beside the lock: none of it is a number, and none
+// of it is removed.
+func TestLockByName_LeavesOtherFoldersAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "TEST.lock")
+	plantNumber(t, path, 3, "free")
+	old := time.Now().Add(-2 * keepNumbers)
+	others := []string{"1", "2", "99", "x.tmp", "OTHER.lock.1", "TEST.lock.01", "TEST.lock.1x", "TEST.lock"}
+	for _, name := range others {
+		other := filepath.Join(dir, name)
+		if err := os.Mkdir(other, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(other, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release, err := LockByName(path)
+	if err != nil {
+		t.Fatalf("blocked by a folder that is no lock: %v", err)
+	}
+	release()
+	for _, name := range others {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(numbered(path, 4)); err != nil {
+		t.Errorf("the lock was not taken as number 4: %v", err)
+	}
+}

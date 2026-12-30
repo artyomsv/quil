@@ -159,7 +159,10 @@ func numberTaken(name string) error {
 
 // numberOf is the number that the name of a file beside path has, 0 for none.
 func numberOf(path, name string) uint64 {
-	text, _ := strings.CutPrefix(name, filepath.Base(path)+".")
+	text, ok := strings.CutPrefix(name, filepath.Base(path)+".")
+	if !ok {
+		return 0
+	}
 	n, err := strconv.ParseUint(text, 10, 63)
 	if err != nil || strconv.FormatUint(n, 10) != text {
 		return 0

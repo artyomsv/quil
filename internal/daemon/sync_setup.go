@@ -148,7 +148,7 @@ func syncStatus() ipc.SyncStatusRespPayload {
 		return ipc.SyncStatusRespPayload{Error: "config.toml does not read; see quild.log"}
 	}
 	resp := ipc.SyncStatusRespPayload{
-		Enabled: cfg.Sync.Enabled, Endpoint: cfg.Sync.Endpoint, Bucket: cfg.Sync.Bucket, Prefix: cfg.Sync.Prefix,
+		Enabled: cfg.Sync.Enabled, Endpoint: cfg.Sync.Endpoint, Region: cfg.Sync.Region, Bucket: cfg.Sync.Bucket, Prefix: cfg.Sync.Prefix,
 	}
 	_, err = loadSyncSecrets(cfg.Sync)
 	switch {

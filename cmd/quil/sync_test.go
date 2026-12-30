@@ -9,9 +9,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/term"
 
 	"github.com/artyomsv/quil/internal/ipc"
+	"github.com/artyomsv/quil/internal/syncformat"
 )
 
 var syncShownKey = regexp.MustCompile(`AGE-SECRET-KEY-PQ-1[0-9A-Z]+`)
@@ -30,6 +35,8 @@ type syncRig struct {
 	status ipc.SyncStatusRespPayload
 	test   ipc.SyncTestRespPayload
 	setup  ipc.SyncSetupRespPayload
+	// setups, when not empty, answers the set-ups one by one instead.
+	setups []ipc.SyncSetupRespPayload
 	// setupErr stands for an answer to the set-up that never came.
 	setupErr error
 
@@ -104,6 +111,11 @@ func (r *syncRig) request(msgType string, payload any) (*ipc.Message, error) {
 		r.noteAtReq = r.note
 		if r.setupErr != nil {
 			return nil, r.setupErr
+		}
+		if len(r.setups) > 0 {
+			next := r.setups[0]
+			r.setups = r.setups[1:]
+			return reply(r.t, ipc.MsgSyncSetupResp, next), nil
 		}
 		return reply(r.t, ipc.MsgSyncSetupResp, r.setup), nil
 	case ipc.MsgSyncOffReq:
@@ -227,19 +239,20 @@ func TestSyncSetup_NewKeyFlow(t *testing.T) {
 func TestSyncSetup_ExistingKeyFlow(t *testing.T) {
 	r := newSyncRig(t)
 	r.test.KeyExists = true
-	r.secrets = append(r.secrets, r.typed("  CANARY-RECOVERY "))
+	key := newTypedSyncKey(t)
+	r.secrets = append(r.secrets, r.typed("  "+key+" "))
 
 	if code := r.run(); code != 0 {
 		t.Fatalf("exit %d: %s", code, r.errOut.String())
 	}
-	if r.setupReq.RecoveryKey != "CANARY-RECOVERY" || r.setupReq.CreateKey {
-		t.Fatalf("set-up key %q, create_key=%v", r.setupReq.RecoveryKey, r.setupReq.CreateKey)
+	if r.setupReq.RecoveryKey != key || r.setupReq.CreateKey {
+		t.Fatalf("the typed key was not sent as an existing one: create_key=%v", r.setupReq.CreateKey)
 	}
 	out := r.out.String()
 	if syncShownKey.MatchString(out) || strings.Contains(out, "This is your recovery key") {
 		t.Fatalf("offered a new key:\n%s", out)
 	}
-	if strings.Contains(out, "CANARY-RECOVERY") {
+	if strings.Contains(out, key) {
 		t.Fatal("the typed key was printed")
 	}
 }
@@ -439,6 +452,186 @@ func TestSync_StatusAndOff(t *testing.T) {
 		t.Fatalf("off: exit %d", code)
 	}
 	assertSays(t, r.out.String(), "Saving stops. The stored data and the keys stay.")
+}
+
+// newTypedSyncKey is a key made for the test, for a user to type.
+func newTypedSyncKey(t *testing.T) string {
+	t.Helper()
+	k, err := syncformat.NewKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k.Reveal()
+}
+
+func countSent(sent []string, msgType string) int {
+	n := 0
+	for _, s := range sent {
+		if s == msgType {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSyncSetup_StoredValuesAreTheDefaults(t *testing.T) {
+	status := ipc.SyncStatusRespPayload{Enabled: true, SetUp: true, Endpoint: "https://old.test.invalid",
+		Region: "TEST-old-region", Bucket: "TEST-old-bucket", Prefix: "TEST/old"}
+	const moved = "This is another storage location."
+	for _, c := range []struct {
+		name  string
+		lines []string
+		want  [4]string
+		moved bool
+	}{
+		{"Enter at every prompt", []string{"y", "", "", "", ""},
+			[4]string{status.Endpoint, status.Region, status.Bucket, status.Prefix}, false},
+		{"the same, written otherwise", []string{"y", status.Endpoint + "/", "-", "", "/TEST/old/"},
+			[4]string{status.Endpoint + "/", "", status.Bucket, "/TEST/old/"}, false},
+		{"another endpoint", []string{"y", "https://new.test.invalid", "", "", ""},
+			[4]string{"https://new.test.invalid", status.Region, status.Bucket, status.Prefix}, true},
+		{"another bucket", []string{"y", "", "", "TEST-new", ""},
+			[4]string{status.Endpoint, status.Region, "TEST-new", status.Prefix}, true},
+		{"another prefix", []string{"y", "", "", "", "TEST-new"},
+			[4]string{status.Endpoint, status.Region, status.Bucket, "TEST-new"}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSyncRig(t)
+			r.status, r.lines = status, c.lines
+			r.test.KeyExists = true
+			r.secrets = append(r.secrets, r.typed(newTypedSyncKey(t)))
+
+			if code := r.run(); code != 0 {
+				t.Fatalf("exit %d: %s", code, r.errOut.String())
+			}
+			got := r.setupReq.SyncStorage
+			if have := [4]string{got.Endpoint, got.Region, got.Bucket, got.Prefix}; have != c.want {
+				t.Fatalf("sent %v, want %v", have, c.want)
+			}
+			// The keys are asked for again, never taken from before.
+			if got.AccessKey != syncTestAccess || got.SecretKey != syncTestSecret {
+				t.Fatal("the storage keys are not the typed ones")
+			}
+			if said := strings.Contains(r.out.String(), moved); said != c.moved {
+				t.Fatalf("said %q: %v, want %v\n%s", moved, said, c.moved, r.out.String())
+			}
+		})
+	}
+}
+
+func TestSyncSetup_AsksForTheKeyAgain(t *testing.T) {
+	wrong := ipc.SyncSetupRespPayload{Code: ipc.SyncCodeWrongKey, Error: "CANARY"}
+	for _, c := range []struct {
+		name   string
+		typed  []string // "" stands for a key made for the test
+		setups []ipc.SyncSetupRespPayload
+		code   int
+		sent   int
+	}{
+		{"the storage refuses once", []string{"", ""}, []ipc.SyncSetupRespPayload{wrong, {}}, 0, 2},
+		{"not a key, then a key", []string{"CANARY-typo", "CANARY-typo", ""}, nil, 0, 1},
+		{"the third refusal ends it", []string{"", "", "", ""}, []ipc.SyncSetupRespPayload{wrong, wrong, wrong, {}}, 1, 3},
+		{"three texts that are no key", []string{"CANARY-a", "CANARY-b", "CANARY-c", ""}, nil, 1, 0},
+		{"both kinds count", []string{"CANARY-typo", "", "", ""}, []ipc.SyncSetupRespPayload{wrong, wrong, {}}, 1, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newSyncRig(t)
+			r.test.KeyExists = true
+			r.setups = c.setups
+			var last string
+			for _, v := range c.typed {
+				if v == "" {
+					v = newTypedSyncKey(t)
+				}
+				last = v
+				r.secrets = append(r.secrets, r.typed(v))
+			}
+
+			if code := r.run(); code != c.code {
+				t.Fatalf("exit %d, want %d: %s", code, c.code, r.errOut.String())
+			}
+			if n := countSent(r.sent, ipc.MsgSyncSetupReq); n != c.sent {
+				t.Fatalf("%d set-ups sent, want %d", n, c.sent)
+			}
+			// The other values are asked for once.
+			if n := strings.Count(r.out.String(), "Access key"); n != 1 || countSent(r.sent, ipc.MsgSyncTestReq) != 1 {
+				t.Fatalf("asked for the access key %d times", n)
+			}
+			if c.code == 0 && r.setupReq.RecoveryKey != last {
+				t.Fatal("the last typed key was not sent")
+			}
+			if c.code != 0 && (len(r.secrets) != 1 || strings.Contains(r.out.String(), syncDone)) {
+				t.Fatalf("%d answers left, want 1: not exactly three tries", len(r.secrets))
+			}
+		})
+	}
+}
+
+// stubTerminal stands in for the terminal's state calls and Ctrl+C. It returns
+// the number of restores so far, and the channel that carries the signals.
+func stubTerminal(t *testing.T) (restored func() int, signals chan os.Signal) {
+	t.Helper()
+	prevSignals, prevGet, prevRestore := syncSignalsFn, termGetStateFn, termRestoreFn
+	t.Cleanup(func() { syncSignalsFn, termGetStateFn, termRestoreFn = prevSignals, prevGet, prevRestore })
+	signals = make(chan os.Signal, 1)
+	syncSignalsFn = func() (<-chan os.Signal, func()) { return signals, func() {} }
+	saved := &term.State{}
+	termGetStateFn = func() (*term.State, error) { return saved, nil }
+	var n atomic.Int32
+	termRestoreFn = func(s *term.State) error {
+		if s != saved {
+			t.Error("restored another state than the one that was taken")
+		}
+		n.Add(1)
+		return nil
+	}
+	return func() int { return int(n.Load()) }, signals
+}
+
+func TestSyncSetup_TerminalRestoredAfterInput(t *testing.T) {
+	for name, last := range map[string]func(*syncRig) func() (string, error){
+		"normal input": func(r *syncRig) func() (string, error) { return r.typedKeyEnd },
+		"input error": func(*syncRig) func() (string, error) {
+			return func() (string, error) { return "", errors.New("CANARY read failed") }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newSyncRig(t)
+			restored, _ := stubTerminal(t)
+			r.secrets = append(r.secrets, last(r))
+
+			runSyncCommand([]string{"quil", "sync", "setup"}, &r.out, &r.errOut)
+			if restored() != 1 {
+				t.Fatalf("restored %d times, want 1", restored())
+			}
+		})
+	}
+}
+
+func TestSyncSetup_CtrlCRestoresTheTerminal(t *testing.T) {
+	r := newSyncRig(t)
+	restored, signals := stubTerminal(t)
+	exited := make(chan int, 1)
+	prevExit := exitFn
+	exitFn = func(c int) { exited <- c }
+	t.Cleanup(func() { exitFn = prevExit })
+	// Ctrl+C while the confirmation of a new key is read.
+	r.secrets = append(r.secrets, func() (string, error) {
+		signals <- os.Interrupt
+		select {
+		case code := <-exited:
+			// Before this returns: the restore at the end has not run yet.
+			if code != 1 || restored() != 1 {
+				t.Errorf("exit %d after %d restores, want 1 after 1", code, restored())
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("Ctrl+C did not end the command")
+		}
+		return "", io.EOF
+	})
+
+	runSyncCommand([]string{"quil", "sync", "setup"}, &r.out, &r.errOut)
+	assertSays(t, r.errOut.String(), "Cancelled. Nothing was saved.", "is not in use")
 }
 
 // The next answer may be hidden input, so a line read must leave it unread.

@@ -27,6 +27,8 @@ const (
 	syncRequestTimeout = 60 * time.Second
 	syncConfirmChars   = 6
 	syncConfirmTries   = 3
+	// syncKeyTries is how often an existing recovery key is asked for.
+	syncKeyTries = 3
 )
 
 // What the user reads about the recovery key and about what was saved. The key
@@ -47,8 +49,16 @@ const (
 
 func syncTerminalCheck(f *os.File) bool { return term.IsTerminal(f.Fd()) }
 
-// Seams for tests: the daemon and the terminal.
+// Seams for tests: the daemon, the terminal and Ctrl+C.
 var (
+	syncSignalsFn = func() (<-chan os.Signal, func()) {
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
+		return c, func() { signal.Stop(c) }
+	}
+	termGetStateFn = func() (*term.State, error) { return term.GetState(os.Stdin.Fd()) }
+	termRestoreFn  = func(s *term.State) error { return term.Restore(os.Stdin.Fd(), s) }
+
 	syncRequestFn    = sendSyncRequest
 	syncIsTerminalFn = syncTerminalCheck
 	syncLineFn       = func() (string, error) { return readInputLine(os.Stdin) }
@@ -87,29 +97,33 @@ func runSyncCommand(args []string, out, errOut io.Writer) int {
 	return 1
 }
 
-// runSyncSetupInterruptible runs the set-up with Ctrl+C handled. ReadPassword
-// restores the terminal only when it returns, and a signal that ends the
+// runSyncSetupInterruptible runs the set-up and leaves the terminal as it found
+// it. ReadPassword restores it only when it returns, and a signal that ends the
 // process would leave the user's shell without echo.
 func runSyncSetupInterruptible(out, errOut io.Writer) int {
 	var note atomic.Pointer[string]
 	// An error means stdin is no terminal: there is nothing to restore.
-	state, stateErr := term.GetState(os.Stdin.Fd())
-	signals := make(chan os.Signal, 1)
+	state, stateErr := termGetStateFn()
+	restore := func() {
+		if stateErr != nil {
+			return
+		}
+		if err := termRestoreFn(state); err != nil {
+			fmt.Fprintf(errOut, "\nquil sync setup: restore the terminal: %v\n", err)
+		}
+	}
+	signals, stop := syncSignalsFn()
 	done := make(chan struct{})
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer func() {
-		signal.Stop(signals)
+		stop()
 		close(done)
+		restore()
 	}()
 	go func() {
 		select {
 		case <-done:
 		case <-signals:
-			if stateErr == nil {
-				if err := term.Restore(os.Stdin.Fd(), state); err != nil {
-					fmt.Fprintf(errOut, "\nquil sync setup: restore the terminal: %v", err)
-				}
-			}
+			restore()
 			text := syncNotSaved
 			if p := note.Load(); p != nil {
 				text = *p
@@ -171,31 +185,56 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		}
 	}
 
+	// What was stored before is offered again, so that a new access key does not
+	// move sync to another place by accident. The keys are never offered.
+	stored := ipc.SyncStorage{Prefix: config.DefaultSyncPrefix}
+	if status.Endpoint != "" {
+		stored.Endpoint, stored.Region, stored.Bucket = status.Endpoint, status.Region, status.Bucket
+		if status.Prefix != "" {
+			stored.Prefix = status.Prefix
+		}
+	}
+	askDefault := func(label, def, note string) (string, error) {
+		if def != "" {
+			label += " [" + def + note + "]"
+		}
+		v, err := ask(label + ": ")
+		if v == "" {
+			v = def
+		}
+		return v, err
+	}
 	var storage ipc.SyncStorage
 	for _, q := range []struct {
-		prompt string
-		hidden bool
-		value  *string
+		value *string
+		read  func() (string, error)
 	}{
-		{"Endpoint (https://...): ", false, &storage.Endpoint},
-		{"Region (may be empty): ", false, &storage.Region},
-		{"Bucket: ", false, &storage.Bucket},
-		{"Prefix, the folder in the bucket [" + config.DefaultSyncPrefix + "]: ", false, &storage.Prefix},
-		{"Access key (input is hidden): ", true, &storage.AccessKey},
-		{"Secret key (input is hidden): ", true, &storage.SecretKey},
+		{&storage.Endpoint, func() (string, error) { return askDefault("Endpoint (https://...)", stored.Endpoint, "") }},
+		{&storage.Region, func() (string, error) {
+			// Enter keeps a stored region, so emptying it needs its own answer.
+			v, err := askDefault("Region (may be empty)", stored.Region, ", - for none")
+			if v == "-" {
+				v = ""
+			}
+			return v, err
+		}},
+		{&storage.Bucket, func() (string, error) { return askDefault("Bucket", stored.Bucket, "") }},
+		{&storage.Prefix, func() (string, error) {
+			return askDefault("Prefix, the folder in the bucket", stored.Prefix, "")
+		}},
+		{&storage.AccessKey, func() (string, error) { return askHidden("Access key (input is hidden): ") }},
+		{&storage.SecretKey, func() (string, error) { return askHidden("Secret key (input is hidden): ") }},
 	} {
-		read := ask
-		if q.hidden {
-			read = askHidden
-		}
-		v, err := read(q.prompt)
+		v, err := q.read()
 		if err != nil {
 			return fail(fmt.Errorf("read the input: %w", err))
 		}
 		*q.value = v
 	}
-	if storage.Prefix == "" {
-		storage.Prefix = config.DefaultSyncPrefix
+	// Compared as the daemon stores them.
+	if status.Endpoint != "" && (strings.TrimSuffix(storage.Endpoint, "/") != stored.Endpoint ||
+		storage.Bucket != stored.Bucket || strings.Trim(storage.Prefix, "/") != stored.Prefix) {
+		fmt.Fprintln(out, "This is another storage location. Sessions saved in the old one stay there.")
 	}
 
 	fmt.Fprintln(out, "Testing the storage. This can take up to a minute.")
@@ -224,11 +263,27 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 	}
 
 	req := ipc.SyncSetupReqPayload{SyncStorage: storage}
+	keyTries := 0
+	// askKey asks until the text is a recovery key; a typing error costs no request.
+	askKey := func() (string, error) {
+		for keyTries < syncKeyTries {
+			v, err := askHidden("Recovery key (input is hidden): ")
+			if err != nil {
+				return "", fmt.Errorf("read the input: %w", err)
+			}
+			keyTries++
+			if _, err := syncformat.ParseKey(v); err == nil {
+				return v, nil
+			}
+			fmt.Fprintln(out, "This is not a recovery key. It starts with AGE-SECRET-KEY-PQ-1.")
+		}
+		return "", fmt.Errorf("no right recovery key in %d tries", syncKeyTries)
+	}
 	if test.KeyExists {
 		fmt.Fprintln(out, "This storage already has a recovery key.")
-		v, err := askHidden("Recovery key (input is hidden): ")
+		v, err := askKey()
 		if err != nil {
-			return fail(fmt.Errorf("read the input: %w", err))
+			return fail(err)
 		}
 		req.RecoveryKey = v
 	} else {
@@ -260,28 +315,41 @@ func runSyncSetup(out, errOut io.Writer, onInterrupt func(string)) int {
 		req.RecoveryKey, req.CreateKey = text, true
 	}
 
-	if req.CreateKey {
-		onInterrupt("The daemon was still setting up.\n" + syncKeepShownKey)
-	} else {
-		onInterrupt("The daemon was still setting up.\n" + syncSeeStatus)
-	}
-	fmt.Fprintln(out, "Setting up. This can take up to a minute.")
 	var setup ipc.SyncSetupRespPayload
-	if err := syncCall(ipc.MsgSyncSetupReq, req, &setup); err != nil {
-		fmt.Fprintf(errOut, "quil sync setup: %v\n", err)
-		var notRun notRunError
-		switch {
-		case errors.As(err, &notRun) && req.CreateKey:
-			fmt.Fprintf(errOut, "Sync was not set up.\n%s\n", syncKeyNotInUse)
-		case errors.As(err, &notRun):
-			fmt.Fprintln(errOut, "Sync was not set up.")
-		// The daemon may have done all of it and only the answer is missing.
-		case req.CreateKey:
-			fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncKeepShownKey)
-		default:
-			fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncSeeStatus)
+	for {
+		if req.CreateKey {
+			onInterrupt("The daemon was still setting up.\n" + syncKeepShownKey)
+		} else {
+			onInterrupt("The daemon was still setting up.\n" + syncSeeStatus)
 		}
-		return 1
+		fmt.Fprintln(out, "Setting up. This can take up to a minute.")
+		setup = ipc.SyncSetupRespPayload{}
+		if err := syncCall(ipc.MsgSyncSetupReq, req, &setup); err != nil {
+			fmt.Fprintf(errOut, "quil sync setup: %v\n", err)
+			var notRun notRunError
+			switch {
+			case errors.As(err, &notRun) && req.CreateKey:
+				fmt.Fprintf(errOut, "Sync was not set up.\n%s\n", syncKeyNotInUse)
+			case errors.As(err, &notRun):
+				fmt.Fprintln(errOut, "Sync was not set up.")
+			// The daemon may have done all of it and only the answer is missing.
+			case req.CreateKey:
+				fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncKeepShownKey)
+			default:
+				fmt.Fprintf(errOut, "%s\n%s\n", syncUnknownResult, syncSeeStatus)
+			}
+			return 1
+		}
+		if !test.KeyExists || setup.Code != ipc.SyncCodeWrongKey || keyTries == syncKeyTries {
+			break
+		}
+		onInterrupt(syncNotSaved)
+		fmt.Fprintln(out, "This is not the recovery key of this storage. Try again.")
+		v, err := askKey()
+		if err != nil {
+			return fail(err)
+		}
+		req.RecoveryKey = v
 	}
 	if setup.Error != "" || setup.Code != "" {
 		if setup.FailedStep != "" {

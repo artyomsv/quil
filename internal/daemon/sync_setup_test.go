@@ -844,7 +844,7 @@ func TestSyncStatus_BrowserSeesNoSecrets(t *testing.T) {
 		fields = append(fields, field)
 	}
 	slices.Sort(fields)
-	if want := []string{"bucket", "enabled", "endpoint", "prefix", "set_up"}; !slices.Equal(fields, want) {
+	if want := []string{"bucket", "enabled", "endpoint", "prefix", "region", "set_up"}; !slices.Equal(fields, want) {
 		t.Fatalf("status fields = %v, want %v", fields, want)
 	}
 }

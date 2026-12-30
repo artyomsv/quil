@@ -80,6 +80,7 @@ type SyncStatusRespPayload struct {
 	Enabled  bool   `json:"enabled"`
 	SetUp    bool   `json:"set_up"`
 	Endpoint string `json:"endpoint,omitempty"`
+	Region   string `json:"region,omitempty"`
 	Bucket   string `json:"bucket,omitempty"`
 	Prefix   string `json:"prefix,omitempty"`
 	Error    string `json:"error,omitempty"`

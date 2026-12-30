@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -144,23 +145,8 @@ func (m *Model) persistDestination(dest string) {
 			return
 		}
 	}
-	m.cfg.Destinations = append(m.cfg.Destinations, config.Destination{Dest: dest})
-	// Read-modify-write, NOT a save of m.cfg. m.cfg is the launch-time
-	// snapshot, and the install that usually precedes this recorded the remote
-	// binary path into the same file moments ago — saving the snapshot whole
-	// would erase it and put the host back to offering an install it has
-	// already done. The in-memory append above still happens, because the
-	// idempotency check above reads it.
-	if err := config.Mutate(config.ConfigPath(), func(c *config.Config) {
-		for _, d := range c.Destinations {
-			if d.Dest == dest {
-				return
-			}
-		}
-		c.Destinations = append(c.Destinations, config.Destination{Dest: dest})
-	}); err != nil {
+	if err := m.changeDestination(config.DestinationOp{Dest: dest, Kind: config.DestinationAdd}); err != nil {
 		log.Printf("connect %s: could not record it in config: %v", dest, err)
-		m.retryAtExit(err)
 	}
 }
 
@@ -367,39 +353,39 @@ func (m *Model) disconnectDest(dest string) bool {
 // be written is a log line, not a failed disconnect — the host is already gone
 // from this session either way.
 func (m *Model) forgetDestination(dest string) {
-	kept := make([]config.Destination, 0, len(m.cfg.Destinations))
-	for _, d := range m.cfg.Destinations {
-		if d.Dest != dest {
-			kept = append(kept, d)
-		}
-	}
-	if len(kept) == len(m.cfg.Destinations) {
+	if !slices.ContainsFunc(m.cfg.Destinations, func(d config.Destination) bool { return d.Dest == dest }) {
 		return
 	}
-	m.cfg.Destinations = kept
-	// Read-modify-write for the same reason as persistDestination: a whole-file
-	// save from the launch-time snapshot reverts everything written since.
-	if err := config.Mutate(config.ConfigPath(), func(c *config.Config) {
-		out := make([]config.Destination, 0, len(c.Destinations))
-		for _, d := range c.Destinations {
-			if d.Dest != dest {
-				out = append(out, d)
-			}
-		}
-		c.Destinations = out
-	}); err != nil {
+	if err := m.changeDestination(config.DestinationOp{Dest: dest, Kind: config.DestinationRemove}); err != nil {
 		log.Printf("disconnect %s: could not remove it from config: %v", dest, err)
-		m.retryAtExit(err)
 	}
 }
 
-// retryAtExit leaves a change that another process's lock kept out of
-// config.toml to the save at exit, which writes everything m.cfg changed since
-// launch and does not depend on the lock. It reports whether err was that case.
-func (m *Model) retryAtExit(err error) bool {
-	if !errors.Is(err, config.ErrLocked) {
-		return false
+// changeDestination makes op in the Model's copy and in config.toml.
+//
+// The file is read and changed, NOT replaced by m.cfg. m.cfg is the launch-time
+// copy, and the install that usually precedes an add recorded the remote binary
+// path into the same file moments ago — saving the copy whole would erase it and
+// put the host back to offering an install it has already done.
+//
+// When the file cannot be written, op waits in pendingDests for the next change
+// or for the save at exit. Those that wait go first, or an old add could bring
+// back a host that was removed after it.
+func (m *Model) changeDestination(op config.DestinationOp) error {
+	op.Apply(&m.cfg)
+	ops := append(slices.Clone(m.pendingDests), op)
+	err := config.Mutate(config.ConfigPath(), func(c *config.Config) {
+		for _, op := range ops {
+			op.Apply(c)
+		}
+	})
+	if err != nil {
+		m.pendingDests = ops
+		return err
 	}
-	m.configChanged = true
-	return true
+	m.pendingDests = nil
+	return nil
 }
+
+// PendingDestinations is what changeDestination could not save, in order.
+func (m Model) PendingDestinations() []config.DestinationOp { return m.pendingDests }

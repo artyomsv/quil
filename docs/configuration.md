@@ -541,7 +541,7 @@ The sidebar's project groups (see [Features → Project groups](features.md#proj
 - **Edits via the F1 → Settings dialog** auto-save on TUI exit. The setter for each row flips `m.configChanged = true`; `main.go` writes the file atomically via temp + rename.
 - **Edits to `~/.quil/config.toml` while the TUI is open** are picked up on next launch — there is intentionally no live reload (would require re-plumbing the file handle owned by `main.go`).
 - **Atomic write** — Quil writes to a temporary file beside it (`config.toml.<number>.tmp`), then renames that over the target. A crash mid-write leaves the previous config intact.
-- **One save at a time** — every Quil process takes a lock (`config.toml.lock`) while it reads, changes and writes the file, so two saves at the same moment both count. The empty lock file stays; the system frees the lock when a process ends. An editor of your own does not take it.
+- **One save at a time** — every Quil process takes a lock (`config.toml.lock`) while it reads, changes and writes the file, so two saves at the same moment both count. No Quil process writes the file without it: a save that does not get the lock in time (2 seconds, 5 when a window closes) changes nothing and says so. The empty lock file stays; the system frees the lock when a process ends. On a disk without file locks (some network folders) Quil uses numbered files instead, `config.toml.lock.1` and so on; when one of them blocks a save although no Quil runs, the message names the file to delete. An editor of your own does not take the lock.
 
 ## `bindings.toml`
 

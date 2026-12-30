@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/artyomsv/quil/internal/binswap"
 	"github.com/artyomsv/quil/internal/config"
@@ -22,7 +26,7 @@ func TestSaveExitConfig_KeepsAConcurrentChange(t *testing.T) {
 	}
 	current := config.Clone(launch)
 	current.Logging.Level = "debug"
-	if err := saveExitConfig(path, launch, current); err != nil {
+	if err := saveExitConfig(path, launch, current, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := config.Load(path)
@@ -51,7 +55,7 @@ func TestSaveExitConfig_RuntimeDestinationSurvives(t *testing.T) {
 	if err := config.Mutate(path, func(c *config.Config) { c.Update.Check = !c.Update.Check }); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveExitConfig(path, launch, current); err != nil {
+	if err := saveExitConfig(path, launch, current, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := config.Load(path)
@@ -78,7 +82,7 @@ func TestSaveExitConfig_KeepsSyncSetUpMeanwhile(t *testing.T) {
 	}
 	current := config.Clone(launch)
 	current.Logging.Level = "debug"
-	if err := saveExitConfig(path, launch, current); err != nil {
+	if err := saveExitConfig(path, launch, current, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := config.Load(path)
@@ -90,9 +94,44 @@ func TestSaveExitConfig_KeepsSyncSetUpMeanwhile(t *testing.T) {
 	}
 }
 
-// A process that keeps the lock must not cost the user the change.
-func TestSaveExitConfig_SavesWhileAnotherProcessHoldsTheLock(t *testing.T) {
+// The exit comes while the set-up of sync is between its read and its write of
+// the file, for longer than a dialog waits: both changes are there at the end.
+func TestSaveExitConfig_OverlapsTheSetUpsCommit(t *testing.T) {
 	t.Setenv("QUIL_HOME", t.TempDir())
+	path := config.ConfigPath()
+	launch := config.Default()
+	if err := config.Save(path, launch); err != nil {
+		t.Fatal(err)
+	}
+	inside, setUp := make(chan struct{}), make(chan error, 1)
+	go func() {
+		setUp <- config.Mutate(path, func(c *config.Config) {
+			close(inside)
+			time.Sleep(2500 * time.Millisecond)
+			c.Sync.Enabled, c.Sync.Bucket = true, "test-bucket"
+		})
+	}()
+	<-inside
+	current := config.Clone(launch)
+	current.Logging.Level = "debug"
+	if err := saveExitConfig(path, launch, current, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-setUp; err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Load(path)
+	if err != nil || !got.Sync.Enabled || got.Sync.Bucket != "test-bucket" || got.Logging.Level != "debug" {
+		t.Fatalf("sync %+v, level %q, %v", got.Sync, got.Logging.Level, err)
+	}
+}
+
+// A lock that stays held: nothing is written past it, and the user is told.
+func TestSaveExitConfig_NeverPastAHeldLock(t *testing.T) {
+	t.Setenv("QUIL_HOME", t.TempDir())
+	prev := exitSaveWait
+	exitSaveWait = 100 * time.Millisecond
+	t.Cleanup(func() { exitSaveWait = prev })
 	path := config.ConfigPath()
 	release, err := binswap.LockFile(path + ".lock")
 	if err != nil {
@@ -102,10 +141,14 @@ func TestSaveExitConfig_SavesWhileAnotherProcessHoldsTheLock(t *testing.T) {
 	launch := config.Default()
 	current := config.Clone(launch)
 	current.Logging.Level = "debug"
-	if err := saveExitConfig(path, launch, current); err != nil {
-		t.Fatal(err)
+	err = saveExitConfig(path, launch, current, nil)
+	if !errors.Is(err, config.ErrLocked) {
+		t.Fatalf("got %v, want ErrLocked", err)
 	}
-	if got, err := config.Load(path); err != nil || got.Logging.Level != "debug" {
-		t.Fatalf("level %q, %v", got.Logging.Level, err)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("wrote config.toml: %v", err)
+	}
+	if text := exitSaveFailed(err); !strings.Contains(text, "was not saved") || strings.Contains(text, "\n") {
+		t.Errorf("the user reads %q", text)
 	}
 }

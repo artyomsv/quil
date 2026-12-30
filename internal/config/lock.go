@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -22,38 +21,45 @@ const (
 	lockSuffix = ".lock"
 
 	// lockWait is far more than one holder needs, which only reads and writes a
-	// small file, and short enough for a user who waits for a dialog or an exit.
+	// small file, and short enough for a user who waits for a dialog.
 	lockWait = 2 * time.Second
 	lockPoll = 20 * time.Millisecond
 )
 
 var (
-	// ErrLocked is a config that another process kept locked for all of
-	// lockWait. Nothing was changed.
+	// ErrLocked is a config that another process kept locked for all of the
+	// wait. Nothing was changed.
 	ErrLocked = errors.New("config.toml is being saved by another quil process; try again")
 	// ErrLoad is a config.toml that exists and cannot be read or parsed. It is
 	// never replaced.
 	ErrLoad = errors.New("load config")
 )
 
+// lockFileFn is a seam: a test's disk has locks.
+var lockFileFn = binswap.LockFile
+
 // lockConfig takes the lock for the config at path. The system drops it when
-// this process ends, also when it is killed.
-func lockConfig(path string) (release func(), err error) {
+// this process ends, also when it is killed. A disk without locks gets the lock
+// that is made of file names; every process on that disk does the same. Any
+// other failure is an error, because a save without the lock can undo another.
+func lockConfig(path string, wait time.Duration) (release func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create config dir: %w", err)
 	}
-	for end := time.Now().Add(lockWait); ; time.Sleep(lockPoll) {
-		release, err := binswap.LockFile(path + lockSuffix)
-		if err == nil {
+	take := lockFileFn
+	for end := time.Now().Add(wait); ; time.Sleep(lockPoll) {
+		release, err := take(path + lockSuffix)
+		switch {
+		case err == nil:
 			return release, nil
-		}
-		if !errors.Is(err, binswap.ErrLockHeld) {
-			// Some network disks have no locks. A save without one is what
-			// everybody had before; no save at all would be worse.
-			log.Printf("config: saving without a lock: %v", err)
-			return func() {}, nil
-		}
-		if time.Now().After(end) {
+		case errors.Is(err, errors.ErrUnsupported):
+			take = binswap.LockByName
+		case !errors.Is(err, binswap.ErrLockHeld):
+			return nil, fmt.Errorf("lock config.toml: %w", err)
+		case time.Now().After(end):
+			if err != binswap.ErrLockHeld { // it says which file is in the way
+				return nil, fmt.Errorf("%w: %v", ErrLocked, err)
+			}
 			return nil, ErrLocked
 		}
 	}
@@ -76,29 +82,24 @@ func lockConfig(path string) (release func(), err error) {
 // it is and nothing is written. fn must be quick, and must not call Update or
 // Mutate itself: the lock excludes its own process too.
 func Update(path string, fn func(*Config) error) (Config, error) {
-	release, err := lockConfig(path)
+	return update(path, lockWait, fn)
+}
+
+// Mutate is Update for a change that cannot fail.
+func Mutate(path string, fn func(*Config)) error { return MutateWithin(path, lockWait, fn) }
+
+// MutateWithin is Mutate with another limit for the wait for the lock.
+func MutateWithin(path string, wait time.Duration, fn func(*Config)) error {
+	_, err := update(path, wait, func(c *Config) error { fn(c); return nil })
+	return err
+}
+
+func update(path string, wait time.Duration, fn func(*Config) error) (Config, error) {
+	release, err := lockConfig(path, wait)
 	if err != nil {
 		return Config{}, err
 	}
 	defer release()
-	return updateUnlocked(path, fn)
-}
-
-// Mutate is Update for a change that cannot fail.
-func Mutate(path string, fn func(*Config)) error {
-	_, err := Update(path, func(c *Config) error { fn(c); return nil })
-	return err
-}
-
-// MutateWithoutLock is Mutate for the one caller that has no later moment to
-// try again: a TUI that exits while another process keeps the lock. A change
-// saved at the same moment may be lost; its own would be lost for certain.
-func MutateWithoutLock(path string, fn func(*Config)) error {
-	_, err := updateUnlocked(path, func(c *Config) error { fn(c); return nil })
-	return err
-}
-
-func updateUnlocked(path string, fn func(*Config) error) (Config, error) {
 	cfg, err := Load(path)
 	if err != nil && !os.IsNotExist(err) {
 		return Config{}, fmt.Errorf("%w: %w", ErrLoad, err)

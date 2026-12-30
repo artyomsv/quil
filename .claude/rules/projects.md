@@ -528,8 +528,9 @@ destinations and UI settings from its LAUNCH-TIME copy. Saving that copy
 reverted the path written seconds earlier, so each install ended by erasing its
 own result and the next launch offered it again. Three sites did it —
 `persistDestination`, `forgetDestination`, and the exit-time save, which fires
-on every exit once any setting has been touched. The exit save additionally
-restores `c.Remote` explicitly, naming the one section the Model does not own.
+on every exit once any setting has been touched. The exit save is a merge of the
+changed settings now, and a change of one destination is a `config.DestinationOp`
+replayed on the newest file, never the launch-time list.
 
 **A `Router.Remove` does not stop messages already buffered.** The stop channel
 covers a pump parked in `Receive`; a broadcast already in `r.in`, or one that

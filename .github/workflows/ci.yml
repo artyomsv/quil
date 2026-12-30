@@ -238,7 +238,7 @@ jobs:
           go-version: '1.25'
       - run: go test -timeout 300s ./internal/archive/... ./internal/fsync/... ./internal/syncsecret/...
       # The lock around every change of config.toml is one system call per platform.
-      - run: go test -timeout 120s -run "^(TestUpdate_|TestLockFile_)" ./internal/config/ ./internal/binswap/
+      - run: go test -timeout 120s -run "^(TestUpdate_|TestLockFile_|TestLockByName_)" ./internal/config/ ./internal/binswap/
 
   changelog:
     if: github.event_name == 'pull_request'

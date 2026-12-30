@@ -2,6 +2,7 @@ package tui
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/artyomsv/quil/internal/binswap"
@@ -126,18 +127,96 @@ func TestMutate_ReadsFromDiskNotFromTheCaller(t *testing.T) {
 	}
 }
 
-// Another process holds the config: the change waits for the save at exit
-// instead of being lost.
-func TestPersistDestination_ALockedConfigIsSavedAtExit(t *testing.T) {
+// Two TUIs start with the same hosts. One cannot save its change, because the
+// other holds the file; the other then saves its own. When the first one exits,
+// both changes are in the file.
+func TestDeferredDestinationChange_KeepsTheOtherTUIsChange(t *testing.T) {
+	a, b := config.Destination{Dest: "a"}, config.Destination{Dest: "b"}
+	for _, c := range []struct {
+		name     string
+		launch   []config.Destination
+		deferred func(*Model)
+		other    func(*Model)
+		want     []config.Destination
+	}{
+		{"add and add", nil,
+			func(m *Model) { m.persistDestination("b") }, func(m *Model) { m.persistDestination("a") },
+			[]config.Destination{a, b}},
+		{"remove and add", []config.Destination{a},
+			func(m *Model) { m.forgetDestination("a") }, func(m *Model) { m.persistDestination("b") },
+			[]config.Destination{b}},
+		{"pause and remove", []config.Destination{a, b},
+			func(m *Model) { m.persistDestPaused("a", true) }, func(m *Model) { m.forgetDestination("b") },
+			[]config.Destination{{Dest: "a", Paused: true}}},
+		{"resume and pause of another", []config.Destination{{Dest: "a", Paused: true}, b},
+			func(m *Model) { m.persistDestPaused("a", false) }, func(m *Model) { m.persistDestPaused("b", true) },
+			[]config.Destination{a, {Dest: "b", Paused: true}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := config.Default()
+			home.Destinations = c.launch
+			first, second, path := twoTUIs(t, home)
+			release := holdConfig(t, path)
+			c.deferred(first)
+			release()
+			c.other(second)
+			exitSave(t, path, home, first)
+			got, err := config.Load(path)
+			if err != nil || !slices.Equal(got.Destinations, c.want) {
+				t.Errorf("destinations %+v, %v; want %+v", got.Destinations, err, c.want)
+			}
+		})
+	}
+}
+
+// A change that waits goes before a later one, or the old add would bring back
+// the host that was removed after it.
+func TestDeferredDestinationChange_KeepsTheOrder(t *testing.T) {
+	home := config.Default()
+	m, _, path := twoTUIs(t, home)
+	release := holdConfig(t, path)
+	m.persistDestination("gpu01")
+	if !m.ConfigChanged() || len(m.PendingDestinations()) != 1 {
+		t.Fatalf("waiting: %+v; the exit saves nothing", m.PendingDestinations())
+	}
+	release()
+	m.forgetDestination("gpu01")
+	if m.ConfigChanged() {
+		t.Errorf("still waiting after a save: %+v", m.PendingDestinations())
+	}
+	exitSave(t, path, home, m)
+	if got, err := config.Load(path); err != nil || len(got.Destinations) != 0 {
+		t.Errorf("destinations %+v, %v; want none", got.Destinations, err)
+	}
+}
+
+func twoTUIs(t *testing.T, launch config.Config) (first, second *Model, path string) {
+	t.Helper()
 	t.Setenv("QUIL_HOME", t.TempDir())
-	release, err := binswap.LockFile(config.ConfigPath() + ".lock")
+	path = config.ConfigPath()
+	if err := config.Save(path, launch); err != nil {
+		t.Fatal(err)
+	}
+	// "TEST-home" is no host of the list: a pause of the home host is not saved.
+	return &Model{cfg: config.Clone(launch), homeDest: "TEST-home"}, &Model{cfg: config.Clone(launch), homeDest: "TEST-home"}, path
+}
+
+func holdConfig(t *testing.T, path string) (release func()) {
+	t.Helper()
+	release, err := binswap.LockFile(path + ".lock")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
-	m := &Model{cfg: config.Default()}
-	m.persistDestination("gpu01")
-	if !m.ConfigChanged() || len(m.Config().Destinations) != 1 {
-		t.Errorf("changed %v, destinations %v: the exit saves nothing", m.ConfigChanged(), m.Config().Destinations)
+	return release
+}
+
+// exitSave is what cmd/quil does with the final Model.
+func exitSave(t *testing.T, path string, launch config.Config, m *Model) {
+	t.Helper()
+	err := config.Mutate(path, func(c *config.Config) {
+		config.MergeChanged(c, launch, m.Config(), m.PendingDestinations())
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

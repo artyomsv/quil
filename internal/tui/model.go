@@ -1075,6 +1075,10 @@ type Model struct {
 	configChanged    bool        // true when config needs saving on exit
 	disclaimerTipIdx int         // random tip index for disclaimer dialog
 
+	// pendingDests are changes of [[destinations]] that are not in config.toml
+	// yet, in order (changeDestination).
+	pendingDests []config.DestinationOp
+
 	// whatsNew holds the release window the What's New dialog renders. Nil
 	// when the dialog has never been opened this session.
 	whatsNew         *changelog.Window
@@ -1815,7 +1819,7 @@ func (m Model) FlushNotes() {
 }
 
 // ConfigChanged reports whether the config was modified and needs saving.
-func (m Model) ConfigChanged() bool { return m.configChanged }
+func (m Model) ConfigChanged() bool { return m.configChanged || len(m.pendingDests) > 0 }
 
 // ApplyUpdateRequested reports whether the user confirmed applying the
 // staged update; main.go acts on it after the program exits.

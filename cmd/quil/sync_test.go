@@ -87,9 +87,9 @@ func newSyncRig(t *testing.T) *syncRig {
 	syncRequestFn = r.request
 	syncIsTerminalFn = func(*os.File) bool { return true }
 	r.signals, r.exited = make(chan os.Signal, 1), make(chan int, 8)
-	prevSignals, prevGet, prevRestore, prevRaw, prevExit := syncSignalsFn, termGetStateFn, termRestoreFn, termMakeRawFn, exitFn
+	prevSignals, prevGet, prevRestore, prevRaw, prevExit := syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn
 	t.Cleanup(func() {
-		syncSignalsFn, termGetStateFn, termRestoreFn, termMakeRawFn, exitFn = prevSignals, prevGet, prevRestore, prevRaw, prevExit
+		syncSignalsFn, termGetStateFn, termRestoreFn, termHideFn, exitFn = prevSignals, prevGet, prevRestore, prevRaw, prevExit
 	})
 	exitFn = func(c int) { r.exited <- c }
 	syncSignalsFn = func() (<-chan os.Signal, func()) { return r.signals, func() {} }
@@ -102,7 +102,7 @@ func newSyncRig(t *testing.T) *syncRig {
 		r.raw.Store(false)
 		return nil
 	}
-	termMakeRawFn = func() error {
+	termHideFn = func() error {
 		if r.rawErr == nil {
 			r.raw.Store(true)
 		}
@@ -274,6 +274,9 @@ func TestSyncSetup_NewKeyFlow(t *testing.T) {
 			"Without it, nobody can open your saved sessions. Quil cannot show it again.",
 		"scrollback", "Sync is set up. This preview does not save sessions yet.",
 		"Paste each key only when its own prompt asks for it. Other prompts show what you type.")
+	if strings.Contains(out, syncKeepLine) {
+		t.Error("told to keep the key twice")
+	}
 	for _, secret := range []string{syncTestAccess, syncTestSecret} {
 		if strings.Contains(out, secret) {
 			t.Errorf("%s was printed", secret)
@@ -305,6 +308,7 @@ func TestSyncSetup_ExistingKeyFlow(t *testing.T) {
 	if strings.Contains(out, key) {
 		t.Fatal("the typed key was printed")
 	}
+	assertSays(t, out, syncDone+"\n"+syncKeepLine+"\n")
 }
 
 func TestSyncSetup_WrongConfirmation(t *testing.T) {
@@ -446,10 +450,14 @@ func TestSyncSetup_WarningAsksFirst(t *testing.T) {
 	}
 }
 
+const syncKeepLine = "Keep your recovery key. Without it, nobody can open your saved sessions."
+
 // syncKeepText is written out: the words decide whether a user keeps a key.
 const syncKeepText = "KEEP the recovery key that was shown: the storage may already use it.\n" +
 	"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
-	"Use the same endpoint, bucket and prefix. Keep this key until a set-up of that same location has finished.\n" +
+	"Use the same endpoint, bucket and prefix.\n" +
+	"If that set-up accepts this key, it is your recovery key: keep it for good.\n" +
+	"It is not in use only if a set-up of that same location finishes with another key.\n" +
 	"Endpoint: https://s3.test.invalid\nBucket: TEST-bucket\nPrefix: quil\n"
 
 // What the user reads about a new key when the set-up did not succeed decides
@@ -674,7 +682,7 @@ func TestSyncSetup_NoHiddenReadWithoutRawMode(t *testing.T) {
 // The whole line: the main flow goes on here only because exitFn returns, and
 // whatever it printed then would contradict the cancel.
 const (
-	syncCancelledNotInUse = "\nCancelled. Nothing was saved. The recovery key that was shown is not in use. You can delete it.\n"
+	syncCancelledNotInUse = "\nCancelled. Nothing was saved. The new key shown above, in this run, is not in use. You can delete it.\n"
 	syncCancelledSending  = "\nCancelled. The daemon was still setting up.\n" + syncKeepText
 )
 
@@ -710,6 +718,11 @@ func TestSyncSetup_CancelDuringTheConfirmation(t *testing.T) {
 	}
 	if r.raw.Load() {
 		t.Fatal("the terminal was left raw")
+	}
+	// The set-up stops at the answer: the claim before the request would stop
+	// only the request.
+	if strings.Contains(r.out.String(), "scrollback") {
+		t.Fatalf("went on after the cancel:\n%s", r.out.String())
 	}
 }
 
@@ -857,6 +870,23 @@ func TestSyncSetup_StoredValuesFromAHandEditedConfig(t *testing.T) {
 	r.secrets = append(r.secrets, r.typed(newTypedSyncKey(t)))
 	if code := r.run(); code != 0 || strings.Contains(r.out.String(), "another storage location") {
 		t.Fatalf("exit %d:\n%s", code, r.out.String())
+	}
+}
+
+// A pasted "access\r\n" leaves the LF for the next prompt: it must not answer it.
+func TestSyncSetup_PastedCRLF(t *testing.T) {
+	r := newSyncRig(t)
+	r.test.KeyExists = true
+	key := newTypedSyncKey(t)
+	in := strings.NewReader(syncTestAccess + "\r\n" + syncTestSecret + "\r\n" + key + "\r\n")
+	syncSecretFn = func() (string, error) { return readHiddenLine(in) }
+
+	if code := r.run(); code != 0 {
+		t.Fatalf("exit %d: %s", code, r.errOut.String())
+	}
+	got := r.setupReq
+	if got.AccessKey != syncTestAccess || got.SecretKey != syncTestSecret || got.RecoveryKey != key {
+		t.Fatalf("sent access %q, secret %q", got.AccessKey, got.SecretKey)
 	}
 }
 

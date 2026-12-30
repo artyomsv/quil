@@ -42,11 +42,14 @@ const (
 	syncKeyWarning = "This is your recovery key. Save it now, outside this PC.\n" +
 		"Without it, nobody can open your saved sessions. Quil cannot show it again."
 	syncDone         = "Sync is set up. This preview does not save sessions yet."
+	syncKeepYourKey  = "Keep your recovery key. Without it, nobody can open your saved sessions."
 	syncNotSaved     = "Nothing was saved."
-	syncKeyNotInUse  = "The recovery key that was shown is not in use. You can delete it."
+	syncKeyNotInUse  = "The new key shown above, in this run, is not in use. You can delete it."
 	syncKeepShownKey = "KEEP the recovery key that was shown: the storage may already use it.\n" +
 		"Run `quil sync setup` again, and enter this key when it asks for one.\n" +
-		"Use the same endpoint, bucket and prefix. Keep this key until a set-up of that same location has finished."
+		"Use the same endpoint, bucket and prefix.\n" +
+		"If that set-up accepts this key, it is your recovery key: keep it for good.\n" +
+		"It is not in use only if a set-up of that same location finishes with another key."
 	syncUnknownResult = "It is not known whether the set-up finished."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
 )
@@ -62,12 +65,9 @@ var (
 	}
 	termGetStateFn = func() (*term.State, error) { return term.GetState(os.Stdin.Fd()) }
 	termRestoreFn  = func(s *term.State) error { return term.Restore(os.Stdin.Fd(), s) }
-	// Raw, so that hidden input is read here and its end is known: see
-	// readHiddenLine. It also turns echo off.
-	termMakeRawFn = func() error {
-		_, err := term.MakeRaw(os.Stdin.Fd())
-		return err
-	}
+	// Turns off echo and line input, so that hidden input is read here and its
+	// end is known: see readHiddenLine.
+	termHideFn = func() error { return hideSyncInput(os.Stdin.Fd()) }
 
 	syncRequestFn    = sendSyncRequest
 	syncIsTerminalFn = syncTerminalCheck
@@ -219,7 +219,7 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 		rawErr := stateErr
 		if !c.step(func() {
 			if rawErr == nil {
-				rawErr = termMakeRawFn()
+				rawErr = termHideFn()
 			}
 		}) {
 			return "", errSyncCancelled
@@ -321,8 +321,8 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 		{&storage.Prefix, func() (string, error) {
 			return askDefault("Prefix, the folder in the bucket", stored.Prefix, "")
 		}},
-		{&storage.AccessKey, func() (string, error) { return askHidden("Access key (input is hidden): ") }},
-		{&storage.SecretKey, func() (string, error) { return askHidden("Secret key (input is hidden): ") }},
+		{&storage.AccessKey, func() (string, error) { return askKeyText("Access key (input is hidden): ") }},
+		{&storage.SecretKey, func() (string, error) { return askKeyText("Secret key (input is hidden): ") }},
 	} {
 		v, err := q.read()
 		if err != nil {
@@ -479,6 +479,10 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, stateErr error) int {
 		return 1
 	}
 	fmt.Fprintln(out, syncDone)
+	// A new key was warned about when it was shown.
+	if !req.CreateKey {
+		fmt.Fprintln(out, syncKeepYourKey)
+	}
 	return 0
 }
 
@@ -619,10 +623,11 @@ func syncLocation(endpoint, bucket, prefix string) [3]string {
 	return [3]string{strings.TrimSuffix(strings.TrimSpace(endpoint), "/"), strings.TrimSpace(bucket), prefix}
 }
 
-// readHiddenLine reads one line from a terminal in raw mode. Only Enter ends it
-// with a value. The library's ReadPassword cannot say how its line ended: on
-// Windows Ctrl+Break ends a console read, and it returns what was typed so far
-// as if Enter had been pressed. In raw mode Ctrl+C is a byte and no signal.
+// readHiddenLine reads one line from a terminal that hideSyncInput prepared.
+// Only Enter ends it with a value. The library's ReadPassword cannot say how its
+// line ended: on Windows Ctrl+Break ends a console read, and it returns what was
+// typed so far as if Enter had been pressed. Ctrl+C is a byte on Unix; on
+// Windows it stays a signal, which the handler takes while the read waits.
 func readHiddenLine(r io.Reader) (string, error) {
 	var line []rune
 	var pending []byte

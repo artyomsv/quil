@@ -20,6 +20,8 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
+
+	"github.com/artyomsv/quil/internal/s3addr"
 )
 
 // Config names a bucket and the key that may use it.
@@ -61,45 +63,19 @@ type s3Store struct {
 	accessKey, secretKey string
 }
 
-// CheckEndpoint accepts https anywhere, and http only to this computer or a
-// private address, with a warning to show. Its errors do not repeat raw,
-// which may hold a password.
-func CheckEndpoint(raw string) (warning string, err error) {
-	u, err := url.Parse(raw)
-	switch {
-	case err != nil:
-		return "", errors.New("the endpoint is not a URL")
-	case u.Scheme != "https" && u.Scheme != "http":
-		return "", errors.New("the endpoint must start with https:// or http://")
-	case u.Hostname() == "":
-		return "", errors.New("the endpoint has no host")
-	case u.User != nil:
-		return "", errors.New("the endpoint must not hold a user name or password")
-	case u.Path != "" && u.Path != "/":
-		return "", errors.New("the endpoint must not have a path")
-	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
-		return "", errors.New("the endpoint must not have a query or a fragment")
-	case u.Scheme == "https":
-		return "", nil
-	}
-	// A host name can resolve anywhere, so only localhost is taken by name.
-	host := u.Hostname()
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback() && !ip.IsPrivate()) {
-		return "", errors.New("http:// is allowed only for localhost and private addresses; use https://")
-	}
-	return "the connection to the storage is not encrypted", nil
-}
+// CheckBucket is the check that OpenS3 makes of a bucket's name.
+func CheckBucket(name string) error { return s3utils.CheckValidBucketName(name) }
 
 // OpenS3 returns the Store for a bucket. It does not contact the server.
 func OpenS3(c Config) (Store, error) {
-	if _, err := CheckEndpoint(c.Endpoint); err != nil {
+	if _, err := s3addr.Check(c.Endpoint); err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
 	u, err := url.Parse(c.Endpoint)
 	if err != nil {
 		return nil, errors.New("open s3: the endpoint is not a URL")
 	}
-	if err := s3utils.CheckValidBucketName(c.Bucket); err != nil {
+	if err := CheckBucket(c.Bucket); err != nil {
 		return nil, fmt.Errorf("open s3: %w", err)
 	}
 	if c.AccessKey == "" || c.SecretKey == "" {
@@ -384,6 +360,9 @@ func (s *s3Store) openConns(ctx context.Context, name string, n int) error {
 	return nil
 }
 
+// errOutsidePrefix is a listing with a name that was not asked for.
+var errOutsidePrefix = fmt.Errorf("%w (the server listed a name outside the prefix)", ErrUnavailable)
+
 func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) error) error {
 	call, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -405,10 +384,12 @@ func (s *s3Store) List(ctx context.Context, prefix string, each func(Object) err
 		if err := ctx.Err(); err != nil {
 			return s.wrap(ctx, "list", err)
 		}
-		name, ok := strings.CutPrefix(o.Key, s.prefix)
-		if !ok {
-			return fmt.Errorf("s3 list: %w (the server listed a name outside the prefix)", ErrUnavailable)
+		// The whole prefix that was asked for: a storage that answers something else
+		// cannot be trusted with the rest of the listing either.
+		if !strings.HasPrefix(o.Key, opts.Prefix) {
+			return fmt.Errorf("s3 list: %w", errOutsidePrefix)
 		}
+		name := strings.TrimPrefix(o.Key, s.prefix)
 		if listed[name] {
 			return fmt.Errorf("s3 list: %w (the server listed a name twice)", ErrUnavailable)
 		}

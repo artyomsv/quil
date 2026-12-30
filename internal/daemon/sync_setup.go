@@ -14,16 +14,19 @@ import (
 	"github.com/artyomsv/quil/internal/config"
 	"github.com/artyomsv/quil/internal/ipc"
 	"github.com/artyomsv/quil/internal/objstore"
+	"github.com/artyomsv/quil/internal/persist"
+	"github.com/artyomsv/quil/internal/s3addr"
 	"github.com/artyomsv/quil/internal/syncformat"
 	"github.com/artyomsv/quil/internal/syncsecret"
 )
 
-// Seams for tests: the storage, and each step of the save.
+// Seams for tests: the storage, and each step of the save and of the status.
 var (
 	openStoreFn     = objstore.OpenS3
 	backupSecretsFn = syncsecret.Backup
 	saveSecretsFn   = syncsecret.Save
 	mutateConfigFn  = config.Mutate
+	loadConfigFn    = config.Load
 )
 
 const (
@@ -42,6 +45,18 @@ const (
 
 	maxSyncPrefix = 200
 
+	// maxSyncStatusReads is how many of the daemon's blocked file calls (browse.go)
+	// may be there before a status is refused; the rest stay for the dialogs.
+	maxSyncStatusReads = 4
+
+	// syncStopWait is what Stop gives a running set-up or test, counted from the
+	// start of Stop. Its requests to the storage are cancelled at once, so what
+	// remains is the removal of the test objects, for which Probe may take 15 s.
+	// `quil daemon restart` kills a daemon that has not ended after 5 s, and the
+	// rest of Stop needs part of those: a second is enough for a storage that
+	// answers, and a few small test objects left behind harm nobody.
+	syncStopWait = 2 * time.Second
+
 	syncSetUpAgain  = "run `quil sync setup` again"
 	syncKeyExistsAs = "this storage already has a recovery key; enter that key"
 	syncKeepKey     = "the storage may now use this recovery key; keep it and run quil sync setup again"
@@ -49,9 +64,12 @@ const (
 
 // runSync runs one set-up, test or off on its own goroutine, because it waits
 // for a network and a disk. One at a time for the whole daemon: two set-ups at
-// once could save the keys of one beside the address of the other.
+// once could save the keys of one beside the address of the other. After Stop
+// has begun to wait there is no slot any more.
 func runSync[T any](d *Daemon, conn *ipc.Conn, id, respType string, refuse func(code, text string) T, work func(context.Context) T) {
-	if !d.syncBusy.CompareAndSwap(false, true) {
+	select {
+	case d.syncSlot <- struct{}{}:
+	default:
 		respondTo(conn, id, respType, refuse(ipc.SyncCodeBusy,
 			"another sync set-up, test or off is running; try again when it has finished"))
 		return
@@ -60,7 +78,7 @@ func runSync[T any](d *Daemon, conn *ipc.Conn, id, respType string, refuse func(
 		var resp T
 		func() {
 			// Released before the answer, so that the next request can follow it.
-			defer d.syncBusy.Store(false)
+			defer func() { <-d.syncSlot }()
 			defer func() {
 				if r := recover(); r != nil {
 					// The type only: the value can quote what was sent.
@@ -81,6 +99,41 @@ func runSync[T any](d *Daemon, conn *ipc.Conn, id, respType string, refuse func(
 		}()
 		respondTo(conn, id, respType, resp)
 	}()
+}
+
+var errSyncStopping = errors.New("the daemon is stopping, so nothing was saved")
+
+// localSyncSave runs save, which only writes to this computer's disk, so that
+// Stop waits for it to the end. Once the daemon stops, none is started.
+func (d *Daemon) localSyncSave(save func() error) error {
+	d.syncSave.Lock()
+	defer d.syncSave.Unlock()
+	if d.shuttingDown() {
+		return errSyncStopping
+	}
+	return save()
+}
+
+// stopSync waits until a set-up, test or off has ended, but not longer than
+// until. A save that has started, or its undoing, is waited for in every case:
+// it is short, because the config's lock has a bound and the rest is two small
+// files. d.shutdown is closed already, which cancels the work and keeps
+// another save from starting.
+func (d *Daemon) stopSync(until time.Time) {
+	select {
+	case d.syncSlot <- struct{}{}: // kept: nothing may start any more
+		return
+	default:
+	}
+	timer := time.NewTimer(time.Until(until))
+	defer timer.Stop()
+	select {
+	case d.syncSlot <- struct{}{}:
+	case <-timer.C:
+		log.Print("stop: a sync set-up or test was still running; objects of the storage test may be left under v1/probe/")
+	}
+	d.syncSave.Lock()
+	defer d.syncSave.Unlock()
 }
 
 // logSyncFailure gives quild.log the cause of a failure. It takes no part of
@@ -111,13 +164,20 @@ func (d *Daemon) handleSyncTestReq(conn *ipc.Conn, msg *ipc.Message) {
 	})
 }
 
-func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
+// syncSetupNotes is what a set-up has to tell whatever comes after it, a panic
+// too.
+type syncSetupNotes struct {
 	// keepKey is true from the moment a write of the key object may have
-	// happened, so that every later failure says so, a panic too.
-	var keepKey bool
+	// happened.
+	keepKey bool
+	warning string
+}
+
+func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
+	var notes syncSetupNotes
 	refuse := func(code, text string) ipc.SyncSetupRespPayload {
-		resp := ipc.SyncSetupRespPayload{Code: code, Error: text, KeepKey: keepKey}
-		if keepKey {
+		resp := ipc.SyncSetupRespPayload{Code: code, Error: text, KeepKey: notes.keepKey, Warning: notes.warning}
+		if notes.keepKey {
 			resp.Error += "; " + syncKeepKey
 		}
 		return resp
@@ -128,7 +188,7 @@ func (d *Daemon) handleSyncSetupReq(conn *ipc.Conn, msg *ipc.Message) {
 		return
 	}
 	runSync(d, conn, msg.ID, ipc.MsgSyncSetupResp, refuse, func(ctx context.Context) ipc.SyncSetupRespPayload {
-		resp := setUpSync(ctx, req, &keepKey, refuse)
+		resp := d.setUpSync(ctx, req, &notes, refuse)
 		logSyncFailure("set-up", resp.FailedStep, resp.Code, resp.Error)
 		return resp
 	})
@@ -141,7 +201,9 @@ func (d *Daemon) handleSyncOffReq(conn *ipc.Conn, msg *ipc.Message) {
 		return ipc.SyncOffRespPayload{Code: code, Error: text}
 	}
 	runSync(d, conn, msg.ID, ipc.MsgSyncOffResp, refuse, func(context.Context) ipc.SyncOffRespPayload {
-		err := mutateConfigFn(config.ConfigPath(), func(c *config.Config) { c.Sync.Enabled = false })
+		err := d.localSyncSave(func() error {
+			return mutateConfigFn(config.ConfigPath(), func(c *config.Config) { c.Sync.Enabled = false })
+		})
 		if err != nil {
 			return refuse("", "turn sync off: "+err.Error())
 		}
@@ -149,21 +211,54 @@ func (d *Daemon) handleSyncOffReq(conn *ipc.Conn, msg *ipc.Message) {
 	})
 }
 
-// handleSyncStatusReq reads two small files and nothing from the network, so it
-// answers on the dispatch goroutine.
+// handleSyncStatusReq reads two small files and nothing from the network. It
+// does so on its own goroutine, because a disk can hang too and the conn's other
+// requests must not wait for it. Every status reads the files itself: one that
+// is asked for after the answer to a set-up or an off shows what that did.
 func (d *Daemon) handleSyncStatusReq(conn *ipc.Conn, msg *ipc.Message) {
-	respondTo(conn, msg.ID, ipc.MsgSyncStatusResp, syncStatus())
+	id := msg.ID
+	if !claimBlockingFSCallUpTo(maxSyncStatusReads) {
+		respondTo(conn, id, ipc.MsgSyncStatusResp,
+			ipc.SyncStatusRespPayload{Error: "the daemon is waiting for its disk; try again"})
+		return
+	}
+	go func() {
+		resp := func() ipc.SyncStatusRespPayload {
+			defer releaseBlockingFSCall()
+			return syncStatus()
+		}()
+		respondTo(conn, id, ipc.MsgSyncStatusResp, resp)
+	}()
 }
 
 func syncStatus() ipc.SyncStatusRespPayload {
-	cfg, err := config.Load(config.ConfigPath())
+	resp, err := readSyncStatus()
+	if errors.Is(err, errSyncOtherStorage) {
+		// A set-up that ended between the two reads looks like this once.
+		resp, _ = readSyncStatus()
+	}
+	return resp
+}
+
+// readSyncStatus also returns the error that resp.Error is made of.
+func readSyncStatus() (resp ipc.SyncStatusRespPayload, err error) {
+	cfg, err := loadConfigFn(config.ConfigPath())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("sync status: %v", err)
-		return ipc.SyncStatusRespPayload{Error: "config.toml does not read; see quild.log"}
+		return ipc.SyncStatusRespPayload{Error: "config.toml does not read; see quild.log"}, err
 	}
-	resp := ipc.SyncStatusRespPayload{
-		Enabled: cfg.Sync.Enabled, Endpoint: cfg.Sync.Endpoint, Region: cfg.Sync.Region, Bucket: cfg.Sync.Bucket, Prefix: cfg.Sync.Prefix,
+	resp.Enabled = cfg.Sync.Enabled
+	if neverSetUp(cfg.Sync) {
+		return resp, nil
 	}
+	// The file can be edited by hand, and an address can hold a password. Only
+	// what a set-up would accept goes to the client, which can be a read-only one.
+	storage := syncStorageOf(cfg.Sync)
+	if checked, err := checkSyncLocation(storage); err != nil || checked != storage {
+		resp.Error = errSyncLocation.Error()
+		return resp, errSyncLocation
+	}
+	resp.Endpoint, resp.Region, resp.Bucket, resp.Prefix = storage.Endpoint, storage.Region, storage.Bucket, storage.Prefix
 	_, err = loadSyncSecrets(cfg.Sync)
 	switch {
 	case err == nil:
@@ -172,25 +267,42 @@ func syncStatus() ipc.SyncStatusRespPayload {
 	case !errors.Is(err, fs.ErrNotExist):
 		resp.Error = err.Error()
 	}
-	return resp
+	return resp, err
 }
 
-var errSyncKeysUnusable = errors.New("the stored sync keys are missing or cannot be used; " + syncSetUpAgain)
+var (
+	errSyncKeysUnusable = errors.New("the stored sync keys are missing or cannot be used; " + syncSetUpAgain)
+	errSyncOtherStorage = errors.New("the stored keys belong to another storage than [sync] in config.toml names; " + syncSetUpAgain)
+	errSyncLocation     = errors.New("[sync] in config.toml names no valid storage; " + syncSetUpAgain)
+)
+
+func syncStorageOf(c config.SyncConfig) syncsecret.Storage {
+	return syncsecret.Storage{Endpoint: c.Endpoint, Region: c.Region, Bucket: c.Bucket, Prefix: c.Prefix}
+}
+
+// neverSetUp: [sync] names no storage. Secrets can be there all the same, from
+// a first set-up that ended before it saved the config.
+func neverSetUp(c config.SyncConfig) bool {
+	return !c.Enabled && c.Endpoint == "" && c.Bucket == ""
+}
 
 // loadSyncSecrets is the one way to the stored keys: it gives them only for the
 // storage that [sync] names, so that they are never sent to another. The error
 // is fs.ErrNotExist when sync was never set up. Its text holds no path: a
 // read-only client reads it.
 func loadSyncSecrets(c config.SyncConfig) (syncsecret.Secrets, error) {
-	s, err := syncsecret.Load(config.SyncDir())
+	if neverSetUp(c) {
+		return syncsecret.Secrets{}, fs.ErrNotExist
+	}
+	s, err := syncsecret.Load(config.SyncDir(), syncStorageOf(c))
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && !c.Enabled:
 		return syncsecret.Secrets{}, err
+	case errors.Is(err, syncsecret.ErrOtherStorage):
+		return syncsecret.Secrets{}, errSyncOtherStorage
 	case err != nil:
 		log.Printf("sync: %v", err)
 		return syncsecret.Secrets{}, errSyncKeysUnusable
-	case s.Storage != (syncsecret.Storage{Endpoint: c.Endpoint, Region: c.Region, Bucket: c.Bucket, Prefix: c.Prefix}):
-		return syncsecret.Secrets{}, errors.New("the stored keys belong to another storage than [sync] in config.toml names; " + syncSetUpAgain)
 	case s.AccessKey == "" || s.SecretKey == "":
 		return syncsecret.Secrets{}, errSyncKeysUnusable
 	}
@@ -204,66 +316,91 @@ func loadSyncSecrets(c config.SyncConfig) (syncsecret.Secrets, error) {
 type syncTarget struct {
 	storage syncsecret.Storage
 	config  objstore.Config
-	warning string
 }
+
+var errSyncControl = errors.New("a value holds a line break or another control character")
 
 // checkSyncStorage trims what was pasted and checks it. No error repeats a
 // value that was sent.
 func checkSyncStorage(s ipc.SyncStorage) (syncTarget, error) {
-	for _, v := range []*string{&s.Endpoint, &s.Region, &s.Bucket, &s.Prefix, &s.AccessKey, &s.SecretKey} {
-		*v = strings.TrimSpace(*v)
-		if strings.ContainsFunc(*v, unicode.IsControl) {
-			return syncTarget{}, errors.New("a value holds a line break or another control character")
-		}
+	access, secret := strings.TrimSpace(s.AccessKey), strings.TrimSpace(s.SecretKey)
+	if strings.ContainsFunc(access+secret, unicode.IsControl) {
+		return syncTarget{}, errSyncControl
 	}
-	s.Endpoint = strings.TrimSuffix(s.Endpoint, "/")
+	storage, err := checkSyncLocation(syncsecret.Storage{Endpoint: s.Endpoint, Region: s.Region, Bucket: s.Bucket, Prefix: s.Prefix})
+	if err != nil {
+		return syncTarget{}, err
+	}
+	if access == "" || secret == "" {
+		return syncTarget{}, errors.New("the access key and the secret key are both needed")
+	}
+	return syncTarget{
+		storage: storage,
+		config: objstore.Config{
+			Endpoint: storage.Endpoint, Region: storage.Region, Bucket: storage.Bucket, Prefix: storage.Prefix + "/",
+			AccessKey: access, SecretKey: secret,
+		},
+	}, nil
+}
+
+// checkSyncLocation returns s as it is stored: without the spaces of a paste,
+// and with the default prefix when it names none. The warning about http is the
+// client's to show, because it has to come before anything is sent.
+func checkSyncLocation(s syncsecret.Storage) (syncsecret.Storage, error) {
+	for _, v := range []*string{&s.Region, &s.Bucket, &s.Prefix} {
+		*v = strings.TrimSpace(*v)
+	}
+	s.Endpoint = s3addr.Clean(s.Endpoint)
+	if strings.ContainsFunc(s.Endpoint+s.Region+s.Bucket+s.Prefix, unicode.IsControl) {
+		return syncsecret.Storage{}, errSyncControl
+	}
 	s.Prefix = strings.Trim(s.Prefix, "/")
 	if s.Prefix == "" {
 		s.Prefix = config.DefaultSyncPrefix
 	}
-	warning, err := objstore.CheckEndpoint(s.Endpoint)
-	if err != nil {
-		return syncTarget{}, err
+	if _, err := s3addr.Check(s.Endpoint); err != nil {
+		return syncsecret.Storage{}, err
 	}
 	switch {
 	case strings.ContainsFunc(s.Region, unicode.IsSpace):
-		return syncTarget{}, errors.New("the region must not hold a space")
+		return syncsecret.Storage{}, errors.New("the region must not hold a space")
 	case s.Bucket == "":
-		return syncTarget{}, errors.New("the bucket is needed")
-	case s.AccessKey == "" || s.SecretKey == "":
-		return syncTarget{}, errors.New("the access key and the secret key are both needed")
+		return syncsecret.Storage{}, errors.New("the bucket is needed")
+	case objstore.CheckBucket(s.Bucket) != nil:
+		// The library's own text can quote the name.
+		return syncsecret.Storage{}, errors.New("the bucket's name is not valid: it has 3 to 63 letters, digits, dots and hyphens")
 	case len(s.Prefix) > maxSyncPrefix || !fs.ValidPath(s.Prefix) || s.Prefix == "." || strings.Contains(s.Prefix, `\`):
-		return syncTarget{}, fmt.Errorf("the prefix must be a path of at most %d bytes, with no empty, . or .. part and no backslash", maxSyncPrefix)
+		return syncsecret.Storage{}, fmt.Errorf("the prefix must be a path of at most %d bytes, with no empty, . or .. part and no backslash", maxSyncPrefix)
 	}
-	return syncTarget{
-		storage: syncsecret.Storage{Endpoint: s.Endpoint, Region: s.Region, Bucket: s.Bucket, Prefix: s.Prefix},
-		config: objstore.Config{
-			Endpoint: s.Endpoint, Region: s.Region, Bucket: s.Bucket, Prefix: s.Prefix + "/",
-			AccessKey: s.AccessKey, SecretKey: s.SecretKey,
-		},
-		warning: warning,
-	}, nil
+	return s, nil
 }
 
 // probeStorage opens the storage and tests it. step is the failed step of the
-// test, "" when the failure came before it.
-func probeStorage(ctx context.Context, c objstore.Config) (store objstore.Store, step string, err error) {
+// test, "" when the failure came before it. warning names what the test could
+// not remove again; it does not depend on the result.
+func probeStorage(ctx context.Context, c objstore.Config) (store objstore.Store, warning, step string, err error) {
 	// Probe gets the store itself: a wrapper would hide what lets its writers
 	// run at the same time.
 	store, err = openStoreFn(c)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, syncProbeDeadline)
 	defer cancel()
-	if err := objstore.Probe(ctx, store); err != nil {
+	left, err := objstore.Probe(ctx, store)
+	if left.Err != nil {
+		warning = fmt.Sprintf("the test could not delete all of its own objects (%v); you can delete the folder %s%s in the bucket",
+			left.Err, c.Prefix, left.Dir)
+		log.Printf("sync: %s", warning)
+	}
+	if err != nil {
 		var failed *objstore.ProbeError
 		if errors.As(err, &failed) {
 			step = failed.Step
 		}
-		return nil, step, err
+		return nil, warning, step, err
 	}
-	return store, "", nil
+	return store, warning, "", nil
 }
 
 // syncCode is the response Code for a storage's error. Unsuitable comes first:
@@ -285,6 +422,7 @@ func syncCode(err error) string {
 		{context.Canceled, ipc.SyncCodeUnavailable},
 		{syncformat.ErrWrongKey, ipc.SyncCodeWrongKey},
 		{errSyncKeyMissing, ipc.SyncCodeKeyMissing},
+		{errSyncStopping, ipc.SyncCodeUnavailable},
 	} {
 		if errors.Is(err, c.err) {
 			return c.code
@@ -304,7 +442,12 @@ var (
 // are looked for before the key: another PC's set-up, running now, writes its
 // key before any session, so sessions seen here and then no key means a loss.
 func checkSyncKeyNotLost(ctx context.Context, store objstore.Store) error {
-	err := store.List(ctx, syncHeads, func(objstore.Object) error { return errSyncHeadFound })
+	err := store.List(ctx, syncHeads, func(o objstore.Object) error {
+		if o.Name == syncHeads {
+			return nil // an empty object that some tools create to show a folder
+		}
+		return errSyncHeadFound
+	})
 	if err == nil {
 		return nil
 	}
@@ -336,8 +479,8 @@ func testSync(ctx context.Context, req ipc.SyncTestReqPayload) ipc.SyncTestRespP
 	if err != nil {
 		return ipc.SyncTestRespPayload{Error: err.Error()}
 	}
-	resp := ipc.SyncTestRespPayload{Warning: target.warning}
-	store, step, err := probeStorage(ctx, target.config)
+	store, warning, step, err := probeStorage(ctx, target.config)
+	resp := ipc.SyncTestRespPayload{Warning: warning}
 	if err == nil {
 		err = checkSyncKeyNotLost(ctx, store)
 	}
@@ -394,7 +537,7 @@ func createSyncKey(ctx context.Context, store objstore.Store, key syncformat.Key
 	return syncCode(err), mayHold, fmt.Errorf("write the recovery key's object: %w", err)
 }
 
-func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
+func (d *Daemon) setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, notes *syncSetupNotes,
 	refuse func(code, text string) ipc.SyncSetupRespPayload) ipc.SyncSetupRespPayload {
 	fail := func(code string, err error) ipc.SyncSetupRespPayload { return refuse(code, err.Error()) }
 	target, err := checkSyncStorage(req.SyncStorage)
@@ -403,12 +546,7 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
 	}
 	interval := strings.TrimSpace(req.SessionInterval)
 	if interval != "" {
-		row, ok := config.LookupSetting("sync.session_interval")
-		if !ok {
-			return fail("", errors.New("no session interval setting"))
-		}
-		var checked config.Config
-		if err := row.Set(&checked, interval); err != nil {
+		if err := new(config.SyncConfig).SetInterval(interval); err != nil {
 			return fail("", fmt.Errorf("session interval: %w", err))
 		}
 	}
@@ -425,7 +563,8 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
 		return fail("", fmt.Errorf("read config.toml: %w", err))
 	}
 
-	store, step, err := probeStorage(ctx, target.config)
+	store, warning, step, err := probeStorage(ctx, target.config)
+	notes.warning = warning
 	if err != nil {
 		resp := fail(syncCode(err), err)
 		resp.FailedStep = step
@@ -436,9 +575,9 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
 		return fail(syncCode(err), err)
 	}
 	if req.CreateKey {
-		*keepKey = true // unknown while the write runs
+		notes.keepKey = true // unknown while the write runs
 		code, mayHold, err := createSyncKey(ctx, store, key)
-		*keepKey = mayHold
+		notes.keepKey = mayHold
 		if err != nil {
 			return fail(code, err)
 		}
@@ -454,17 +593,31 @@ func setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, keepKey *bool,
 	if err := ctx.Err(); err != nil {
 		return fail(syncCode(err), fmt.Errorf("the set-up was not saved: %w", err))
 	}
-	if err := saveSync(secrets, interval); err != nil {
-		return fail("", err)
+	if err := d.localSyncSave(func() error { return saveSync(secrets, interval) }); err != nil {
+		return fail(syncCode(err), err)
 	}
-	return ipc.SyncSetupRespPayload{}
+	return ipc.SyncSetupRespPayload{Warning: notes.warning}
 }
 
-// saveSync stores the keys, then [sync]. When either fails, the old keys are put
-// back, after a panic too; config.toml is written in one step, so a failure
-// leaves the old one.
+// saveSync stores the keys, then [sync]. When either fails, the secrets file is
+// made what it was, after a panic too; config.toml is written in one step, so a
+// failure leaves the old one.
+//
+// The process can also be killed between any two of these steps, with nobody to
+// undo them. So the file holds the old storage's keys beside the new ones until
+// [sync] names the new storage: whatever the config says then, its keys are
+// there. For new keys of the same storage that is not needed: they were tested
+// and fit both configs.
 func saveSync(s syncsecret.Secrets, interval string) (result error) {
-	dir := config.SyncDir()
+	dir, path := config.SyncDir(), config.ConfigPath()
+	cfg, err := loadConfigFn(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read config.toml: %w", err)
+	}
+	var previous *syncsecret.Secrets
+	if old, err := loadSyncSecrets(cfg.Sync); err == nil && old.Storage != s.Storage {
+		previous = &old
+	}
 	restore, err := backupSecretsFn(dir)
 	if err != nil {
 		return err
@@ -476,14 +629,14 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 		}
 		if restoreErr := restore(); restoreErr != nil {
 			// Logged as well: after a panic the result goes nowhere.
-			log.Printf("sync: put the old keys back: %v", restoreErr)
-			result = fmt.Errorf("%w; the old sync keys could not be put back (%v), so %s", result, restoreErr, syncSetUpAgain)
+			log.Printf("sync: undo the save of the keys: %v", restoreErr)
+			result = fmt.Errorf("%w; the file with the sync keys could not be made what it was (%v); see `quil sync status`", result, restoreErr)
 		}
 	}()
-	err = saveSecretsFn(dir, s)
+	err = saveSecretsFn(dir, s, previous)
 	if err == nil {
-		// Load fails on a file that does not parse, so it is never replaced.
-		err = mutateConfigFn(config.ConfigPath(), func(c *config.Config) {
+		// It fails on a file that does not parse, so that one is never replaced.
+		err = mutateConfigFn(path, func(c *config.Config) {
 			c.Sync.Enabled = true
 			c.Sync.Endpoint, c.Sync.Region = s.Storage.Endpoint, s.Storage.Region
 			c.Sync.Bucket, c.Sync.Prefix = s.Storage.Bucket, s.Storage.Prefix
@@ -496,5 +649,21 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 		}
 	}
 	saved = err == nil
+	if saved && previous != nil {
+		forgetPreviousSecrets(dir, path, s)
+	}
 	return err
+}
+
+// forgetPreviousSecrets removes the old storage's keys once the disk has the
+// config that no longer names it. A failure is only logged: the set-up works,
+// and the next one removes them.
+func forgetPreviousSecrets(dir, configPath string, s syncsecret.Secrets) {
+	err := persist.Flush(configPath)
+	if err == nil || errors.Is(err, errors.ErrUnsupported) {
+		err = saveSecretsFn(dir, s, nil)
+	}
+	if err != nil {
+		log.Printf("sync: the keys of the previous storage stay in the secrets file: %v", err)
+	}
 }

@@ -14,14 +14,15 @@ import (
 
 	"github.com/artyomsv/quil/internal/atomicfile"
 	"github.com/artyomsv/quil/internal/ipc"
+	"github.com/artyomsv/quil/internal/persist"
 )
 
 // The name starts with "quil-" so that ipc.ProtectDir takes it for quil's own.
 const fileName = "quil-secrets.json"
 
 // Storage names the storage the keys were given for. It is not secret. The keys
-// and config.toml are two files, so a crash between the two saves can leave one
-// storage's keys beside another's address: the reader compares.
+// and config.toml are two files, and somebody can edit the second one, so the
+// reader compares.
 type Storage struct {
 	Endpoint string `json:"endpoint"`
 	Region   string `json:"region"`
@@ -45,12 +46,26 @@ func (Secrets) String() string { return redacted }
 // GoString hides them from %#v.
 func (Secrets) GoString() string { return redacted }
 
-// Save writes the secrets into dir, for this account only.
-func Save(dir string, s Secrets) error {
+// stored is the file. Previous is there only while a set-up changes from one
+// storage to another: the secrets and config.toml are two files, so a process
+// that ends between their saves leaves this file with both, and Load takes the
+// one that config.toml names.
+type stored struct {
+	Secrets
+	Previous *Secrets `json:"previous,omitempty"`
+}
+
+// ErrOtherStorage means that the file has no secrets for the storage asked for.
+var ErrOtherStorage = errors.New("the stored sync secrets belong to another storage")
+
+// Save writes the secrets into dir, for this account only, and has the disk
+// confirm it. previous, when not nil, stays readable beside them until the next
+// Save.
+func Save(dir string, s Secrets, previous *Secrets) error {
 	if err := privateDir(dir); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(s, "", "  ")
+	data, err := json.MarshalIndent(stored{Secrets: s, Previous: previous}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode the sync secrets: %w", err)
 	}
@@ -74,18 +89,26 @@ func Check(dir string) error {
 	return nil
 }
 
-// Load reads the secrets in dir. The error is fs.ErrNotExist when there are none.
-func Load(dir string) (Secrets, error) {
+// Load reads the secrets in dir that were given for storage. The error is
+// fs.ErrNotExist when there is no file, and ErrOtherStorage when there is one
+// without secrets for this storage.
+func Load(dir string, storage Storage) (Secrets, error) {
 	data, err := os.ReadFile(filepath.Join(dir, fileName))
 	if err != nil {
 		return Secrets{}, fmt.Errorf("read the sync secrets: %w", err)
 	}
-	var s Secrets
+	var s stored
 	if json.Unmarshal(data, &s) != nil {
 		// The decoder's message can quote the file.
 		return Secrets{}, errors.New("read the sync secrets: the file is damaged")
 	}
-	return s, nil
+	switch {
+	case s.Storage == storage:
+		return s.Secrets, nil
+	case s.Previous != nil && s.Previous.Storage == storage:
+		return *s.Previous, nil
+	}
+	return Secrets{}, ErrOtherStorage
 }
 
 // Backup returns a func that makes the secrets file in dir what it is now, byte
@@ -119,6 +142,11 @@ func write(path string, data []byte) error {
 	}
 	if err := ipc.ProtectFile(path); err != nil {
 		return fmt.Errorf("protect the sync secrets: %w", err)
+	}
+	// Without this a power cut could keep the later save of config.toml and lose
+	// this one. Some disks cannot confirm a write; that is no reason to refuse them.
+	if err := persist.Flush(path); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		return fmt.Errorf("write the sync secrets to the disk: %w", err)
 	}
 	return nil
 }

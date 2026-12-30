@@ -51,7 +51,7 @@ func TestProbe_APanickingWriterFailsTheTest(t *testing.T) {
 	s := &panickyStore{panics: func(op, _ string, data []byte) bool {
 		return op == "put" && bytes.HasSuffix(data, []byte("writer 3")) && done.CompareAndSwap(false, true)
 	}}
-	wantPanicResult(t, Probe(context.Background(), s), "accept only one of 8 writes at the same time")
+	wantPanicResult(t, probeErr(s), "accept only one of 8 writes at the same time")
 }
 
 // Every step passes, so only the cleanup's own goroutines meet the panic.
@@ -59,7 +59,7 @@ func TestProbe_APanickingCleanupFailsTheTest(t *testing.T) {
 	s := &panickyStore{panics: func(op, name string, _ []byte) bool {
 		return op == "delete" && strings.Contains(name, "/race-")
 	}}
-	wantPanicResult(t, Probe(context.Background(), s), "cleanup")
+	wantPanicResult(t, probeErr(s), "cleanup")
 }
 
 // The log is where the panic's place is found, so it must have the stack and
@@ -72,7 +72,7 @@ func TestProbe_APanicIsLoggedWithoutItsValue(t *testing.T) {
 	s := &panickyStore{panics: func(op, name string, _ []byte) bool {
 		return op == "delete" && strings.Contains(name, "/race-")
 	}}
-	wantPanicResult(t, Probe(context.Background(), s), "cleanup")
+	wantPanicResult(t, probeErr(s), "cleanup")
 
 	got := logged.String()
 	if !strings.Contains(got, "panic (string)") || !strings.Contains(got, "panicAt") {
@@ -92,4 +92,9 @@ func TestS3_OpenConnsRecoversAPanic(t *testing.T) {
 	if !errors.Is(err, errPanic) || errors.Is(err, ErrUnavailable) {
 		t.Fatalf("openConns = %v", err)
 	}
+}
+
+func probeErr(s Store) error {
+	_, err := Probe(context.Background(), s)
+	return err
 }

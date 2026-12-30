@@ -57,6 +57,12 @@ const (
 	probeAttempts = 3
 )
 
+// Leftover says what Probe could not remove. The zero value is nothing.
+type Leftover struct {
+	Dir string // the folder of the test, below the Store's own prefix
+	Err error  // the first failure of a delete
+}
+
 // probeCleanup bounds the removal of what Probe wrote; a test shortens it.
 var probeCleanup = 15 * time.Second
 
@@ -70,13 +76,19 @@ type connOpener interface {
 // Probe tests that s keeps the conditions of a write, which some S3-compatible
 // storages ignore without an error. It writes only under v1/probe/ and removes
 // what it wrote. It sets no deadline for its steps: the caller gives ctx one.
-// A failure is a *ProbeError. Pass the Store from OpenS3 itself, not a wrapper:
-// a wrapper hides openConns, and the writers then may not overlap.
-func Probe(ctx context.Context, s Store) (result error) {
+// A failure is a *ProbeError. An object that could not be removed again is no
+// failure of the storage: left names the folder, whatever the result. Pass the
+// Store from OpenS3 itself, not a wrapper: a wrapper hides openConns, and the
+// writers then may not overlap.
+func Probe(ctx context.Context, s Store) (left Leftover, result error) {
 	p := &probe{s: s, dir: "v1/probe/" + rand.Text() + "/"}
 	defer func() {
-		if err := p.cleanup(ctx); err != nil && result == nil {
-			result = &ProbeError{Step: "cleanup", Err: err}
+		failed, panicked := p.cleanup(ctx)
+		if panicked != nil && result == nil {
+			result = &ProbeError{Step: "cleanup", Err: panicked}
+		}
+		if failed != nil && p.wrote {
+			left = Leftover{Dir: p.dir, Err: failed}
 		}
 	}()
 	p.object = p.newName("in/object")
@@ -95,10 +107,10 @@ func Probe(ctx context.Context, s Store) (result error) {
 		{"delete", p.delete},
 	} {
 		if err := step.run(ctx); err != nil {
-			return &ProbeError{Step: step.name, Err: verdict(step.name, err)}
+			return Leftover{}, &ProbeError{Step: step.name, Err: verdict(step.name, err)}
 		}
 	}
-	return nil
+	return Leftover{}, nil
 }
 
 // errRefusedAll is a race that nobody won. S3 may answer so under load (409), so
@@ -113,7 +125,7 @@ func verdict(step string, err error) error {
 	if step == stepWrite && errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("%w: %v", ErrNotS3, err)
 	}
-	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrPrecondition) || errors.Is(err, ErrTooLarge) {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrPrecondition) || errors.Is(err, ErrTooLarge) || errors.Is(err, errOutsidePrefix) {
 		// %v: the caller must not take this for an ordinary refused write.
 		return fmt.Errorf("%w: %v", ErrUnsuitable, err)
 	}
@@ -125,6 +137,10 @@ type probe struct {
 	dir string
 	// used holds every name a write was tried on, whatever the answer was.
 	used []string
+	// wrote is true once the storage may hold something of this test: a storage
+	// that refused the first write has nothing to remove. A first write without an
+	// answer counts as refused: mostly the storage was never reached.
+	wrote bool
 
 	// object is what the single-writer steps work on; content and etag are what
 	// it must hold now.
@@ -139,14 +155,20 @@ func (p *probe) newName(leaf string) string {
 }
 
 // cleanup runs also after ctx has ended. The deletes go side by side, so that
-// one that hangs does not use up the time of the others. Their errors are
-// dropped: they say nothing that the steps have not. A panic is the exception,
-// and is returned.
-func (p *probe) cleanup(ctx context.Context) (panicked error) {
+// one that hangs does not use up the time of the others. failed is the first of
+// their errors; a panic is returned apart as well, because it fails the test.
+func (p *probe) cleanup(ctx context.Context) (failed, panicked error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), probeCleanup)
 	defer cancel()
 	var wg sync.WaitGroup
-	var once sync.Once
+	var mu sync.Mutex
+	note := func(first *error, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if *first == nil {
+			*first = err
+		}
+	}
 	slots := make(chan struct{}, probeWriters)
 	for _, name := range p.used {
 		slots <- struct{}{}
@@ -157,14 +179,17 @@ func (p *probe) cleanup(ctx context.Context) (panicked error) {
 			defer func() {
 				if r := recover(); r != nil {
 					err := panicError(r) // logs each one
-					once.Do(func() { panicked = err })
+					note(&panicked, err)
+					note(&failed, err)
 				}
 			}()
-			_ = p.s.Delete(ctx, name)
+			if err := p.s.Delete(ctx, name); err != nil {
+				note(&failed, err)
+			}
 		}()
 	}
 	wg.Wait()
-	return panicked
+	return failed, panicked
 }
 
 // holds checks that the object has exactly this content and ETag.
@@ -197,6 +222,8 @@ func (p *probe) write(ctx context.Context) error {
 	p.content = []byte("quil storage test, first write")
 	etag, _, err := p.s.Put(ctx, p.object, p.content, Cond{})
 	p.etag = etag
+	// Unsupported is told only after the object was made (see ErrUnsupported).
+	p.wrote = err == nil || errors.Is(err, ErrUnsupported)
 	return err
 }
 

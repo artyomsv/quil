@@ -116,8 +116,10 @@ type Daemon struct {
 	// looping the message would otherwise stack goroutines each running a full
 	// process enumeration.
 	killRunning atomic.Bool
-	// syncBusy single-flights session sync's set-up, test and off (sync_setup.go).
-	syncBusy atomic.Bool
+	// syncSlot is held by session sync's one running set-up, test or off, and
+	// syncSave by the part of it that writes to this disk (sync_setup.go).
+	syncSlot chan struct{}
+	syncSave sync.Mutex
 	// hellos records which conns identified themselves as quil processes.
 	hellos      *helloRegistry
 	collectorWG sync.WaitGroup
@@ -448,6 +450,7 @@ func New(cfg config.Config) *Daemon {
 		registry:   reg,
 		shutdown:   make(chan struct{}),
 		snapshotCh: make(chan struct{}, 1),
+		syncSlot:   make(chan struct{}, 1),
 		events:     newEventQueue(maxEvents),
 		gitCache:   newGitCache(),
 		snapGens:   make(map[string]uint64),
@@ -760,6 +763,7 @@ func (d *Daemon) refreshPluginStateFromHooks() {
 }
 
 func (d *Daemon) Stop() {
+	begun := time.Now()
 	// Close shutdown channel first so every long-running goroutine
 	// (idleChecker, memReport ctx bridge, sendGhostChunked, etc.) wakes up
 	// and exits, regardless of whether MsgShutdown or a signal beat us here.
@@ -782,6 +786,9 @@ func (d *Daemon) Stop() {
 		log.Print("daemon stopping, writing final snapshot...")
 		d.snapshot()
 		d.agentWT.close()
+		// After the snapshot, which nothing may delay. Before the process ends,
+		// because a half-made save would be left behind.
+		d.stopSync(begun.Add(syncStopWait))
 		// Every conn's disconnect callback writes to the audit log (a
 		// tcp_disconnect, or a login_failed from a check still in flight
 		// when its conn was closed), so it closes only after they ran.

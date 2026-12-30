@@ -38,7 +38,8 @@ type Store interface {
 	// List calls each for every object whose name starts with prefix, and
 	// stops at the first error each returns.
 	// A listing has no limit of its own in time or memory: give ctx a deadline, or
-	// return an error from each. A repeated name ends it with ErrUnavailable.
+	// return an error from each. A repeated name, or one that does not start with
+	// prefix, ends it with ErrUnavailable.
 	List(ctx context.Context, prefix string, each func(Object) error) error
 	// Delete removes an object. A missing object is success. A delete that got
 	// no answer is ErrUnavailable: it may or may not have happened.

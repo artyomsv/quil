@@ -49,7 +49,8 @@ type SyncTestReqPayload struct {
 
 type SyncTestRespPayload struct {
 	// KeyExists means something only when Error is empty.
-	KeyExists  bool   `json:"key_exists"`
+	KeyExists bool `json:"key_exists"`
+	// Warning is for the user to read. It does not depend on Error.
 	Warning    string `json:"warning,omitempty"`
 	FailedStep string `json:"failed_step,omitempty"`
 	Code       string `json:"code,omitempty"`
@@ -71,7 +72,9 @@ type SyncSetupRespPayload struct {
 	Code       string `json:"code,omitempty"`
 	// KeepKey: the storage may hold the recovery key that was sent although the
 	// set-up failed, so the user must not throw it away.
-	KeepKey bool   `json:"keep_key,omitempty"`
+	KeepKey bool `json:"keep_key,omitempty"`
+	// Warning is for the user to read. It does not depend on Error.
+	Warning string `json:"warning,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
 

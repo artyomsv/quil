@@ -27,7 +27,7 @@ func TestSecrets_OwnerOnly(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sync")
 	// Twice: the second save meets a folder that already holds the file.
 	for _, name := range []string{"A", "B"} {
-		if err := Save(dir, testSecrets(name)); err != nil {
+		if err := Save(dir, testSecrets(name), nil); err != nil {
 			t.Fatalf("Save %s: %v", name, err)
 		}
 	}
@@ -49,7 +49,7 @@ func TestSecrets_OwnerOnly(t *testing.T) {
 	if !ipc.IsQuilHomeEntry(fileName) {
 		t.Errorf("ProtectDir would refuse a folder that holds %s", fileName)
 	}
-	got, err := Load(dir)
+	got, err := Load(dir, testSecrets("B").Storage)
 	if err != nil || got != testSecrets("B") {
 		t.Fatalf("Load: equal %v, error %v", got == testSecrets("B"), err)
 	}
@@ -68,7 +68,7 @@ func TestSecrets_RefusesAnOpenFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, try := range map[string]func() error{
-		"Save":  func() error { return Save(dir, testSecrets("A")) },
+		"Save":  func() error { return Save(dir, testSecrets("A"), nil) },
 		"Check": func() error { return Check(dir) },
 	} {
 		if err := try(); err == nil || !strings.Contains(err.Error(), "open to other accounts") {
@@ -103,13 +103,13 @@ func TestSecrets_Check(t *testing.T) {
 
 func TestSecrets_Load(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := Load(dir); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := Load(dir, Storage{}); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("no file: %v, want fs.ErrNotExist", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, fileName), []byte("CANARY-SECRET"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Load(dir)
+	_, err := Load(dir, Storage{})
 	if err == nil || errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "CANARY") {
 		t.Fatalf("damaged file: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestSecrets_Backup(t *testing.T) {
 	if err := restore(); err != nil {
 		t.Fatalf("restore with nothing to do: %v", err)
 	}
-	if err := Save(dir, testSecrets("A")); err != nil {
+	if err := Save(dir, testSecrets("A"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := restore(); err != nil {
@@ -156,7 +156,7 @@ func TestSecrets_Backup(t *testing.T) {
 	if restore, err = Backup(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := Save(dir, testSecrets("B")); err != nil {
+	if err := Save(dir, testSecrets("B"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := restore(); err != nil {
@@ -164,5 +164,36 @@ func TestSecrets_Backup(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
 		t.Fatalf("got %q, error %v", got, err)
+	}
+}
+
+// While a set-up changes the storage, the secrets of both can be read, each by
+// its own storage. The next save removes the old ones.
+func TestSecrets_KeepsThePreviousStorage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sync")
+	a, b := testSecrets("A"), testSecrets("B")
+	if err := Save(dir, b, &a); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []Secrets{a, b} {
+		if got, err := Load(dir, want.Storage); err != nil || got != want {
+			t.Errorf("%s: equal %v, error %v", want.Storage.Endpoint, got == want, err)
+		}
+	}
+	if _, err := Load(dir, testSecrets("C").Storage); !errors.Is(err, ErrOtherStorage) {
+		t.Errorf("an unknown storage: %v, want ErrOtherStorage", err)
+	}
+	if err := Save(dir, b, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, a.Storage); !errors.Is(err, ErrOtherStorage) {
+		t.Errorf("the old storage after the next save: %v, want ErrOtherStorage", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, fileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "CANARY-SECRET-A") {
+		t.Error("the old secrets are still in the file")
 	}
 }

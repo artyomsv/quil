@@ -43,9 +43,9 @@ type syncRig struct {
 func newSyncRig(t *testing.T) *syncRig {
 	t.Helper()
 	r := &syncRig{stores: map[string]*objstore.Memory{}}
-	prevOpen, prevBackup, prevSave, prevMutate := openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn
+	prevOpen, prevBackup, prevSave, prevMutate, prevLoad := openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn
 	t.Cleanup(func() {
-		openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn = prevOpen, prevBackup, prevSave, prevMutate
+		openStoreFn, backupSecretsFn, saveSecretsFn, mutateConfigFn, loadConfigFn = prevOpen, prevBackup, prevSave, prevMutate, prevLoad
 	})
 	openStoreFn = func(c objstore.Config) (objstore.Store, error) {
 		r.mu.Lock()
@@ -189,7 +189,7 @@ func TestSyncSetup_FirstPC(t *testing.T) {
 		t.Fatalf("the key object does not open with the key: %v", err)
 	}
 	wantStorage := syncsecret.Storage{Endpoint: s.Endpoint, Region: "test-region", Bucket: "test-bucket", Prefix: "quil"}
-	got, err := syncsecret.Load(config.SyncDir())
+	got, err := syncsecret.Load(config.SyncDir(), syncStorageOf(loadSyncConfig(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestSyncSetup_SecondPC(t *testing.T) {
 	if !bytes.Equal(before, storedSyncKey(t, r.store(s.Endpoint))) {
 		t.Fatal("the key object changed")
 	}
-	got, err := syncsecret.Load(config.SyncDir())
+	got, err := syncsecret.Load(config.SyncDir(), syncStorageOf(loadSyncConfig(t)))
 	if err != nil || got.RecoveryKey != key.Reveal() {
 		t.Fatalf("the key was not stored: %v", err)
 	}
@@ -370,8 +370,8 @@ func TestSyncSetup_FailureKeepsOldSetup(t *testing.T) {
 	seedSyncKey(t, m, keyB)
 
 	// The file is replaced and then the save fails, as when protecting it fails.
-	saveSecretsFn = func(dir string, s syncsecret.Secrets) error {
-		if err := syncsecret.Save(dir, s); err != nil {
+	saveSecretsFn = func(dir string, s syncsecret.Secrets, previous *syncsecret.Secrets) error {
+		if err := syncsecret.Save(dir, s, previous); err != nil {
 			return err
 		}
 		if secrets, _ := syncFiles(t); bytes.Equal(secrets, secretsA) {
@@ -387,23 +387,23 @@ func TestSyncSetup_FailureKeepsOldSetup(t *testing.T) {
 
 	mutateConfigFn = func(string, func(*config.Config)) error { return errors.New("TEST-config-failure") }
 	if got := r.setup(t, b, keyB.Reveal(), false); !strings.Contains(got.Error, "TEST-config-failure") ||
-		strings.Contains(got.Error, "put back") {
+		strings.Contains(got.Error, "what it was") {
 		t.Fatalf("config failure = %+v", got)
 	}
 	wantA("save of config")
 
-	// The old keys cannot be put back: it is said, and B's keys are not used
-	// with A's address.
+	// The undo fails too: it is said, and A works all the same, because the file
+	// still holds A's keys beside B's.
 	backupSecretsFn = func(string) (func() error, error) {
 		return func() error { return errors.New("TEST-restore-failure") }, nil
 	}
 	got := r.setup(t, b, keyB.Reveal(), false)
-	if !strings.Contains(got.Error, "TEST-config-failure") || !strings.Contains(got.Error, "could not be put back") ||
+	if !strings.Contains(got.Error, "TEST-config-failure") || !strings.Contains(got.Error, "could not be made what it was") ||
 		!strings.Contains(got.Error, "TEST-restore-failure") {
 		t.Fatalf("restore failure = %+v", got)
 	}
-	if st := r.status(t); st.SetUp || !strings.Contains(st.Error, "run `quil sync setup` again") {
-		t.Fatalf("status with B's keys and A's address = %+v", st)
+	if st := r.status(t); !st.SetUp || st.Endpoint != a.Endpoint || st.Error != "" {
+		t.Fatalf("status after a failed undo = %+v", st)
 	}
 }
 
@@ -691,6 +691,7 @@ func TestSyncSetup_ChecksTheFields(t *testing.T) {
 	for name, change := range map[string]func(*ipc.SyncStorage){
 		"no endpoint":      func(s *ipc.SyncStorage) { s.Endpoint = " " },
 		"public http":      func(s *ipc.SyncStorage) { s.Endpoint = "http://TEST-host.invalid" },
+		"bucket name":      func(s *ipc.SyncStorage) { s.Bucket = "test/bucket" },
 		"no bucket":        func(s *ipc.SyncStorage) { s.Bucket = "" },
 		"space in region":  func(s *ipc.SyncStorage) { s.Region = "test region" },
 		"no access key":    func(s *ipc.SyncStorage) { s.AccessKey = "  " },
@@ -729,7 +730,8 @@ func TestSyncSetup_ChecksTheFields(t *testing.T) {
 	}
 	s := syncStorageAt("a")
 	s.Endpoint, s.Prefix = "http://127.0.0.1:9000", "/team/quil/"
-	if got := r.test(t, s); got.Error != "" || got.Warning == "" {
+	// The warning about http is the client's, before it sends anything.
+	if got := r.test(t, s); got.Error != "" || got.Warning != "" {
 		t.Fatalf("http on this computer = %+v", got)
 	}
 	r.mu.Lock()
@@ -870,7 +872,7 @@ func TestSyncRequests_NeverLeak(t *testing.T) {
 	setup(key.Reveal(), true)
 	setup(wrong.Reveal(), false)
 	setup(wrong.Reveal(), true)
-	saveSecretsFn = func(string, syncsecret.Secrets) error { return errors.New("TEST-secrets-failure") }
+	saveSecretsFn = func(string, syncsecret.Secrets, *syncsecret.Secrets) error { return errors.New("TEST-secrets-failure") }
 	setup(key.Reveal(), false)
 	saveSecretsFn = syncsecret.Save
 	send(ipc.MsgSyncStatusReq, ipc.MsgSyncStatusResp, struct{}{})

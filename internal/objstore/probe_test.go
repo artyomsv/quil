@@ -437,7 +437,7 @@ func TestProbe_NamesTheStep(t *testing.T) {
 			defer cancel()
 			s := c.store(t, cancel)
 
-			err := Probe(ctx, s)
+			_, err := Probe(ctx, s)
 
 			var failed *ProbeError
 			if !errors.As(err, &failed) {
@@ -473,7 +473,7 @@ func TestProbe_CleansUp(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			s := c.store(t, cancel)
-			if err := Probe(ctx, s); err == nil {
+			if _, err := Probe(ctx, s); err == nil {
 				t.Fatal("no error")
 			}
 			if n := s.left(); n != 0 {
@@ -497,7 +497,7 @@ func TestProbe_GoodStore(t *testing.T) {
 		}
 	})
 	for range 2 {
-		if err := Probe(context.Background(), s); err != nil {
+		if _, err := Probe(context.Background(), s); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -534,7 +534,7 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 			}
 			return etag, at, err
 		})
-		if err := Probe(context.Background(), s); err != nil {
+		if _, err := Probe(context.Background(), s); err != nil {
 			t.Errorf("%d answers lost: %v", lost, err)
 		}
 		if n := int(s.races.Load()); n != races {
@@ -553,7 +553,7 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 			}
 			return b.Memory.Put(ctx, name, data, c)
 		})
-		if err := Probe(context.Background(), s); err != nil {
+		if _, err := Probe(context.Background(), s); err != nil {
 			t.Fatal(err)
 		}
 		if n := int(s.races.Load()); n != all+2*probeWriters {
@@ -576,7 +576,7 @@ func TestProbe_RepeatsTheRaceAfterALostAnswer(t *testing.T) {
 				return etag, at, err
 			}
 		})
-		if err := Probe(context.Background(), s); err != nil {
+		if _, err := Probe(context.Background(), s); err != nil {
 			t.Fatal(err)
 		}
 		if n := s.left(); n != 0 {
@@ -602,7 +602,7 @@ func TestProbe_CleanupHasItsOwnDeadline(t *testing.T) {
 			return b.Memory.Delete(ctx, name)
 		}
 	})
-	if err := Probe(ctx, s); !errors.Is(err, context.Canceled) {
+	if _, err := Probe(ctx, s); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
 	if deletes.Load() == 0 {
@@ -620,8 +620,13 @@ func TestProbe_CleanupErrorIsNotTheResult(t *testing.T) {
 			return b.Memory.Delete(ctx, name)
 		}
 	})
-	if err := Probe(context.Background(), s); err != nil {
+	left, err := Probe(context.Background(), s)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// It is told all the same, with the folder to look in.
+	if !strings.HasPrefix(left.Dir, "v1/probe/") || !strings.HasSuffix(left.Dir, "/") || !errors.Is(left.Err, ErrDenied) {
+		t.Errorf("left %+v, want the folder and %v", left, ErrDenied)
 	}
 	if n := s.left(); n != 1 {
 		t.Errorf("%d objects left, want only the one whose delete failed", n)
@@ -643,8 +648,13 @@ func TestProbe_CleanupGetsPastAHangingDelete(t *testing.T) {
 			return b.Memory.Delete(ctx, name)
 		}
 	})
-	if err := Probe(context.Background(), s); err != nil {
+	left, err := Probe(context.Background(), s)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// It is told all the same, with the folder to look in.
+	if !strings.HasPrefix(left.Dir, "v1/probe/") || !strings.HasSuffix(left.Dir, "/") || !errors.Is(left.Err, context.DeadlineExceeded) {
+		t.Errorf("left %+v, want the folder and %v", left, context.DeadlineExceeded)
 	}
 	if n := s.left(); n != 1 {
 		t.Errorf("%d objects left, want only the one whose delete hung", n)
@@ -655,7 +665,7 @@ func TestProbe_CleanupGetsPastAHangingDelete(t *testing.T) {
 func TestProbe_TakesOneRefusedCurrentWrite(t *testing.T) {
 	// The second write with IfMatch: after the old one that must be refused.
 	s := nthPut(2, func(c Cond) bool { return c.IfMatch != "" }, ErrPrecondition)
-	if err := Probe(context.Background(), s); err != nil {
+	if _, err := Probe(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
 	if n := s.left(); n != 0 {
@@ -677,9 +687,34 @@ func TestProbe_ChoosesOneOfSeveralErrors(t *testing.T) {
 				}
 				return failPut(errs[k])
 			})
-			if err := Probe(context.Background(), s); !errors.Is(err, want) {
+			if _, err := Probe(context.Background(), s); !errors.Is(err, want) {
 				t.Errorf("reversed %v: got %v, want %v", reversed, err, want)
 			}
 		}
+	}
+}
+
+func TestProbe_Leftover(t *testing.T) {
+	cannotDelete := func(b *brokenStore) {
+		b.del = func(context.Context, string) error { return ErrDenied }
+	}
+	// A failed step does not hide it.
+	left, err := Probe(context.Background(), newStore(func(b *brokenStore) {
+		cannotDelete(b)
+		b.get = func(context.Context, string, int64) ([]byte, Object, error) { return nil, Object{}, ErrUnavailable }
+	}))
+	if !errors.Is(err, ErrUnavailable) || left.Dir == "" || !errors.Is(left.Err, ErrDenied) {
+		t.Errorf("after a failed read: left %+v, %v", left, err)
+	}
+	// A storage that took nothing has nothing to remove.
+	left, err = Probe(context.Background(), newStore(func(b *brokenStore) {
+		cannotDelete(b)
+		b.put = func(context.Context, string, []byte, Cond) (string, time.Time, error) { return failPut(ErrDenied) }
+	}))
+	if !errors.Is(err, ErrDenied) || left != (Leftover{}) {
+		t.Errorf("after a refused first write: left %+v, %v", left, err)
+	}
+	if left, err := Probe(context.Background(), newStore(func(*brokenStore) {})); err != nil || left != (Leftover{}) {
+		t.Errorf("a good storage: left %+v, %v", left, err)
 	}
 }

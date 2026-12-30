@@ -14,7 +14,7 @@ import (
 // would widen with the folder if that were loosened later.
 func TestSecrets_FileACLIsProtected(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sync")
-	if err := Save(dir, testSecrets("A")); err != nil {
+	if err := Save(dir, testSecrets("A"), nil); err != nil {
 		t.Fatal(err)
 	}
 	sd, err := windows.GetNamedSecurityInfo(filepath.Join(dir, fileName),

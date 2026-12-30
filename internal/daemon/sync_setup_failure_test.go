@@ -29,7 +29,7 @@ func TestSyncSetup_KeepKeyAfterAFailedSave(t *testing.T) {
 	key := newSyncKey(t)
 
 	a := syncStorageAt("a")
-	saveSecretsFn = func(string, syncsecret.Secrets) error { return os.ErrPermission }
+	saveSecretsFn = func(string, syncsecret.Secrets, *syncsecret.Secrets) error { return os.ErrPermission }
 	wantKeepKey(t, r.setup(t, a, key.Reveal(), true), true)
 	// Joining the key that exists wrote nothing, so there is nothing to keep.
 	wantKeepKey(t, r.setup(t, a, key.Reveal(), false), false)
@@ -165,7 +165,7 @@ func TestSyncStatus_KeysThatCannotBeUsed(t *testing.T) {
 	if got := r.setup(t, syncStorageAt("a"), newSyncKey(t).Reveal(), true); got.Error != "" {
 		t.Fatalf("setup = %+v", got)
 	}
-	good, err := syncsecret.Load(config.SyncDir())
+	good, err := syncsecret.Load(config.SyncDir(), syncStorageOf(loadSyncConfig(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestSyncStatus_KeysThatCannotBeUsed(t *testing.T) {
 	} {
 		s := good
 		change(&s)
-		if err := syncsecret.Save(config.SyncDir(), s); err != nil {
+		if err := syncsecret.Save(config.SyncDir(), s, nil); err != nil {
 			t.Fatal(err)
 		}
 		wantUnusable(what)

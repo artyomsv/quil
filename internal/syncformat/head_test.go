@@ -58,6 +58,7 @@ func validHead(k Key) Head {
 		Agent:     "TEST-agent",
 		SessionID: "TEST-session",
 		Rel:       "TEST-project/TEST-session.jsonl",
+		WrittenBy: "TEST-writer",
 		Current:   validVersion(),
 		Pending:   &pending,
 		Older:     []Version{older},
@@ -66,7 +67,8 @@ func validHead(k Key) Head {
 }
 
 func deletedHead(k Key) Head {
-	return Head{Version: HeadVersion, Entry: entryOf(k), Agent: "TEST-agent", SessionID: "TEST-session", Deleted: true}
+	return Head{Version: HeadVersion, Entry: entryOf(k), Agent: "TEST-agent", SessionID: "TEST-session",
+		WrittenBy: "TEST-writer", Deleted: true}
 }
 
 // sealRaw stores v without the checks of EncodeHead, as a hostile or faulty
@@ -118,7 +120,7 @@ func TestHead_JSONNames(t *testing.T) {
 		"plugin": "TEST-plugin", "options": ["TEST-option"],
 		"owner": {"id": "TEST-1", "name": "TEST-pc"},
 		"previous_owner": {"id": "TEST-2", "name": "TEST-old"},
-		"seq": 7, "write_id": "TEST-write", "written": "1970-01-01T00:00:01Z",
+		"seq": 7, "write_id": "TEST-write", "written_by": "TEST-writer", "written": "1970-01-01T00:00:01Z",
 		"current": {
 			"time": "1970-01-01T00:00:02Z", "reason": "rewritten",
 			"files": [{"name": "TEST-file", "sha256": "TEST-file-hash", "size": 3}],
@@ -139,7 +141,7 @@ func TestHead_JSONNames(t *testing.T) {
 		Plugin: "TEST-plugin", Options: []string{"TEST-option"},
 		Owner:         &PC{ID: "TEST-1", Name: "TEST-pc"},
 		PreviousOwner: &PC{ID: "TEST-2", Name: "TEST-old"},
-		Seq:           7, WriteID: "TEST-write", Written: at(1),
+		Seq:           7, WriteID: "TEST-write", WrittenBy: "TEST-writer", Written: at(1),
 		Current: &Version{
 			Time: at(2), Reason: "rewritten",
 			Files: []File{{Name: "TEST-file", SHA256: "TEST-file-hash", Size: 3}},
@@ -186,14 +188,72 @@ func TestDecodeHead_Newer(t *testing.T) {
 	}
 }
 
+// An unknown field at any level means a newer format: a save by this build would
+// erase it.
 func TestDecodeHead_UnknownField(t *testing.T) {
 	k := newTestKey(t)
-	sealed := sealRaw(t, k, map[string]any{
-		"version": 1, "entry": entryOf(k), "agent": "TEST-agent", "session_id": "TEST-session",
-		"deleted": true, "test_later_field": 1,
-	})
-	if _, err := DecodeHead(k, entryOf(k), sealed); err != nil {
+	h := validHead(k)
+	h.Owner, h.PreviousOwner = &PC{ID: "TEST-1"}, &PC{ID: "TEST-2"}
+	plain, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeHead(k, entryOf(k), seal(t, k, plain)); err != nil {
+		t.Fatalf("the head without the field is refused: %v", err)
+	}
+	for _, object := range []string{
+		`{`, `"owner":{`, `"previous_owner":{`, `"current":{`, `"pending":{`, `"older":[{`, `"retired":[{`,
+		`"files":[{`, `"pieces":[{`, `"ranges":[{`,
+	} {
+		later := strings.Replace(string(plain), object, object+`"test_later_field":1,`, 1)
+		if later == string(plain) {
+			t.Fatalf("no %s in the head", object)
+		}
+		if _, err := DecodeHead(k, entryOf(k), seal(t, k, []byte(later))); !errors.Is(err, ErrNewerFormat) {
+			t.Errorf("in %s: got %v, want ErrNewerFormat", object, err)
+		}
+	}
+}
+
+// Only what the next PC needs stays of a session that the user deleted.
+func TestEncodeHead_DeletedHoldsNoContent(t *testing.T) {
+	k := newTestKey(t)
+	h := deletedHead(k)
+	h.Owner, h.PreviousOwner = &PC{ID: "TEST-1", Name: "TEST-pc"}, &PC{ID: "TEST-2", Name: "TEST-old"}
+	h.Seq, h.WriteID, h.Written = 7, "TEST-write", time.Unix(0, 0).UTC()
+	h.Retired = []Retired{{Name: testPiece, At: time.Unix(0, 0).UTC()}}
+	want := h
+
+	// Every other text field, also one that is added later.
+	v := reflect.ValueOf(&h).Elem()
+	filled := 0
+	for i := range v.NumField() {
+		if f := v.Field(i); f.Kind() == reflect.String && f.String() == "" {
+			f.SetString("CANARY")
+			filled++
+		}
+	}
+	h.Options = []string{"CANARY"}
+	h.Repo = "https://host/CANARY.git" // EncodeHead drops another text here anyway
+	if filled < 12 {
+		t.Fatalf("filled only %d fields", filled)
+	}
+
+	sealed, err := EncodeHead(k, h)
+	if err != nil {
+		t.Fatalf("EncodeHead: %v", err)
+	}
+	got, err := DecodeHead(k, entryOf(k), sealed)
+	if err != nil {
 		t.Fatalf("DecodeHead: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+
+	// Text in a deleted head from another writer is no damage.
+	if _, err := DecodeHead(k, entryOf(k), sealRaw(t, k, h)); err != nil {
+		t.Errorf("DecodeHead of a deleted head with text: %v", err)
 	}
 }
 
@@ -203,7 +263,7 @@ func TestDecodeHead_NotJSON(t *testing.T) {
 		"",
 		"CANARY",
 		// Valid but for the type of one field.
-		`{"version":1,"deleted":true,"agent":"TEST-agent","session_id":"TEST-session","entry":"` + entryOf(k) + `","seq":"x"}`,
+		`{"version":1,"deleted":true,"agent":"TEST-agent","session_id":"TEST-session","written_by":"TEST-writer","entry":"` + entryOf(k) + `","seq":"x"}`,
 	} {
 		if _, err := DecodeHead(k, entryOf(k), seal(t, k, []byte(plain))); !errors.Is(err, ErrDamaged) {
 			t.Errorf("%q: got %v, want ErrDamaged", plain, err)
@@ -261,13 +321,13 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"piece name path":       func(h *Head) { h.Current.Pieces[0].Name = "../" + testPiece[3:] },
 		"retired name path":     func(h *Head) { h.Retired[0].Name = "../" + testPiece[3:] },
 		"deleted retired path":  func(h *Head) { *h = deletedHead(k); h.Retired = []Retired{{Name: "../x"}} },
-		"deleted bad rel":       func(h *Head) { *h = deletedHead(k); h.Rel = "../x" },
+
 		"deleted with current":  func(h *Head) { *h = deletedHead(k); h.Current = validVersion() },
 		"deleted with pending":  func(h *Head) { *h = deletedHead(k); h.Pending = validVersion() },
 		"deleted with older":    func(h *Head) { *h = deletedHead(k); h.Older = []Version{*validVersion()} },
 		"piece size too large":  func(h *Head) { h.Current.Pieces[0].Size = 9 },
 		"piece size too small":  func(h *Head) { h.Current.Pieces[0].Size = 7 },
-		"file index negative":   func(h *Head) { h.Current.Pieces[0].Ranges[0].File = -1 },
+		"file index below dead": func(h *Head) { addDead(&h.Pending.Pieces[1], 3); h.Pending.Pieces[1].Ranges[1].File = -2 },
 		"file index past end":   func(h *Head) { h.Current.Pieces[0].Ranges[0].File = 3 },
 		"empty range": func(h *Head) {
 			p := &h.Current.Pieces[0]
@@ -293,10 +353,46 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 			h.Current.Files[1].Name = "session/subagents"
 			h.Current.Files = append(h.Current.Files, File{Name: "session/subagents.txt", SHA256: testHash})
 		},
+		// Same hash and size, and no overlap: only the name is wrong.
 		"piece twice in one version": func(h *Head) {
-			empty := Piece{Name: testPiece[:30] + "00", SHA256: testHash}
-			h.Current.Pieces = append(h.Current.Pieces, empty, empty)
+			addDead(&h.Current.Pieces[1], 2)
+			h.Current.Pieces[1].Name = h.Current.Pieces[0].Name
 		},
+		"piece with only dead bytes": func(h *Head) {
+			p := Piece{Name: testPiece[:30] + "00", SHA256: testHash}
+			addDead(&p, 3)
+			h.Current.Pieces = append(h.Current.Pieces, p)
+		},
+		"piece with no range": func(h *Head) {
+			h.Current.Pieces = append(h.Current.Pieces, Piece{Name: testPiece[:30] + "00", SHA256: testHash})
+		},
+		"dead bytes with an offset": func(h *Head) {
+			addDead(&h.Current.Pieces[1], 3)
+			h.Current.Pieces[1].Ranges[1].Offset = 1
+		},
+		"no dead bytes": func(h *Head) { addDead(&h.Current.Pieces[1], 0) },
+		// First in its piece, so that the sum fits the size.
+		"negative dead bytes": func(h *Head) {
+			p := &h.Current.Pieces[1]
+			p.Ranges, p.Size = append([]Range{{File: DeadFile, Length: -1}}, p.Ranges...), 5
+		},
+		"dead bytes past the piece": func(h *Head) {
+			addDead(&h.Current.Pieces[1], 3)
+			h.Current.Pieces[1].Size--
+		},
+		// The lengths add up to the size again after they overflow.
+		"dead bytes that overflow": func(h *Head) {
+			p := &h.Current.Pieces[1]
+			for _, n := range []int64{math.MaxInt64, math.MaxInt64, 2} {
+				p.Ranges = append(p.Ranges, Range{File: DeadFile, Length: n})
+			}
+		},
+		// Dead bytes do not stand in for bytes of a file.
+		"dead bytes in place of a file": func(h *Head) {
+			h.Current.Pieces[0].Ranges[0] = Range{File: DeadFile, Length: 4}
+		},
+		"no writer":         func(h *Head) { h.WrittenBy = "" },
+		"deleted no writer": func(h *Head) { *h = deletedHead(k); h.WrittenBy = "" },
 		"shared piece with other hash": func(h *Head) {
 			p := &h.Older[0].Pieces[0]
 			p.Name, p.SHA256 = h.Current.Pieces[0].Name, strings.Repeat("1e", 32)
@@ -364,6 +460,65 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 			}
 			if _, err := EncodeHead(k, h); !errors.Is(err, ErrDamaged) {
 				t.Errorf("EncodeHead: got %v, want ErrDamaged", err)
+			}
+		})
+	}
+}
+
+// addDead adds n dead bytes to the end of p.
+func addDead(p *Piece, n int64) {
+	p.Ranges = append(p.Ranges, Range{File: DeadFile, Length: n})
+	p.Size += n
+}
+
+// A path in a deleted head is refused although no writer of this build stores one.
+func TestDecodeHead_DeletedBadRel(t *testing.T) {
+	k := newTestKey(t)
+	h := deletedHead(k)
+	h.Rel = "../x"
+	if _, err := DecodeHead(k, entryOf(k), sealRaw(t, k, h)); !errors.Is(err, ErrDamaged) {
+		t.Fatalf("got %v, want ErrDamaged", err)
+	}
+}
+
+// Save 1 puts 100 bytes of the session and the whole side file in one piece.
+// Later saves need that piece for the session only.
+func TestHead_ReplacedSideFile(t *testing.T) {
+	const side = "session/x.json"
+	first, second := testPiece, strings.Repeat("d2", 16)
+	transcript := func(size int64) File { return File{Name: archive.TranscriptName, SHA256: testHash, Size: size} }
+	version := func(files []File, pieces ...Piece) Version {
+		return Version{Time: time.Unix(0, 0).UTC(), Files: files, Pieces: pieces}
+	}
+	saved := version([]File{transcript(100), {Name: side, SHA256: testHash, Size: 30}},
+		Piece{Name: first, SHA256: testHash, Size: 130, Ranges: []Range{{File: 0, Length: 100}, {File: 1, Length: 30}}})
+	oldPiece := Piece{Name: first, SHA256: testHash, Size: 130,
+		Ranges: []Range{{File: 0, Length: 100}, {File: DeadFile, Length: 30}}}
+
+	for name, next := range map[string]Version{
+		"grew": version([]File{transcript(150), {Name: side, SHA256: testHash, Size: 40}}, oldPiece,
+			Piece{Name: second, SHA256: testHash, Size: 90, Ranges: []Range{{File: 0, Offset: 100, Length: 50}, {File: 1, Length: 40}}}),
+		"shrank": version([]File{transcript(150), {Name: side, SHA256: testHash, Size: 10}}, oldPiece,
+			Piece{Name: second, SHA256: testHash, Size: 60, Ranges: []Range{{File: 0, Offset: 100, Length: 50}, {File: 1, Length: 10}}}),
+		"disappeared": version([]File{transcript(100)}, oldPiece),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := newTestKey(t)
+			h := validHead(k)
+			pending, older := next, next
+			older.Reason = "rewritten"
+			// The version before is there too: the same piece, with nothing dead.
+			h.Current, h.Pending, h.Older = &next, &pending, []Version{older, saved}
+			sealed, err := EncodeHead(k, h)
+			if err != nil {
+				t.Fatalf("EncodeHead: %v", err)
+			}
+			got, err := DecodeHead(k, entryOf(k), sealed)
+			if err != nil {
+				t.Fatalf("DecodeHead: %v", err)
+			}
+			if !reflect.DeepEqual(got, h) {
+				t.Errorf("got %+v, want %+v", got, h)
 			}
 		})
 	}
@@ -449,6 +604,7 @@ func TestEncodeHead_RefusesSessionNotUTF8(t *testing.T) {
 	for label, apply := range map[string]func(h *Head){
 		"agent":      func(h *Head) { h.Agent = "CANARY-\xff" },
 		"session id": func(h *Head) { h.SessionID = "CANARY-\xff" },
+		"writer":     func(h *Head) { h.WrittenBy = "CANARY-\xff" },
 	} {
 		h := validHead(k)
 		apply(&h)

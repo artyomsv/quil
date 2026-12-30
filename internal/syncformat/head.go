@@ -1,6 +1,7 @@
 package syncformat
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,10 @@ import (
 const (
 	// HeadVersion is the head version this build reads and writes.
 	HeadVersion = 1
+
+	// DeadFile is the Range.File of bytes that no file of the version uses: an
+	// old side file in a piece that is still needed for its other bytes.
+	DeadFile = -1
 
 	// maxHeadBytes bounds the unpacked head.
 	maxHeadBytes = 64 << 20
@@ -43,10 +48,10 @@ type PC struct {
 	Name string `json:"name"`
 }
 
-// Range is a run of bytes of one file.
+// Range is a run of bytes of one file, or of dead bytes.
 type Range struct {
-	File   int   `json:"file"` // index into Version.Files
-	Offset int64 `json:"offset"`
+	File   int   `json:"file"`   // index into Version.Files, or DeadFile
+	Offset int64 `json:"offset"` // in the file; 0 for dead bytes
 	Length int64 `json:"length"`
 }
 
@@ -80,6 +85,10 @@ type Retired struct {
 }
 
 // Head is the manifest of one stored session.
+//
+// Every field that is added here, or in a type used here, raises HeadVersion.
+// An older Quil that saves would erase a field it does not know, and then
+// delete the pieces that only this field names. So it must refuse the head.
 type Head struct {
 	Version      int    `json:"version"`
 	Entry        string `json:"entry"`
@@ -101,13 +110,16 @@ type Head struct {
 	Plugin string `json:"plugin,omitempty"`
 	// Options are the names of the plugin options that were on, never raw
 	// arguments.
-	Options       []string  `json:"options,omitempty"`
-	Owner         *PC       `json:"owner,omitempty"`
-	PreviousOwner *PC       `json:"previous_owner,omitempty"`
-	Seq           uint64    `json:"seq"`
-	WriteID       string    `json:"write_id"`
-	Written       time.Time `json:"written"`
-	Current       *Version  `json:"current,omitempty"`
+	Options       []string `json:"options,omitempty"`
+	Owner         *PC      `json:"owner,omitempty"`
+	PreviousOwner *PC      `json:"previous_owner,omitempty"`
+	Seq           uint64   `json:"seq"`
+	WriteID       string   `json:"write_id"`
+	// WrittenBy is the PC id of the writer. It can differ from Owner: a PC that
+	// could not open a session gives it back.
+	WrittenBy string    `json:"written_by"`
+	Written   time.Time `json:"written"`
+	Current   *Version  `json:"current,omitempty"`
 	// Pending is a version that is still being uploaded.
 	Pending *Version  `json:"pending,omitempty"`
 	Older   []Version `json:"older,omitempty"`
@@ -116,12 +128,16 @@ type Head struct {
 }
 
 // EncodeHead seals h. It refuses what DecodeHead would refuse, so that no head
-// is stored that cannot be read again. It cleans Repo itself, so that no caller
-// can store credentials by forgetting to.
+// is stored that cannot be read again. It cleans Repo and a deleted head itself,
+// so that no caller can store credentials, or keep the text of a session that
+// the user deleted, by forgetting to.
 func EncodeHead(k Key, h Head) ([]byte, error) {
 	// EntryName stops the program on a zero Key.
 	if k.secret == nil {
 		return nil, errNoKey
+	}
+	if h.Deleted {
+		h = tombstone(h)
 	}
 	h.Repo = CleanRepoURL(h.Repo)
 	// JSON replaces bytes that are not UTF-8. In the text that is only shown
@@ -141,6 +157,19 @@ func EncodeHead(k Key, h Head) ([]byte, error) {
 		return nil, ErrTooLarge
 	}
 	return k.Seal(plain)
+}
+
+// tombstone is what stays of a deleted head. It names what is kept, so that a
+// field added later is dropped until someone decides otherwise. The versions are
+// kept for checkHead, which refuses them.
+func tombstone(h Head) Head {
+	return Head{
+		Version: h.Version, Entry: h.Entry, Agent: h.Agent, SessionID: h.SessionID,
+		Owner: h.Owner, PreviousOwner: h.PreviousOwner,
+		Seq: h.Seq, WriteID: h.WriteID, WrittenBy: h.WrittenBy, Written: h.Written,
+		Current: h.Current, Pending: h.Pending, Older: h.Older,
+		Retired: h.Retired, Deleted: h.Deleted,
+	}
 }
 
 // DecodeHead opens the head that is stored under the name entry. The storage is
@@ -165,6 +194,13 @@ func DecodeHead(k Key, entry string, sealed []byte) (Head, error) {
 	var h Head
 	if err := json.Unmarshal(plain, &h); err != nil {
 		return Head{}, ErrDamaged
+	}
+	// Once more, and only for unknown fields: the library has no error type for
+	// them, so in one pass they could not be told from damage.
+	strict := json.NewDecoder(bytes.NewReader(plain))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(new(Head)); err != nil {
+		return Head{}, ErrNewerFormat
 	}
 	if h.Entry != entry {
 		return Head{}, ErrWrongEntry
@@ -209,6 +245,10 @@ func checkHead(k Key, h Head) error {
 		return damaged("agent %q", h.Agent)
 	case h.SessionID == "" || !utf8.ValidString(h.SessionID):
 		return damaged("session id %q", h.SessionID)
+	// Without it, a PC that gets a session back cannot tell that from another PC
+	// with the same id.
+	case h.WrittenBy == "" || !utf8.ValidString(h.WrittenBy):
+		return damaged("writer %q", h.WrittenBy)
 	// A head moved to another name, or one that claims another session.
 	case h.Entry != k.EntryName(h.Agent, h.SessionID):
 		return ErrWrongEntry
@@ -267,7 +307,8 @@ func checkComplete(v Version, used map[string]Piece) error {
 }
 
 // checkVersion checks one version. In a complete one the ranges cover every
-// file exactly once; an unfinished upload can still have gaps.
+// file exactly once; an unfinished upload can still have gaps. Dead bytes count
+// for the size of their piece only.
 // used collects the pieces of the versions checked so far.
 func checkVersion(v Version, complete bool, used map[string]Piece) error {
 	if v.Reason != "" && v.Reason != "rewritten" && v.Reason != "conflict" {
@@ -320,22 +361,35 @@ func checkVersion(v Version, complete bool, used map[string]Piece) error {
 		}
 		used[p.Name] = p
 		var sum int64
+		live := false
 		for _, r := range p.Ranges {
-			if r.File < 0 || r.File >= len(v.Files) {
+			dead := r.File == DeadFile
+			// Subtractions below, because a sum of two stored numbers can overflow.
+			switch {
+			case dead:
+				if r.Offset != 0 || r.Length <= 0 {
+					return damaged("piece %q has a bad range of dead bytes", p.Name)
+				}
+			case r.File < 0 || r.File >= len(v.Files):
 				return damaged("piece %q names file %d", p.Name, r.File)
-			}
-			// Subtractions, because a sum of two stored numbers can overflow.
-			if r.Offset < 0 || r.Length <= 0 || r.Offset > v.Files[r.File].Size-r.Length {
+			case r.Offset < 0 || r.Length <= 0 || r.Offset > v.Files[r.File].Size-r.Length:
 				return damaged("piece %q has a range outside file %q", p.Name, v.Files[r.File].Name)
 			}
 			if r.Length > p.Size-sum {
 				return damaged("piece %q is shorter than its ranges", p.Name)
 			}
 			sum += r.Length
-			ranges = append(ranges, r)
+			if !dead {
+				live = true
+				ranges = append(ranges, r)
+			}
 		}
 		if sum != p.Size {
 			return damaged("piece %q is longer than its ranges", p.Name)
+		}
+		// Such a piece belongs in Retired: here it would never be deleted.
+		if !live {
+			return damaged("piece %q holds nothing that its version uses", p.Name)
 		}
 	}
 

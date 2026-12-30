@@ -129,11 +129,9 @@ func (k Key) Seal(plain []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
-	if _, err := w.Write(packed); err != nil {
-		return nil, fmt.Errorf("encrypt: %w", err)
-	}
+	_, writeErr := w.Write(packed)
 	// Close writes the last chunk.
-	if err := w.Close(); err != nil {
+	if err := errors.Join(writeErr, w.Close()); err != nil {
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
 	return sealed.Bytes(), nil

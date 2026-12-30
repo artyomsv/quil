@@ -102,3 +102,16 @@ func TestS3Real_Refusals(t *testing.T) {
 		}
 	}
 }
+
+func TestS3Real_Probe(t *testing.T) {
+	s := openReal(t, realConfig(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := Probe(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	err := s.List(ctx, "v1/probe/", func(o Object) error { return fmt.Errorf("%s left behind", o.Name) })
+	if err != nil {
+		t.Fatal(err)
+	}
+}

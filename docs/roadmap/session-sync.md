@@ -111,7 +111,8 @@ month ago is worse than none.
 
 ## Configuration
 
-Both ways change the same values. TOML:
+What the preview reads today. `quil sync setup` writes it; see
+[Configuration](../configuration.md#sync):
 
 ```toml
 [sync]
@@ -120,7 +121,13 @@ endpoint = ""                 # S3-compatible endpoint URL
 region = ""
 bucket = ""
 prefix = "quil"
-session_interval = "1m"       # check for changed sessions
+session_interval = "1m"       # check for changed sessions; no effect until sessions are saved
+```
+
+Planned, and unknown to this version:
+
+```toml
+[sync]
 code_snapshots = true
 code_interval = "5m"          # check for changed code
 max_file_mb = 25              # larger untracked files are skipped and reported
@@ -141,7 +148,8 @@ max_per_day = 20              # sessions, most recently used first
 
 The defaults are proposals. Measure them in phase 5 before they are fixed.
 
-- In the `sync` group only `session_interval` can be edited. `enabled` changes through set-up and
+- In the `sync` group only `session_interval` will be editable, from the version that saves sessions:
+  until then the row would change nothing, so it is not shown. `enabled` changes through set-up and
   `quil sync off`, and the storage values need the storage test. The browser's Settings page writes
   to the same table (`internal/config/settings.go`). The scalar `summary` settings are rows there too.
 - The secret-file list needs its own small dialog, because the table holds single values only.

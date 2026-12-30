@@ -16,6 +16,7 @@ Quil reads `~/.quil/config.toml` (or `$QUIL_HOME/config.toml` when `QUIL_HOME` i
 - [`[update]`](#update)
 - [`[[destinations]]`](#destinations)
 - [`[listener]`](#listener)
+- [`[sync]`](#sync) — preview
 - [`[keybindings]`](#keybindings) — legacy, migrated to `bindings.toml`
 - [`bindings.toml`](#bindingstoml)
 - [Per-plugin instances](#per-plugin-instances)
@@ -106,6 +107,14 @@ auto = true                     # Download and stage in background
 
 [listener]
 tcp = ""                        # off; e.g. "127.0.0.1:7878" — loopback only
+
+[sync]                          # preview; written by `quil sync setup`
+enabled = false
+endpoint = ""
+region = ""
+bucket = ""
+prefix = "quil"
+session_interval = "1m"         # no effect yet: no session is saved
 
 # Extra daemons to attach beside the local one. Optional and omitted by
 # default; one table per host. See [[destinations]] below.
@@ -419,6 +428,26 @@ Notes:
 |---|---|---|
 | `tcp` | `""` (off) | Token-authenticated TCP listener. A bare port (`"7878"`) or a loopback `host:port` (`127.0.0.1`, `[::1]`, `localhost`). Any other host, and `":7878"`, are refused: the daemon logs why and starts the unix socket only. Requires the audit log and token store to open. Reach it from another machine with `ssh -L`. Read at daemon start — restart the daemon after changing it. See [Security](security.md). |
 
+## `[sync]`
+
+**Preview.** The storage for encrypted session sync. This version sets the storage up and
+tests it; **it saves no sessions yet**, also with `enabled = true`. The command that writes
+this section is off unless `QUIL_SYNC_PREVIEW=1` is set.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Whether sync is set up and on. `quil sync setup` turns it on, `quil sync off` turns it off. |
+| `endpoint` | `""` | Address of the S3-compatible storage, such as `https://s3.example.com`. `http://` is accepted only for an address on this computer or in a private network, and set-up asks first. |
+| `region` | `""` | Region of the bucket. Empty: Quil asks the storage. |
+| `bucket` | `""` | The bucket. It must exist. |
+| `prefix` | `"quil"` | The folder in the bucket. |
+| `session_interval` | `"1m"` | How often Quil will look for changed sessions, `30s` or more. It has no effect yet, so it is not in the settings lists either. |
+
+Do not enter these values by hand. `quil sync setup` tests the storage first and saves the
+address together with its keys. After a change by hand the keys no longer belong to the
+address, and `quil sync status` tells you to run the set-up again. The recovery key and the
+storage keys are never in this file: they are in `$QUIL_HOME/sync/`, readable only by you.
+
 ## `[keybindings]`
 
 > **This table is legacy.** Keybindings now live in `~/.quil/bindings.toml`, keyed by
@@ -511,7 +540,8 @@ The sidebar's project groups (see [Features → Project groups](features.md#proj
 
 - **Edits via the F1 → Settings dialog** auto-save on TUI exit. The setter for each row flips `m.configChanged = true`; `main.go` writes the file atomically via temp + rename.
 - **Edits to `~/.quil/config.toml` while the TUI is open** are picked up on next launch — there is intentionally no live reload (would require re-plumbing the file handle owned by `main.go`).
-- **Atomic write** — Quil writes to `~/.quil/config.toml.tmp` then renames over the target. A crash mid-write leaves the previous config intact.
+- **Atomic write** — Quil writes to a temporary file beside it (`config.toml.<number>.tmp`), then renames that over the target. A crash mid-write leaves the previous config intact.
+- **One save at a time** — every Quil process takes a lock (`config.toml.lock`) while it reads, changes and writes the file, so two saves at the same moment both count. The empty lock file stays; the system frees the lock when a process ends. An editor of your own does not take it.
 
 ## `bindings.toml`
 

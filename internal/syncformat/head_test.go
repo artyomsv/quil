@@ -108,22 +108,56 @@ func TestHead_RoundTrip(t *testing.T) {
 }
 
 // The stored names are part of the format: a rename loses data of older heads.
+// This text therefore has every field, and is never edited to follow a rename.
 func TestHead_JSONNames(t *testing.T) {
-	h := validHead(newTestKey(t))
-	h.AgentVersion, h.LastPrompt, h.PaneName, h.TabName = "x", "x", "x", "x"
-	h.PreviousOwner = &PC{}
-	plain, err := json.Marshal(h)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	const stored = `{
+		"version": 1, "entry": "TEST-entry", "agent": "TEST-agent", "session_id": "TEST-session",
+		"agent_version": "TEST-agent-version", "title": "TEST-title", "last_prompt": "TEST-prompt",
+		"pane_name": "TEST-pane", "tab_name": "TEST-tab", "note": "TEST-note", "cwd": "/TEST",
+		"os": "TEST-os", "branch": "TEST-branch", "repo": "TEST-repo", "rel": "TEST-rel",
+		"plugin": "TEST-plugin", "options": ["TEST-option"],
+		"owner": {"id": "TEST-1", "name": "TEST-pc"},
+		"previous_owner": {"id": "TEST-2", "name": "TEST-old"},
+		"seq": 7, "write_id": "TEST-write", "written": "1970-01-01T00:00:01Z",
+		"current": {
+			"time": "1970-01-01T00:00:02Z", "reason": "rewritten",
+			"files": [{"name": "TEST-file", "sha256": "TEST-file-hash", "size": 3}],
+			"pieces": [{"name": "TEST-piece", "sha256": "TEST-piece-hash", "size": 4,
+				"ranges": [{"file": 5, "offset": 6, "length": 7}]}]
+		},
+		"pending": {"reason": "conflict"},
+		"older": [{"reason": "TEST-older"}],
+		"retired": [{"name": "TEST-retired", "at": "1970-01-01T00:00:03Z"}],
+		"deleted": true
+	}`
+	at := func(second int) time.Time { return time.Date(1970, 1, 1, 0, 0, second, 0, time.UTC) }
+	want := Head{
+		Version: 1, Entry: "TEST-entry", Agent: "TEST-agent", SessionID: "TEST-session",
+		AgentVersion: "TEST-agent-version", Title: "TEST-title", LastPrompt: "TEST-prompt",
+		PaneName: "TEST-pane", TabName: "TEST-tab", Note: "TEST-note", CWD: "/TEST",
+		OS: "TEST-os", Branch: "TEST-branch", Repo: "TEST-repo", Rel: "TEST-rel",
+		Plugin: "TEST-plugin", Options: []string{"TEST-option"},
+		Owner:         &PC{ID: "TEST-1", Name: "TEST-pc"},
+		PreviousOwner: &PC{ID: "TEST-2", Name: "TEST-old"},
+		Seq:           7, WriteID: "TEST-write", Written: at(1),
+		Current: &Version{
+			Time: at(2), Reason: "rewritten",
+			Files: []File{{Name: "TEST-file", SHA256: "TEST-file-hash", Size: 3}},
+			Pieces: []Piece{{Name: "TEST-piece", SHA256: "TEST-piece-hash", Size: 4,
+				Ranges: []Range{{File: 5, Offset: 6, Length: 7}}}},
+		},
+		Pending: &Version{Reason: "conflict"},
+		Older:   []Version{{Reason: "TEST-older"}},
+		Retired: []Retired{{Name: "TEST-retired", At: at(3)}},
+		Deleted: true,
 	}
-	for _, name := range []string{
-		"version", "entry", "session_id", "agent_version", "last_prompt", "pane_name", "tab_name",
-		"previous_owner", "write_id", "current", "pending", "older", "retired",
-		"sha256", "ranges", "file", "offset", "length",
-	} {
-		if !strings.Contains(string(plain), `"`+name+`":`) {
-			t.Errorf("no JSON name %q", name)
-		}
+	// Not DecodeHead: no head is valid with every field set.
+	var got Head
+	if err := json.Unmarshal([]byte(stored), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -296,9 +330,20 @@ func TestDecodeHead_RefusesBadContent(t *testing.T) {
 		"range offset negative":  func(h *Head) { h.Pending.Pieces[1].Ranges[0].Offset = -1 },
 		"range end overflows":    func(h *Head) { h.Pending.Pieces[0].Ranges[0].Offset = math.MaxInt64 },
 		// The sum still fits the piece size.
+		// First in its piece and alone in the empty file, and the sum fits the
+		// piece size: only the length is wrong.
 		"range length negative": func(h *Head) {
 			p := &h.Pending.Pieces[1]
-			p.Ranges, p.Size = append(p.Ranges, Range{File: 0, Offset: 7, Length: -1}), 5
+			p.Ranges, p.Size = append([]Range{{File: 1, Length: -1}}, p.Ranges...), 5
+		},
+		"no current nor pending": func(h *Head) { h.Current, h.Pending = nil, nil },
+		"current empty":          func(h *Head) { h.Current = &Version{} },
+		"older empty":            func(h *Head) { h.Older = []Version{{}} },
+		"current without session file": func(h *Head) {
+			h.Current.Files[0].Name = "session/other"
+		},
+		"older without session file": func(h *Head) {
+			h.Older[0].Files[0].Name = "session/other"
 		},
 		"file size negative": func(h *Head) { h.Pending.Files[1].Size = -1 },
 		"file size huge":     func(h *Head) { h.Pending.Files[1].Size = 1<<40 + 1 },
@@ -330,6 +375,10 @@ func TestEncodeHead_Accepts(t *testing.T) {
 	cases := map[string]func(h *Head){
 		"pending with a gap":    func(h *Head) { h.Pending.Pieces = h.Pending.Pieces[:1] },
 		"pending with no piece": func(h *Head) { h.Pending.Pieces = nil },
+		"pending only":          func(h *Head) { h.Current = nil },
+		"pending without session file": func(h *Head) {
+			h.Pending.Files[0].Name = "session/other"
+		},
 		"names like devices": func(h *Head) {
 			h.Current.Files[1].Name = "session/console.nul/COM10/com/.hidden"
 		},
@@ -430,6 +479,67 @@ func TestEncodeHead_TooLarge(t *testing.T) {
 	}
 }
 
+// The head has the session file under the name that phase 1 gives it.
+func TestHead_TranscriptName(t *testing.T) {
+	if transcriptName != archive.TranscriptName {
+		t.Errorf("transcriptName = %q, archive has %q", transcriptName, archive.TranscriptName)
+	}
+}
+
+func TestEncodeHead_ZeroKey(t *testing.T) {
+	if _, err := EncodeHead(Key{}, validHead(newTestKey(t))); !errors.Is(err, errNoKey) {
+		t.Fatalf("got %v, want errNoKey", err)
+	}
+}
+
+func TestEncodeHead_CleansRepo(t *testing.T) {
+	k := newTestKey(t)
+	h := validHead(k)
+	h.Repo = "https://CANARY-user:CANARY-pass@host/a/b.git"
+	sealed, err := EncodeHead(k, h)
+	if err != nil {
+		t.Fatalf("EncodeHead: %v", err)
+	}
+	got, err := DecodeHead(k, entryOf(k), sealed)
+	if err != nil {
+		t.Fatalf("DecodeHead: %v", err)
+	}
+	if got.Repo != "https://host/a/b.git" {
+		t.Errorf("Repo = %q", got.Repo)
+	}
+}
+
+func TestEncodeHead_DropsFolderNotUTF8(t *testing.T) {
+	k := newTestKey(t)
+	h := validHead(k)
+	h.CWD = "/CANARY-\xff"
+	sealed, err := EncodeHead(k, h)
+	if err != nil {
+		t.Fatalf("EncodeHead: %v", err)
+	}
+	got, err := DecodeHead(k, entryOf(k), sealed)
+	if err != nil {
+		t.Fatalf("DecodeHead: %v", err)
+	}
+	if got.CWD != "" {
+		t.Errorf("CWD = %q, want none", got.CWD)
+	}
+}
+
+func TestEncodeHead_ErrorIsShort(t *testing.T) {
+	k := newTestKey(t)
+	h := validHead(k)
+	// Two bytes to a character, so that a cut by bytes is seen.
+	h.Current.Files[1].Name = strings.Repeat("é", 1000) + "/"
+	_, err := EncodeHead(k, h)
+	if !errors.Is(err, ErrDamaged) {
+		t.Fatalf("got %v, want ErrDamaged", err)
+	}
+	if n := strings.Count(err.Error(), "é"); n != 80 {
+		t.Errorf("the error quotes %d characters, want 80", n)
+	}
+}
+
 func TestCleanRepoURL(t *testing.T) {
 	for raw, want := range map[string]string{
 		"https://CANARY-user:CANARY-pass@host/a/b.git?x=1": "https://host/a/b.git",
@@ -457,9 +567,17 @@ func TestCleanRepoURL(t *testing.T) {
 		"./TEST:repo":         "",
 		"ext::CANARY-command": "",
 		"x::https://CANARY-u:CANARY-p@host/a.git": "",
+		// Results that would change on a second pass.
+		"//host/a?x=://":     "",
+		"host:a/b.git ?x":    "host:a/b.git",
+		"git@\thost:a/b.git": "",
 	} {
-		if got := CleanRepoURL(raw); got != want {
+		got := CleanRepoURL(raw)
+		if got != want {
 			t.Errorf("CleanRepoURL(%q) = %q, want %q", raw, got, want)
+		}
+		if again := CleanRepoURL(got); again != got {
+			t.Errorf("CleanRepoURL(%q) = %q, then %q", raw, got, again)
 		}
 	}
 }

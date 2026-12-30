@@ -22,6 +22,11 @@ const (
 	// maxFileBytes bounds every size in a head, so that sums of them cannot
 	// overflow where a caller adds them up.
 	maxFileBytes = 1 << 40
+	// maxQuoted bounds a stored value in an error text, in characters.
+	maxQuoted = 80
+	// transcriptName is the session file itself. It repeats
+	// archive.TranscriptName, so that this package takes in no disk code.
+	transcriptName = "session.jsonl"
 )
 
 var (
@@ -111,11 +116,19 @@ type Head struct {
 }
 
 // EncodeHead seals h. It refuses what DecodeHead would refuse, so that no head
-// is stored that cannot be read again.
+// is stored that cannot be read again. It cleans Repo itself, so that no caller
+// can store credentials by forgetting to.
 func EncodeHead(k Key, h Head) ([]byte, error) {
 	// EntryName stops the program on a zero Key.
 	if k.secret == nil {
 		return nil, errNoKey
+	}
+	h.Repo = CleanRepoURL(h.Repo)
+	// JSON replaces bytes that are not UTF-8. In the text that is only shown
+	// that is harmless, but a changed folder is another folder: with none, the
+	// user selects one.
+	if !utf8.ValidString(h.CWD) {
+		h.CWD = ""
 	}
 	if err := checkHead(k, h); err != nil {
 		return nil, err
@@ -162,8 +175,26 @@ func DecodeHead(k Key, entry string, sealed []byte) (Head, error) {
 	return h, nil
 }
 
+// damaged says what is wrong with a head. The values come from the storage and
+// can be of any length, so they are cut here.
 func damaged(format string, args ...any) error {
+	for i, arg := range args {
+		if s, ok := arg.(string); ok {
+			args[i] = shorten(s)
+		}
+	}
 	return fmt.Errorf("%w: "+format, append([]any{ErrDamaged}, args...)...)
+}
+
+func shorten(s string) string {
+	n := 0
+	for i := range s {
+		if n == maxQuoted {
+			return s[:i] + "…"
+		}
+		n++
+	}
+	return s
 }
 
 func checkHead(k Key, h Head) error {
@@ -190,9 +221,12 @@ func checkHead(k Key, h Head) error {
 	if h.Deleted && (h.Current != nil || h.Pending != nil || len(h.Older) > 0) {
 		return damaged("a deleted session has content")
 	}
+	if !h.Deleted && h.Current == nil && h.Pending == nil {
+		return damaged("a session has no content")
+	}
 	used := map[string]Piece{} // every piece of every version, by name
 	if h.Current != nil {
-		if err := checkVersion(*h.Current, true, used); err != nil {
+		if err := checkComplete(*h.Current, used); err != nil {
 			return err
 		}
 	}
@@ -202,7 +236,7 @@ func checkHead(k Key, h Head) error {
 		}
 	}
 	for _, v := range h.Older {
-		if err := checkVersion(v, true, used); err != nil {
+		if err := checkComplete(v, used); err != nil {
 			return err
 		}
 	}
@@ -221,6 +255,15 @@ func checkHead(k Key, h Head) error {
 		}
 	}
 	return nil
+}
+
+// checkComplete checks a version that can be opened: phase 1 refuses an entry
+// without the session file.
+func checkComplete(v Version, used map[string]Piece) error {
+	if !slices.ContainsFunc(v.Files, func(f File) bool { return f.Name == transcriptName }) {
+		return damaged("a version has no session file")
+	}
+	return checkVersion(v, true, used)
 }
 
 // checkVersion checks one version. In a complete one the ranges cover every
@@ -373,7 +416,9 @@ func CleanRepoURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
-		if err != nil || u.Hostname() == "" {
+		// Without a scheme the result has no "://" and reads differently the
+		// next time.
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
 			return ""
 		}
 		// A "/", "?" or "#" in a password ends the host early, and the rest of
@@ -393,10 +438,10 @@ func CleanRepoURL(raw string) string {
 	}
 	host = host[strings.LastIndex(host, "@")+1:]
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
-		path = path[:i]
+		path = strings.TrimRightFunc(path[:i], unicode.IsSpace)
 	}
 	// One letter is a Windows drive, and "::" names a remote helper.
-	if len(host) < 2 || strings.ContainsAny(host, `/\?# `) || path == "" || strings.HasPrefix(path, ":") {
+	if len(host) < 2 || strings.ContainsAny(host, `/\?#`) || strings.ContainsFunc(host, unicode.IsSpace) || path == "" || strings.HasPrefix(path, ":") {
 		return ""
 	}
 	return host + ":" + path

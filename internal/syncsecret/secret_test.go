@@ -167,20 +167,20 @@ func TestSecrets_Backup(t *testing.T) {
 	}
 }
 
-// While a set-up changes the storage, the secrets of both can be read, each by
+// While a set-up changes the storage, the secrets of all can be read, each by
 // its own storage. The next save removes the old ones.
-func TestSecrets_KeepsThePreviousStorage(t *testing.T) {
+func TestSecrets_KeepsTheOtherStorages(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sync")
 	a, b := testSecrets("A"), testSecrets("B")
-	if err := Save(dir, b, &a); err != nil {
+	if err := Save(dir, b, []Secrets{a, testSecrets("C")}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []Secrets{a, b} {
+	for _, want := range []Secrets{a, b, testSecrets("C")} {
 		if got, err := Load(dir, want.Storage); err != nil || got != want {
 			t.Errorf("%s: equal %v, error %v", want.Storage.Endpoint, got == want, err)
 		}
 	}
-	if _, err := Load(dir, testSecrets("C").Storage); !errors.Is(err, ErrOtherStorage) {
+	if _, err := Load(dir, testSecrets("D").Storage); !errors.Is(err, ErrOtherStorage) {
 		t.Errorf("an unknown storage: %v, want ErrOtherStorage", err)
 	}
 	if err := Save(dir, b, nil); err != nil {
@@ -247,7 +247,7 @@ func TestSecrets_ADiskThatCannotConfirm(t *testing.T) {
 		}
 		for name, try := range map[string]func() error{
 			"Check": func() error { return Check(dir) },
-			"Save":  func() error { return Save(dir, testSecrets("B"), &a) },
+			"Save":  func() error { return Save(dir, testSecrets("B"), []Secrets{a}) },
 		} {
 			if err := try(); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
 				t.Errorf("%s: %v, want a refusal", name, err)

@@ -72,9 +72,7 @@ const (
 	syncStopWait     = 2 * time.Second
 	syncStopSaveWait = 3 * time.Second
 
-	syncSetUpAgain   = "run `quil sync setup` again"
-	syncNotConfirmed = "the disk did not confirm that config.toml is saved, so a power cut could bring the setting from before back; " +
-		"after one, look at `quil sync status`"
+	syncSetUpAgain  = "run `quil sync setup` again"
 	syncKeyExistsAs = "this storage already has a recovery key; enter that key"
 	syncKeepKey     = "the storage may now use this recovery key; keep it and run quil sync setup again"
 )
@@ -289,7 +287,7 @@ func (d *Daemon) handleSyncOffReq(conn *ipc.Conn, msg *ipc.Message) {
 			})
 			if errors.Is(err, config.ErrNotConfirmed) {
 				log.Printf("sync: off: %v", err)
-				return ipc.SyncOffRespPayload{Warning: syncNotConfirmed}
+				return refuse(ipc.SyncCodeNotDurable, config.ErrNotConfirmed.Error())
 			}
 			if err != nil {
 				return refuse("", "turn sync off: "+err.Error())
@@ -689,12 +687,12 @@ func (d *Daemon) setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, not
 	err = d.localSyncSave(func() error { return saveSync(secrets, interval) })
 	switch {
 	case errors.Is(err, config.ErrNotConfirmed):
-		// Both files are written and fit, so sync is set up.
+		// Both files are written and fit, so sync is set up, but the user must not
+		// be told so without this. Not through fail, whose text about the key is for
+		// a set-up that did not end.
 		log.Printf("sync: set-up: %v", err)
-		if notes.warning != "" {
-			notes.warning += ". Also: "
-		}
-		notes.warning += syncNotConfirmed
+		return ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNotDurable, Error: config.ErrNotConfirmed.Error(),
+			KeepKey: notes.keepKey, Warning: notes.warning}
 	case err != nil:
 		return fail(syncCode(err), err)
 	}
@@ -707,20 +705,15 @@ func (d *Daemon) setUpSync(ctx context.Context, req ipc.SyncSetupReqPayload, not
 // files are written.
 //
 // The process can also be killed between any two of these steps, with nobody to
-// undo them. So the file holds the old storage's keys beside the new ones until
-// [sync] names the new storage: whatever the config says then, its keys are
-// there. For new keys of the same storage that is not needed: they were tested
-// and fit both configs.
+// undo them. So the file holds the keys of every other storage it had beside the
+// new ones until the disk has a [sync] that names the new storage: whatever the
+// config says then, its keys are there. Every other one, not only the last: after
+// a config that was not confirmed, the one that a power cut brings back can be
+// older than that. New keys of the same storage replace the old ones at once:
+// they were tested and fit both configs.
 func saveSync(s syncsecret.Secrets, interval string) (result error) {
 	dir, path := config.SyncDir(), config.ConfigPath()
-	cfg, err := loadConfigFn(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("read config.toml: %w", err)
-	}
-	var previous *syncsecret.Secrets
-	if old, err := loadSyncSecrets(cfg.Sync); err == nil && old.Storage != s.Storage {
-		previous = &old
-	}
+	others := syncsecret.Others(dir, s.Storage)
 	restore, err := backupSecretsFn(dir)
 	if err != nil {
 		return err
@@ -736,7 +729,7 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 			result = fmt.Errorf("%w; the file with the sync keys could not be made what it was (%v); see `quil sync status`", result, restoreErr)
 		}
 	}()
-	err = saveSecretsFn(dir, s, previous)
+	err = saveSecretsFn(dir, s, others)
 	if err == nil {
 		// It fails on a file that does not parse, so that one is never replaced.
 		err = mutateConfigFn(path, func(c *config.Config) {
@@ -751,21 +744,21 @@ func saveSync(s syncsecret.Secrets, interval string) (result error) {
 			err = fmt.Errorf("save config.toml: %w", err)
 		}
 	}
-	// Not confirmed is written all the same. The old storage's keys then stay
+	// Not confirmed is written all the same. The other keys then stay
 	// beside the new ones, for the old config that a power cut can bring back.
 	saved = err == nil || errors.Is(err, config.ErrNotConfirmed)
-	if err == nil && previous != nil {
-		forgetPreviousSecrets(dir, s)
+	if err == nil && len(others) > 0 {
+		forgetOtherSecrets(dir, s)
 	}
 	return err
 }
 
-// forgetPreviousSecrets removes the old storage's keys. The disk has confirmed
-// the config that no longer names it. A failure is only logged: the set-up
+// forgetOtherSecrets removes the keys of all other storages. The disk has
+// confirmed the config that names none of them. A failure is only logged: the set-up
 // works, and the next one removes them.
-func forgetPreviousSecrets(dir string, s syncsecret.Secrets) {
+func forgetOtherSecrets(dir string, s syncsecret.Secrets) {
 	err := saveSecretsFn(dir, s, nil)
 	if err != nil {
-		log.Printf("sync: the keys of the previous storage stay in the secrets file: %v", err)
+		log.Printf("sync: the keys of another storage stay in the secrets file: %v", err)
 	}
 }

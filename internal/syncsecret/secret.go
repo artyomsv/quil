@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/artyomsv/quil/internal/fsync"
@@ -47,26 +48,25 @@ func (Secrets) String() string { return redacted }
 // GoString hides them from %#v.
 func (Secrets) GoString() string { return redacted }
 
-// stored is the file. Previous is there only while a set-up changes from one
-// storage to another: the secrets and config.toml are two files, so a process
-// that ends between their saves leaves this file with both, and Load takes the
-// one that config.toml names.
+// stored is the file. Others is there only until the disk has a config.toml that
+// names Storage: the secrets and config.toml are two files, so until then a kill
+// or a power cut can leave a config that names one of these, and Load takes the
+// one that it names.
 type stored struct {
 	Secrets
-	Previous *Secrets `json:"previous,omitempty"`
+	Others []Secrets `json:"others,omitempty"`
 }
 
 // ErrOtherStorage means that the file has no secrets for the storage asked for.
 var ErrOtherStorage = errors.New("the stored sync secrets belong to another storage")
 
 // Save writes the secrets into dir, for this account only, and has the disk
-// confirm it. previous, when not nil, stays readable beside them until the next
-// Save.
-func Save(dir string, s Secrets, previous *Secrets) error {
+// confirm it. others stay readable beside them until the next Save.
+func Save(dir string, s Secrets, others []Secrets) error {
 	if err := privateDir(dir); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(stored{Secrets: s, Previous: previous}, "", "  ")
+	data, err := json.MarshalIndent(stored{Secrets: s, Others: others}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode the sync secrets: %w", err)
 	}
@@ -94,22 +94,39 @@ func Check(dir string) error {
 // fs.ErrNotExist when there is no file, and ErrOtherStorage when there is one
 // without secrets for this storage.
 func Load(dir string, storage Storage) (Secrets, error) {
+	all, err := loadAll(dir)
+	if err != nil {
+		return Secrets{}, err
+	}
+	for _, s := range all {
+		if s.Storage == storage {
+			return s, nil
+		}
+	}
+	return Secrets{}, ErrOtherStorage
+}
+
+// Others returns the secrets in dir that were given for any storage but this
+// one. A file that cannot be read has none that a caller could keep.
+func Others(dir string, storage Storage) []Secrets {
+	all, err := loadAll(dir)
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(all, func(s Secrets) bool { return s.Storage == storage })
+}
+
+func loadAll(dir string) ([]Secrets, error) {
 	data, err := os.ReadFile(filepath.Join(dir, fileName))
 	if err != nil {
-		return Secrets{}, fmt.Errorf("read the sync secrets: %w", err)
+		return nil, fmt.Errorf("read the sync secrets: %w", err)
 	}
 	var s stored
 	if json.Unmarshal(data, &s) != nil {
 		// The decoder's message can quote the file.
-		return Secrets{}, errors.New("read the sync secrets: the file is damaged")
+		return nil, errors.New("read the sync secrets: the file is damaged")
 	}
-	switch {
-	case s.Storage == storage:
-		return s.Secrets, nil
-	case s.Previous != nil && s.Previous.Storage == storage:
-		return *s.Previous, nil
-	}
-	return Secrets{}, ErrOtherStorage
+	return append([]Secrets{s.Secrets}, s.Others...), nil
 }
 
 // Backup returns a func that makes the secrets file in dir what it is now, byte

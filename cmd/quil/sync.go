@@ -65,6 +65,16 @@ const (
 	syncUnknownResult = "It is not known whether the set-up finished."
 	syncOffUnknown    = "It is not known whether sync was turned off."
 	syncSeeStatus     = "Run `quil sync status` to see the current state."
+	// A disk that never confirms gives these each time, so they say what holds then.
+	syncOffNotDurable = "Sync is off now, but this disk did not confirm the change. After a power cut it could be on again.\n" +
+		"Run `quil sync off` again. After a power cut, check with `quil sync status`.\n" +
+		"If you see this each time, this disk cannot confirm a change. Sync is off all the same."
+	syncSetNotDurable = "Sync is set up now, but this disk did not confirm the change. After a power cut the\n" +
+		"state from before could be back. Then `quil sync status` does not show this storage as on."
+	syncNotDurableKey = "KEEP the recovery key that was shown, for good: this storage uses it now."
+	syncNotDurableDo  = "You can run `quil sync setup` again now, or only if a power cut brings the old state back.\n" +
+		"Use the same endpoint, bucket and prefix, and enter the recovery key of this storage.\n" +
+		"If you see this each time, this disk cannot confirm a change. The set-up is in use all the same."
 )
 
 // These ask the terminal to put marks around a paste, and to stop that. The
@@ -421,8 +431,9 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, hide func(prompt string)
 	} else if status.Endpoint == "" && (status.SetUp || status.Enabled || status.Error != "") {
 		fmt.Fprintln(out, syncUnknownLocation)
 	}
-	keepKey := fmt.Sprintf("%s\nEndpoint: %s\nBucket: %s\nPrefix: %s", syncKeepShownKey,
+	place := fmt.Sprintf("Endpoint: %s\nBucket: %s\nPrefix: %s",
 		textsafe.Strip(location[0]), textsafe.Strip(location[1]), textsafe.Strip(location[2]))
+	keepKey := syncKeepShownKey + "\n" + place
 
 	fmt.Fprintln(out, "Testing the storage. This can take up to a minute.")
 	var test ipc.SyncTestRespPayload
@@ -557,6 +568,14 @@ func runSyncSetup(out, errOut io.Writer, c *syncCancel, hide func(prompt string)
 		fmt.Fprintf(errOut, "%s\n%s\n%s\n", textsafe.Strip(setup.Error), syncUnknownResult, next)
 		return 1
 	}
+	if setup.Code == ipc.SyncCodeNotDurable {
+		key := syncKeepYourKey
+		if req.CreateKey {
+			key = syncNotDurableKey
+		}
+		fmt.Fprintf(errOut, "%s\n%s\n%s\n%s\n", syncSetNotDurable, key, syncNotDurableDo, place)
+		return 1
+	}
 	if setup.Error != "" || setup.Code != "" {
 		if setup.FailedStep != "" {
 			fmt.Fprintf(errOut, "This storage cannot be used: %s\n", setup.FailedStep)
@@ -673,6 +692,10 @@ func runSyncOff(out, errOut io.Writer) int {
 		}
 		return 1
 	}
+	if p.Code == ipc.SyncCodeNotDurable {
+		fmt.Fprintln(errOut, syncOffNotDurable)
+		return 1
+	}
 	if p.Error != "" || p.Code != "" {
 		fmt.Fprintf(errOut, "quil sync off: %s\n", syncFailureText(p.Code, "", p.Error))
 		if p.Code == ipc.SyncCodeNoResult {
@@ -681,9 +704,6 @@ func runSyncOff(out, errOut io.Writer) int {
 		return 1
 	}
 	fmt.Fprintln(out, "Sync is off. The stored keys and the data on the storage stay.")
-	if p.Warning != "" {
-		fmt.Fprintf(out, "Warning: %s.\n", textsafe.Strip(p.Warning))
-	}
 	return 0
 }
 

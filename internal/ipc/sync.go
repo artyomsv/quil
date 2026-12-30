@@ -32,6 +32,9 @@ const (
 	SyncCodeBusy       = "busy"
 	// SyncCodeNoResult: the work did not end in time and may still end well.
 	SyncCodeNoResult = "no_result"
+	// SyncCodeNotDurable: the work is done and in config.toml, but the disk did not
+	// confirm it, so a power cut can undo it.
+	SyncCodeNotDurable = "not_durable"
 )
 
 // SyncStorage is what reaches a storage.
@@ -72,8 +75,8 @@ type SyncSetupReqPayload struct {
 type SyncSetupRespPayload struct {
 	FailedStep string `json:"failed_step,omitempty"`
 	Code       string `json:"code,omitempty"`
-	// KeepKey: the storage may hold the recovery key that was sent although the
-	// set-up failed, so the user must not throw it away.
+	// KeepKey: the storage may hold the recovery key that was sent although this is
+	// no success, so the user must not throw it away.
 	KeepKey bool `json:"keep_key,omitempty"`
 	// Warning is for the user to read. It does not depend on Error.
 	Warning string `json:"warning,omitempty"`
@@ -81,10 +84,8 @@ type SyncSetupRespPayload struct {
 }
 
 type SyncOffRespPayload struct {
-	// Warning is for the user to read. Sync is off all the same.
-	Warning string `json:"warning,omitempty"`
-	Code    string `json:"code,omitempty"`
-	Error   string `json:"error,omitempty"`
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // SyncStatusRespPayload holds no secret: a read-only browser may ask for it.

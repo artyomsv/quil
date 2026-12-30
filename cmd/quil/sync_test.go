@@ -1207,3 +1207,52 @@ func TestReadInputLine_LeavesTheRest(t *testing.T) {
 		t.Fatalf("an ended input: %v", err)
 	}
 }
+
+// A change that the disk did not confirm is no plain success, and no failure
+// either: it is in use, and a set-up's key is the storage's key.
+func TestSync_NotDurable(t *testing.T) {
+	never := []string{"Sync was not set up", syncNotSaved, "not in use", syncDone, "It is not known",
+		"Sync is off. The stored keys"}
+	check := func(t *testing.T, r *syncRig, code int, want ...string) {
+		t.Helper()
+		if code != 1 {
+			t.Errorf("exit %d, want 1", code)
+		}
+		assertSays(t, r.errOut.String(), want...)
+		for _, text := range never {
+			if strings.Contains(r.out.String()+r.errOut.String(), text) {
+				t.Errorf("said %q:\n%s%s", text, r.out.String(), r.errOut.String())
+			}
+		}
+	}
+	const place = "Endpoint: https://s3.test.invalid\nBucket: TEST-bucket\nPrefix: quil"
+	t.Run("off", func(t *testing.T) {
+		r := newSyncRig(t)
+		r.off = ipc.SyncOffRespPayload{Code: ipc.SyncCodeNotDurable, Error: "CANARY"}
+		code := runSyncCommand([]string{"quil", "sync", "off"}, &r.out, &r.errOut)
+		check(t, r, code, "Sync is off now, but this disk did not confirm the change.", "could be on again",
+			"`quil sync off` again", "each time")
+	})
+	t.Run("new key", func(t *testing.T) {
+		r := newSyncRig(t)
+		r.setup = ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNotDurable, Error: "CANARY", KeepKey: true, Warning: "CANARY left"}
+		r.secrets = append(r.secrets, r.typedKeyEnd)
+		check(t, r, r.run(), "Sync is set up now, but this disk did not confirm the change.",
+			"KEEP the recovery key that was shown, for good", "each time", place)
+		assertSays(t, r.out.String(), "Warning: CANARY left.")
+	})
+	t.Run("existing key", func(t *testing.T) {
+		r := newSyncRig(t)
+		key, err := syncformat.NewKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.test.KeyExists = true
+		r.setup = ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNotDurable, Error: "CANARY"}
+		r.secrets = append(r.secrets, r.typed(key.Reveal()))
+		check(t, r, r.run(), "Sync is set up now, but this disk did not confirm the change.", syncKeepYourKey, "each time", place)
+		if strings.Contains(r.errOut.String(), "key that was shown") {
+			t.Errorf("speaks of a key that was not shown:\n%s", r.errOut.String())
+		}
+	})
+}

@@ -29,7 +29,7 @@ func TestSyncSetup_KeepKeyAfterAFailedSave(t *testing.T) {
 	key := newSyncKey(t)
 
 	a := syncStorageAt("a")
-	saveSecretsFn = func(string, syncsecret.Secrets, *syncsecret.Secrets) error { return os.ErrPermission }
+	saveSecretsFn = func(string, syncsecret.Secrets, []syncsecret.Secrets) error { return os.ErrPermission }
 	wantKeepKey(t, r.setup(t, a, key.Reveal(), true), true)
 	// Joining the key that exists wrote nothing, so there is nothing to keep.
 	wantKeepKey(t, r.setup(t, a, key.Reveal(), false), false)

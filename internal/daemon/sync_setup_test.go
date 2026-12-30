@@ -372,8 +372,8 @@ func TestSyncSetup_FailureKeepsOldSetup(t *testing.T) {
 	seedSyncKey(t, m, keyB)
 
 	// The file is replaced and then the save fails, as when protecting it fails.
-	saveSecretsFn = func(dir string, s syncsecret.Secrets, previous *syncsecret.Secrets) error {
-		if err := syncsecret.Save(dir, s, previous); err != nil {
+	saveSecretsFn = func(dir string, s syncsecret.Secrets, others []syncsecret.Secrets) error {
+		if err := syncsecret.Save(dir, s, others); err != nil {
 			return err
 		}
 		if secrets, _ := syncFiles(t); bytes.Equal(secrets, secretsA) {
@@ -874,7 +874,9 @@ func TestSyncRequests_NeverLeak(t *testing.T) {
 	setup(key.Reveal(), true)
 	setup(wrong.Reveal(), false)
 	setup(wrong.Reveal(), true)
-	saveSecretsFn = func(string, syncsecret.Secrets, *syncsecret.Secrets) error { return errors.New("TEST-secrets-failure") }
+	saveSecretsFn = func(string, syncsecret.Secrets, []syncsecret.Secrets) error {
+		return errors.New("TEST-secrets-failure")
+	}
 	setup(key.Reveal(), false)
 	saveSecretsFn = syncsecret.Save
 	send(ipc.MsgSyncStatusReq, ipc.MsgSyncStatusResp, struct{}{})

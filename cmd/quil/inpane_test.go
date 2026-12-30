@@ -64,12 +64,3 @@ func TestSyncSetup_TheVariableAloneRefuses(t *testing.T) {
 	}
 	assertSays(t, r.errOut.String(), syncNotInPane)
 }
-
-func TestSyncOff_ShowsTheWarning(t *testing.T) {
-	r := newSyncRig(t)
-	r.off.Warning = "CANARY not confirmed"
-	if code := runSyncCommand([]string{"quil", "sync", "off"}, &r.out, &r.errOut); code != 0 {
-		t.Errorf("exit %d", code)
-	}
-	assertSays(t, r.out.String(), "Sync is off.", "Warning: CANARY not confirmed.")
-}

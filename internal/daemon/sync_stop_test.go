@@ -21,8 +21,8 @@ import (
 // starts right then finds: a kill leaves exactly these files behind.
 func watchSyncSteps(seen func(step string, st ipc.SyncStatusRespPayload)) {
 	save, mutate := saveSecretsFn, mutateConfigFn
-	saveSecretsFn = func(dir string, s syncsecret.Secrets, previous *syncsecret.Secrets) error {
-		err := save(dir, s, previous)
+	saveSecretsFn = func(dir string, s syncsecret.Secrets, others []syncsecret.Secrets) error {
+		err := save(dir, s, others)
 		seen("secrets", syncStatus())
 		return err
 	}
@@ -105,11 +105,11 @@ func TestSyncSetup_OldKeysThatStayAreNoFailure(t *testing.T) {
 	if got := r.setup(t, syncStorageAt("a"), newSyncKey(t).Reveal(), true); got.Error != "" {
 		t.Fatalf("setup A = %+v", got)
 	}
-	saveSecretsFn = func(dir string, s syncsecret.Secrets, previous *syncsecret.Secrets) error {
-		if previous == nil {
+	saveSecretsFn = func(dir string, s syncsecret.Secrets, others []syncsecret.Secrets) error {
+		if others == nil {
 			return errors.New("TEST-cleanup-failure")
 		}
-		return syncsecret.Save(dir, s, previous)
+		return syncsecret.Save(dir, s, others)
 	}
 	b := syncStorageAt("b")
 	if got := r.setup(t, b, newSyncKey(t).Reveal(), true); got.Error != "" {
@@ -120,31 +120,55 @@ func TestSyncSetup_OldKeysThatStayAreNoFailure(t *testing.T) {
 	}
 }
 
-// While the disk has not confirmed the new config, a power cut can bring back
-// the old one, and its keys must still be there.
-func TestSyncSetup_OldKeysStayUntilTheDiskHasTheConfig(t *testing.T) {
+// writeUnconfirmed changes config.toml as a disk does that confirms nothing.
+func writeUnconfirmed(path string, fn func(*config.Config)) error {
+	if err := config.Mutate(path, fn); err != nil {
+		return err
+	}
+	return config.ErrNotConfirmed
+}
+
+// While the disk has not confirmed a new config, a power cut can bring back any
+// one from before, so the keys of each must still be there: also after a second
+// set-up of the same storage, and after one of a third storage. The first
+// confirmed config ends that.
+func TestSyncSetup_OtherKeysStayUntilTheDiskHasTheConfig(t *testing.T) {
 	r := newSyncRig(t)
 	if got := r.setup(t, syncStorageAt("a"), newSyncKey(t).Reveal(), true); got.Error != "" {
 		t.Fatalf("setup A = %+v", got)
 	}
-	old := loadSyncConfig(t)
-	unconfirmed := func(path string, fn func(*config.Config)) error {
-		if err := config.Mutate(path, fn); err != nil {
-			return err
+	configs := []config.SyncConfig{loadSyncConfig(t)}
+	keyB, keyC := newSyncKey(t).Reveal(), newSyncKey(t).Reveal()
+	mutateConfigFn = writeUnconfirmed
+	for _, step := range []struct {
+		at, key string
+		create  bool
+	}{{"b", keyB, true}, {"b", keyB, false}, {"c", keyC, true}} {
+		s := syncStorageAt(step.at)
+		got := r.setup(t, s, step.key, step.create)
+		want := ipc.SyncSetupRespPayload{Code: ipc.SyncCodeNotDurable, Error: config.ErrNotConfirmed.Error(), KeepKey: step.create}
+		if got != want {
+			t.Fatalf("setup %s = %+v, want %+v", step.at, got, want)
 		}
-		return config.ErrNotConfirmed
+		if st := r.status(t); !st.SetUp || !st.Enabled || st.Endpoint != s.Endpoint {
+			t.Errorf("status after %s = %+v", step.at, st)
+		}
+		configs = append(configs, loadSyncConfig(t))
+		for _, c := range configs {
+			if _, err := loadSyncSecrets(c); err != nil {
+				t.Errorf("after %s: no keys for %s: %v", step.at, c.Endpoint, err)
+			}
+		}
 	}
-	mutateConfigFn = unconfirmed
-	b := syncStorageAt("b")
-	got := r.setup(t, b, newSyncKey(t).Reveal(), true)
-	if got.Error != "" || !strings.Contains(got.Warning, "did not confirm") {
-		t.Fatalf("setup B = %+v", got)
+	mutateConfigFn = config.MutateDurable
+	if got := r.setup(t, syncStorageAt("c"), keyC, false); got.Error != "" {
+		t.Fatalf("confirmed setup = %+v", got)
 	}
-	if st := r.status(t); !st.SetUp || st.Endpoint != b.Endpoint {
-		t.Errorf("status = %+v", st)
-	}
-	if _, err := loadSyncSecrets(old); err != nil {
-		t.Errorf("the old config has no keys: %v", err)
+	for _, c := range configs {
+		_, err := loadSyncSecrets(c)
+		if current := c.Endpoint == syncStorageAt("c").Endpoint; (err == nil) != current {
+			t.Errorf("after the confirmed set-up, %s: %v", c.Endpoint, err)
+		}
 	}
 }
 
@@ -158,14 +182,10 @@ func TestSyncOff_TellsWhenTheDiskDidNotConfirm(t *testing.T) {
 	if got := off(); got != (ipc.SyncOffRespPayload{}) {
 		t.Errorf("off = %+v", got)
 	}
-	mutateConfigFn = func(path string, fn func(*config.Config)) error {
-		if err := config.Mutate(path, fn); err != nil {
-			return err
-		}
-		return config.ErrNotConfirmed
-	}
-	if got := off(); got.Error != "" || got.Code != "" || got.Warning != syncNotConfirmed {
-		t.Errorf("off on a disk that does not confirm = %+v", got)
+	mutateConfigFn = writeUnconfirmed
+	want := ipc.SyncOffRespPayload{Code: ipc.SyncCodeNotDurable, Error: config.ErrNotConfirmed.Error()}
+	if got := off(); got != want {
+		t.Errorf("off on a disk that does not confirm = %+v, want %+v", got, want)
 	}
 }
 

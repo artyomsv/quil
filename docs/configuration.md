@@ -439,6 +439,10 @@ run in a Quil pane: what a pane shows is sent to all connected clients and saved
 cannot see this when you use ssh in a pane to reach another computer and run the command there,
 so do not do that. `quil sync status` and `quil sync off` run anywhere.
 
+When a disk does not confirm the change (some network disks), `quil sync setup` and `quil sync off`
+say so and exit with 1. The change is made all the same, but a power cut could undo it, so check
+with `quil sync status` after one. After such a set-up, keep the recovery key.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Whether sync is set up and on. `quil sync setup` turns it on, `quil sync off` turns it off. |

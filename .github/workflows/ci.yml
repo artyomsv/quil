@@ -134,6 +134,9 @@ jobs:
           # the socket and tokens.json; vet type-checks their tests as well.
           GOOS=windows go build ./internal/ipc/...
           GOOS=windows go vet ./internal/ipc/...
+          # The TUI client has console calls of its own, among them the hidden
+          # input of `quil sync setup`.
+          GOOS=windows go build -o /dev/null ./cmd/quil
           # The archive deletes session files on the word of these per-OS files.
           for os in windows darwin freebsd; do
             GOOS=$os go build ./internal/archive/... ./internal/fsync/...
